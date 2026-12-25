@@ -1,0 +1,10 @@
+[package]
+name = "testpdf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "速度の測定に使うPDFを合成する"
+
+[dependencies]
+flate2 = "1.1.11"
+jpeg-encoder = "0.7.1"
