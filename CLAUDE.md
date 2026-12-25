@@ -6,7 +6,8 @@ Windows用の自分専用PDFビューワー。何を作るかは`docs/spec.md`�
 
 - 全チェック（CIと同じ）: `pwsh scripts/check.ps1`
 - テストを1つだけ: `cargo test テスト名`
-- 速度の測定は必ず`--release`で行う
+- 速度の測定: `docs/benchmark.md`に従い、必ず`--release`で行う
+- 測定用PDFを作る: `cargo run --release -p testpdf`
 
 ## 進め方
 
