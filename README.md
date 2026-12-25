@@ -7,3 +7,12 @@ Windows用の、自分専用の軽いPDF閲覧アプリ。1つのウィンドウ
 - 最近開いたPDFをフォルダ別に表示する
 
 現在は設計段階で、動くものはまだない。仕様は[docs/spec.md](docs/spec.md)を参照。
+
+## 開発
+
+- これからやること: [Issues](https://github.com/rtasan/pdf-viewer/issues)
+- やったことの記録: [Pull requests](https://github.com/rtasan/pdf-viewer/pulls?q=is%3Apr)
+- 大きな決定の理由: [docs/decisions](docs/decisions/)
+- AIに守らせるルール: [CLAUDE.md](CLAUDE.md)
+
+チェックは`pwsh scripts/check.ps1`で実行する。GitHub Actionsでも同じものが動く。
