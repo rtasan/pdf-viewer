@@ -11,5 +11,7 @@ exclude = ["tools/enginebench"]
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
 libloading = "0.9.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # eframeが使うものと同じ版にそろえる。機能はeframe側の指定に任せる。
 winit = { version = "0.30.13", default-features = false }

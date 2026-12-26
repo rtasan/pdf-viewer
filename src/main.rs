@@ -3,6 +3,7 @@
 mod bench;
 mod bench_wheel;
 mod fonts;
+mod history;
 mod layout;
 mod pacing;
 mod panes;
@@ -26,6 +27,7 @@ use eframe::{
     egui::{self, Frame, ViewportBuilder},
     egui_glow::GlowConfiguration,
 };
+use history::History;
 use pacing::Paced;
 use renderer::{Renderer, Repaint};
 use wheel::Wheel;
@@ -72,6 +74,10 @@ impl eframe::App for App {
                 }
                 self.workspace.show(ui);
             });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.workspace.finish();
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
@@ -130,7 +136,11 @@ fn main() -> eframe::Result {
     };
     let on_event = repaint.clone();
     // 画面を作るのと同時にPDFを読み始め、最初の表示を早くする。
-    let mut workspace = Workspace::new(Renderer::new(move || on_event.request()));
+    let renderer = Renderer::new(move || on_event.request());
+    // 測定の結果が、記録の量や前回の場所で変わらないようにする。
+    let history = history::folder().filter(|_| !measuring);
+    let history = history.map_or_else(History::default, |folder| History::load(&folder));
+    let mut workspace = Workspace::new(renderer, history);
     for path in &paths {
         workspace.open(path);
     }

@@ -1,0 +1,344 @@
+//! 開いたことのあるPDFの記録。最後に開いた日時と、見ていた場所をJSONに残す。
+
+use std::{
+    env, fs, io,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::layout::Anchor;
+
+const FILE: &str = "history.json";
+/// 変わってから保存するまでの時間。スクロール中に書き続けないようにまとめる。
+const SAVE_DELAY: Duration = Duration::from_secs(3);
+/// ウイルス対策ソフトなどが一時的に開いていて、置き換えられないときに試す回数と間隔。
+const RETRIES: usize = 5;
+const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 見ていた場所と倍率。画面の大きさが変わっても使えるように、ページを基準にする。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spot {
+    /// 区画の上端に見えている場所。
+    #[serde(flatten)]
+    pub top: Anchor,
+    /// 区画の左端に見えている場所。ページの左端が0、右端が1。
+    pub left: f32,
+    /// ページの幅（ポイント）。`None`なら区画の幅に合わせる。
+    pub width: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Entry {
+    path: String,
+    /// 最後に開いた日時（1970年からの秒数）。
+    opened: u64,
+    place: Option<Spot>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Record {
+    /// 最後に開いた順。
+    files: Vec<Entry>,
+}
+
+/// 保存先。書き込みで画面を止めないように、別スレッドで書く。
+struct Store {
+    sender: Sender<Vec<u8>>,
+    writer: JoinHandle<()>,
+}
+
+/// `Default`は、何も読まず保存もしない。
+#[derive(Default)]
+pub struct History {
+    record: Record,
+    store: Option<Store>,
+    /// まだ保存していない変更を、保存する時刻。
+    due: Option<Instant>,
+}
+
+/// ユーザーごとの保存先。開発中のビルドは、普段使う方と混ざらないように分ける。
+///
+/// `PDF_VIEWER_DATA`があれば、そこを使う。動作確認で本物の記録に触らないため。
+pub fn folder() -> Option<PathBuf> {
+    if let Some(folder) = env::var_os("PDF_VIEWER_DATA") {
+        return Some(folder.into());
+    }
+    let name = if cfg!(debug_assertions) {
+        "pdf-viewer-debug"
+    } else {
+        "pdf-viewer"
+    };
+    env::var_os("APPDATA").map(|folder| Path::new(&folder).join(name))
+}
+
+impl History {
+    /// 読めない記録は別名で残し、空の状態で始める。
+    pub fn load(folder: &Path) -> Self {
+        let file = folder.join(FILE);
+        let record = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Record::default()),
+            Err(_) => None,
+        };
+        let Some(record) = record else {
+            let broken = folder.join(format!("history-broken-{}.json", now()));
+            // 残せないなら、上書きして消さないように保存をやめる。
+            let kept = fs::rename(&file, broken).is_ok();
+            return Self {
+                store: kept.then(|| Store::new(file)),
+                ..Self::default()
+            };
+        };
+        Self {
+            record,
+            store: Some(Store::new(file)),
+            due: None,
+        }
+    }
+
+    fn find(&self, path: &Path) -> Option<usize> {
+        // UTF-8にできない名前はJSONに書けないので、覚えない。
+        let path = path.to_str()?;
+        let mut files = self.record.files.iter();
+        files.position(|entry| entry.path.eq_ignore_ascii_case(path))
+    }
+
+    /// 開いたことを記録する。
+    pub fn opened(&mut self, path: &Path) {
+        let Some(name) = path.to_str() else {
+            return;
+        };
+        let old = self.find(path).map(|index| self.record.files.remove(index));
+        let entry = Entry {
+            path: name.to_owned(),
+            opened: now(),
+            place: old.and_then(|entry| entry.place),
+        };
+        self.record.files.insert(0, entry);
+        self.changed();
+    }
+
+    /// 最後に見ていた場所。
+    pub fn place(&self, path: &Path) -> Option<Spot> {
+        self.record.files[self.find(path)?].place
+    }
+
+    pub fn set_place(&mut self, path: &Path, place: Spot) {
+        if let Some(index) = self.find(path)
+            && self.record.files[index].place != Some(place)
+        {
+            self.record.files[index].place = Some(place);
+            self.changed();
+        }
+    }
+
+    fn changed(&mut self) {
+        if self.store.is_some() && self.due.is_none() {
+            self.due = Some(Instant::now() + SAVE_DELAY);
+        }
+    }
+
+    /// 時間が来ていたら保存する。まだなら、残りの時間を返す。
+    pub fn save_if_due(&mut self) -> Option<Duration> {
+        let left = self.due?.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.save();
+            return None;
+        }
+        Some(left)
+    }
+
+    fn save(&mut self) {
+        self.due = None;
+        if let Some(store) = &self.store
+            && let Ok(bytes) = serde_json::to_vec_pretty(&self.record)
+        {
+            // 書く側が異常終了していても、表示は続ける。
+            _ = store.sender.send(bytes);
+        }
+    }
+
+    /// 残りの変更を保存し、書き終わるまで待つ。
+    pub fn finish(&mut self) {
+        if self.due.is_some() {
+            self.save();
+        }
+        if let Some(store) = self.store.take() {
+            drop(store.sender);
+            _ = store.writer.join();
+        }
+    }
+}
+
+impl Store {
+    fn new(file: PathBuf) -> Self {
+        let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+        let writer = thread::spawn(move || {
+            while let Ok(mut bytes) = receiver.recv() {
+                // 溜まっていたら、いちばん新しいものだけを書く。
+                while let Ok(newer) = receiver.try_recv() {
+                    bytes = newer;
+                }
+                if let Err(error) = write(&file, &bytes) {
+                    eprintln!("履歴を保存できません: {error}");
+                }
+            }
+        });
+        Self { sender, writer }
+    }
+}
+
+/// 別名で書いてから置き換える。途中で落ちても、前の記録が残る。
+fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let new = file.with_extension("json.new");
+    let mut output = fs::File::create(&new)?;
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    drop(output);
+    let mut result = fs::rename(&new, file);
+    for _ in 0..RETRIES {
+        if result.is_ok() {
+            break;
+        }
+        thread::sleep(RETRY_INTERVAL);
+        result = fs::rename(&new, file);
+    }
+    result
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// テストごとの空のフォルダ。終わったら消す。
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(test: &str) -> Self {
+            let name = format!("pdf-viewer-history-{}-{test}", std::process::id());
+            let folder = env::temp_dir().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+
+        fn files(&self) -> Vec<String> {
+            let entries = fs::read_dir(&self.0).unwrap();
+            let name = |entry: io::Result<fs::DirEntry>| entry.unwrap().file_name();
+            let mut names: Vec<_> = entries
+                .map(|entry| name(entry).into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn place(page: usize) -> Spot {
+        Spot {
+            top: Anchor {
+                page,
+                part: 0.3,
+                gap: 0.0,
+            },
+            left: -0.125,
+            width: Some(1234.5),
+        }
+    }
+
+    #[test]
+    fn 保存した場所を次の起動で読める() {
+        let folder = Folder::new("roundtrip");
+        let (a, b) = (Path::new(r"C:\資料\論文 1.pdf"), Path::new(r"C:\b.pdf"));
+        let mut history = History::load(&folder.0);
+        assert_eq!(history.place(a), None);
+        history.opened(a);
+        history.set_place(a, place(3));
+        history.opened(b);
+        history.finish();
+        assert_eq!(folder.files(), [FILE]);
+
+        let mut history = History::load(&folder.0);
+        assert_eq!(history.place(a), Some(place(3)));
+        assert_eq!(history.place(b), None);
+        assert_eq!(history.record.files[0].path, r"C:\b.pdf");
+        // もう一度開くと先頭に来て、場所は残る。Windowsなので大文字と小文字は区別しない。
+        history.opened(Path::new(r"c:\資料\論文 1.PDF"));
+        assert_eq!(history.record.files.len(), 2);
+        assert_eq!(history.place(a), Some(place(3)));
+        assert_eq!(history.find(a), Some(0));
+    }
+
+    #[test]
+    fn 読めない記録は別名で残して空で始める() {
+        let folder = Folder::new("broken");
+        fs::write(folder.0.join(FILE), "{\"files\": [{\"pa").unwrap();
+        let mut history = History::load(&folder.0);
+        assert!(history.record.files.is_empty());
+        history.opened(Path::new("a.pdf"));
+        history.finish();
+        let files = folder.files();
+        assert_eq!(files.len(), 2, "{files:?}");
+        let kept = fs::read_to_string(folder.0.join(&files[0])).unwrap();
+        assert_eq!(kept, "{\"files\": [{\"pa");
+        assert_eq!(History::load(&folder.0).record.files.len(), 1);
+    }
+
+    #[test]
+    fn 書きかけで落ちても前の記録が残る() {
+        let folder = Folder::new("crash");
+        let mut history = History::load(&folder.0);
+        history.opened(Path::new("a.pdf"));
+        history.finish();
+        fs::write(folder.0.join("history.json.new"), "{\"fil").unwrap();
+        let mut history = History::load(&folder.0);
+        assert_eq!(history.record.files.len(), 1);
+        history.opened(Path::new("b.pdf"));
+        history.finish();
+        assert_eq!(folder.files(), [FILE]);
+        assert_eq!(History::load(&folder.0).record.files.len(), 2);
+    }
+
+    #[test]
+    fn 変わったときだけ少し待ってから保存する() {
+        let folder = Folder::new("due");
+        let mut history = History::load(&folder.0);
+        assert_eq!(history.save_if_due(), None);
+        history.opened(Path::new("a.pdf"));
+        history.set_place(Path::new("a.pdf"), place(1));
+        assert!(history.save_if_due().is_some());
+        history.due = Some(Instant::now());
+        assert_eq!(history.save_if_due(), None);
+        assert_eq!(history.due, None);
+        // 同じ場所なら、保存し直さない。
+        history.set_place(Path::new("a.pdf"), place(1));
+        assert_eq!(history.save_if_due(), None);
+        history.finish();
+        assert_eq!(folder.files(), [FILE]);
+    }
+
+    #[test]
+    fn 測定用では何も残さない() {
+        let mut history = History::default();
+        history.opened(Path::new("a.pdf"));
+        assert_eq!(history.save_if_due(), None);
+        history.finish();
+    }
+}
