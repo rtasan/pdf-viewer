@@ -16,6 +16,7 @@ use crate::{
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::PageSize,
     renderer::{DocId, Event, Job, Renderer},
+    sidebar::Sidebar,
     viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
 };
 
@@ -26,6 +27,9 @@ const CLOSE_SIZE: f32 = 18.0;
 /// 境目の線の太さと、つかめる幅。
 const SASH: f32 = 1.0;
 const SASH_GRAB: f32 = 7.0;
+/// サイドバーの最小の幅と、ウィンドウの幅に対する最大の割合。
+const SIDEBAR_MIN: f32 = 120.0;
+const SIDEBAR_MAX_PART: f32 = 0.6;
 /// ページの外側の色。
 const BACKGROUND: Color32 = Color32::from_gray(0x50);
 
@@ -71,6 +75,7 @@ struct Place {
 pub struct Workspace {
     renderer: Renderer,
     history: History,
+    sidebar: Sidebar,
     panes: Panes,
     documents: HashMap<DocId, Document>,
     viewers: HashMap<TabId, Viewer>,
@@ -81,10 +86,11 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(renderer: Renderer, history: History) -> Self {
+    pub fn new(renderer: Renderer, history: History, sidebar: Sidebar) -> Self {
         Self {
             renderer,
             history,
+            sidebar,
             panes: Panes::new(),
             documents: HashMap::new(),
             viewers: HashMap::new(),
@@ -116,6 +122,41 @@ impl Workspace {
         self.add_viewer(tab, doc, place);
         self.panes.open(tab, group);
         self.reveal = Some(tab);
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        let mut state = self.history.sidebar();
+        state.shown = !state.shown;
+        self.history.set_sidebar(state);
+    }
+
+    /// サイドバーを出し、残りの場所を返す。
+    fn show_sidebar(&mut self, ui: &mut egui::Ui) -> Rect {
+        let whole = ui.max_rect();
+        let mut state = self.history.sidebar();
+        if !state.shown {
+            return whole;
+        }
+        let max = (whole.width() * SIDEBAR_MAX_PART).max(SIDEBAR_MIN);
+        let width = state.width.clamp(SIDEBAR_MIN, max).round();
+        let split = whole.min.x + width;
+        let line = Rect::from_x_y_ranges(split..=split + SASH, whole.y_range());
+
+        let rect = whole.with_max_x(split);
+        let open = self.active().map(|tab| self.viewers[&tab].doc);
+        let open = open.map(|doc| self.documents[&doc].path.as_path());
+        if let Some(path) = self.sidebar.show(ui, rect, &self.history, open) {
+            self.open(Path::new(&path));
+        }
+        let response = show_sash(ui, "sidebar sash", line, false);
+        if response.dragged()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            state.width = (pointer.x - whole.min.x).clamp(SIDEBAR_MIN, max);
+            self.history.set_sidebar(state);
+            ui.ctx().request_repaint();
+        }
+        whole.with_min_x(line.max.x)
     }
 
     /// 前回のタブと分割に戻す。ほかのPDFを開く前に呼ぶ。
@@ -237,17 +278,18 @@ impl Workspace {
             self.open(file.path());
         }
         self.keys(ui);
-        self.load_shown();
-
-        let (groups, sashes) = self.panes.layout(ui.max_rect(), SASH);
-        self.focus_clicked(ui, &groups);
         // 区画の間のすき間が、そのまま境目の線になる。
         let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
         ui.painter().rect_filled(ui.max_rect(), 0.0, line);
+        let whole = self.show_sidebar(ui);
+        self.load_shown();
+
+        let (groups, sashes) = self.panes.layout(whole, SASH);
+        self.focus_clicked(ui, &groups);
         let mut actions = Vec::new();
         let mut places = Vec::new();
         for (group, rect) in &groups {
-            let rect = rect.intersect(ui.max_rect());
+            let rect = rect.intersect(whole);
             let split = (rect.min.y + TAB_HEIGHT).min(rect.max.y);
             let bar = rect.with_max_y(split);
             let tabs = self.show_bar(ui, *group, bar, &mut actions);
@@ -261,28 +303,7 @@ impl Workspace {
         self.show_bodies(ui, &places);
         for (index, sash) in sashes.iter().enumerate() {
             let across = usize::from(sash.stacked);
-            let mut grab = Vec2::ZERO;
-            grab[across] = (SASH_GRAB - SASH) / 2.0;
-            let id = ui.scope_id().with(("sash", index));
-            let sense = Sense::click_and_drag();
-            let response = ui.interact(sash.rect.expand2(grab), id, sense);
-            let active = response.hovered() || response.dragged();
-            let visuals = ui.visuals();
-            let color = if active {
-                visuals.selection.bg_fill
-            } else {
-                visuals.widgets.noninteractive.bg_stroke.color
-            };
-            let line = if active { grab / 3.0 } else { Vec2::ZERO };
-            ui.painter()
-                .rect_filled(sash.rect.expand2(line), 0.0, color);
-            if active {
-                ui.ctx().set_cursor_icon(if sash.stacked {
-                    CursorIcon::ResizeVertical
-                } else {
-                    CursorIcon::ResizeHorizontal
-                });
-            }
+            let response = show_sash(ui, ("sash", index), sash.rect, sash.stacked);
             if response.double_clicked() {
                 self.panes.even_out(sash);
             } else if response.dragged() {
@@ -363,6 +384,9 @@ impl Workspace {
 
     fn keys(&mut self, ui: &egui::Ui) {
         let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, key));
+        if pressed(Key::B) {
+            self.toggle_sidebar();
+        }
         let (split, close) = (pressed(Key::Backslash), pressed(Key::W));
         let step = i32::from(pressed(Key::PageDown)) - i32::from(pressed(Key::PageUp));
         let Some(tab) = self.active() else {
@@ -697,6 +721,36 @@ impl Workspace {
     }
 }
 
+/// 動かせる境目を出す。`stacked`なら上下に動く。
+fn show_sash(
+    ui: &egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    rect: Rect,
+    stacked: bool,
+) -> egui::Response {
+    let mut grab = Vec2::ZERO;
+    grab[usize::from(stacked)] = (SASH_GRAB - SASH) / 2.0;
+    let id = ui.scope_id().with(id);
+    let response = ui.interact(rect.expand2(grab), id, Sense::click_and_drag());
+    let active = response.hovered() || response.dragged();
+    let visuals = ui.visuals();
+    let color = if active {
+        visuals.selection.bg_fill
+    } else {
+        visuals.widgets.noninteractive.bg_stroke.color
+    };
+    let line = if active { grab / 3.0 } else { Vec2::ZERO };
+    ui.painter().rect_filled(rect.expand2(line), 0.0, color);
+    if active {
+        ui.ctx().set_cursor_icon(if stacked {
+            CursorIcon::ResizeVertical
+        } else {
+            CursorIcon::ResizeHorizontal
+        });
+    }
+    response
+}
+
 /// タブの帯の色。表のタブ（`panel_fill`）と見分けられる濃さにする。
 fn bar_color(visuals: &egui::Visuals) -> Color32 {
     if visuals.dark_mode {
@@ -745,7 +799,11 @@ mod tests {
     impl Screen {
         /// 閉じて、起動し直した状態にする。読み込みはまだ終わっていない。
         fn restart(self) -> Self {
-            let mut workspace = Workspace::new(Renderer::fake(), self.workspace.history);
+            let mut workspace = Workspace::new(
+                Renderer::fake(),
+                self.workspace.history,
+                Sidebar::new(|| {}),
+            );
             workspace.restore();
             Self {
                 ctx: egui::Context::default(),
@@ -778,7 +836,10 @@ mod tests {
         }
 
         fn new(files: &[&str]) -> Self {
-            let mut workspace = Workspace::new(Renderer::fake(), History::default());
+            let mut workspace =
+                Workspace::new(Renderer::fake(), History::default(), Sidebar::new(|| {}));
+            // 区画の場所を決め打ちしているテストのために隠す。
+            workspace.toggle_sidebar();
             for file in files {
                 workspace.open(Path::new(file));
             }
@@ -1074,6 +1135,47 @@ mod tests {
             assert_eq!(screen.names(), ["a.pdf *b.pdf"]);
             assert_eq!(screen.workspace.viewers[&tab].place, place);
         }
+    }
+
+    #[test]
+    fn サイドバーから最後に使った区画に開ける() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        let old = std::path::absolute("old.pdf").unwrap();
+        screen.workspace.history.opened(&old);
+        screen.key(Key::Backslash);
+        screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
+        assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
+        screen.key(Key::B);
+        // 1行目はフォルダ、2行目がファイル。
+        screen.click(Pos2::new(60.0, 12.0), egui::PointerButton::Primary);
+        assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
+        screen.click(Pos2::new(60.0, 36.0), egui::PointerButton::Primary);
+        assert_eq!(screen.names(), ["a.pdf *old.pdf b.pdf", "*b.pdf"]);
+        screen.key(Key::B);
+        assert!(!screen.workspace.history.sidebar().shown);
+    }
+
+    #[test]
+    fn サイドバーの幅と表示は次の起動でも変わらない() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.key(Key::B);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let edge = Pos2::new(240.0, 300.0);
+        screen.drag(edge, Pos2::new(400.0, 300.0), Modifiers::NONE);
+        assert_eq!(screen.workspace.history.sidebar().width, 400.0);
+        // 狭くしすぎても消えず、広げすぎても資料が残る。
+        screen.drag(
+            Pos2::new(400.0, 300.0),
+            Pos2::new(5.0, 300.0),
+            Modifiers::NONE,
+        );
+        assert_eq!(screen.workspace.history.sidebar().width, SIDEBAR_MIN);
+        let far = Pos2::new(990.0, 300.0);
+        screen.drag(Pos2::new(SIDEBAR_MIN, 300.0), far, Modifiers::NONE);
+        assert_eq!(screen.workspace.history.sidebar().width, 600.0);
+        let screen = screen.restart();
+        assert!(screen.workspace.history.sidebar().shown);
+        assert_eq!(screen.workspace.history.sidebar().width, 600.0);
     }
 
     #[test]

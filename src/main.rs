@@ -8,7 +8,9 @@ mod layout;
 mod pacing;
 mod panes;
 mod pdfium;
+mod presence;
 mod renderer;
+mod sidebar;
 mod single;
 mod viewer;
 mod watch;
@@ -30,6 +32,7 @@ use eframe::{
 use history::History;
 use pacing::Paced;
 use renderer::{Renderer, Repaint};
+use sidebar::Sidebar;
 use wheel::Wheel;
 use winit::event_loop::EventLoop;
 use workspace::Workspace;
@@ -140,7 +143,13 @@ fn main() -> eframe::Result {
     // 測定の結果が、記録の量や前回の場所で変わらないようにする。
     let history = history::folder().filter(|_| !measuring);
     let history = history.map_or_else(History::default, |folder| History::load(&folder));
-    let mut workspace = Workspace::new(renderer, history);
+    let on_check = repaint.clone();
+    let sidebar = Sidebar::new(move || on_check.request());
+    let mut workspace = Workspace::new(renderer, history, sidebar);
+    if measuring {
+        // 前の測定と同じ広さで比べる。
+        workspace.toggle_sidebar();
+    }
     workspace.restore();
     for path in &paths {
         workspace.open(path);

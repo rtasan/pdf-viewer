@@ -54,11 +54,32 @@ pub type Session = Saved<Tab>;
 struct Settings {
     /// 前回のタブと分割を復元するか。
     restore: bool,
+    sidebar: SidebarState,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { restore: true }
+        Self {
+            restore: true,
+            sidebar: SidebarState::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarState {
+    pub shown: bool,
+    /// 幅（ポイント）。
+    pub width: f32,
+}
+
+impl Default for SidebarState {
+    fn default() -> Self {
+        Self {
+            shown: true,
+            width: 240.0,
+        }
     }
 }
 
@@ -83,6 +104,8 @@ struct Store {
 #[derive(Default)]
 pub struct History {
     record: Record,
+    /// `files`の並びが変わるたびに増える。
+    revision: u64,
     store: Option<Store>,
     /// まだ保存していない変更を、保存する時刻。
     due: Option<Instant>,
@@ -124,7 +147,7 @@ impl History {
         Self {
             record,
             store: Some(Store::new(file)),
-            due: None,
+            ..Self::default()
         }
     }
 
@@ -147,6 +170,7 @@ impl History {
             place: old.and_then(|entry| entry.place),
         };
         self.record.files.insert(0, entry);
+        self.revision += 1;
         self.changed();
     }
 
@@ -160,6 +184,26 @@ impl History {
             && self.record.files[index].place != Some(place)
         {
             self.record.files[index].place = Some(place);
+            self.changed();
+        }
+    }
+
+    /// 開いたことのあるPDFの場所を、新しい順に返す。
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.record.files.iter().map(|entry| entry.path.as_str())
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn sidebar(&self) -> SidebarState {
+        self.record.settings.sidebar
+    }
+
+    pub fn set_sidebar(&mut self, sidebar: SidebarState) {
+        if self.record.settings.sidebar != sidebar {
+            self.record.settings.sidebar = sidebar;
             self.changed();
         }
     }
