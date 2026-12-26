@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    ops::Range,
+    ops::{Range, RangeInclusive},
     sync::Arc,
     time::Duration,
 };
@@ -52,6 +52,7 @@ const MAX_UPLOADS: usize = 3;
 const LIGHT_SECONDS: f64 = 1.2;
 const LIGHT_FADE: f64 = 0.4;
 const LIGHT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x00);
+const MENU_FONT: f32 = 13.0;
 /// 飛んだ先を、区画の上からどれだけ下に出すか（区画の高さに対する割合）。
 const JUMP_PART: f32 = 0.25;
 
@@ -176,6 +177,21 @@ struct Press {
 /// 描く依頼と、急ぐ順（小さいほど先）。
 pub type Wanted = Vec<(u8, Job)>;
 
+/// 選んだ文字の写し方。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CopyStyle {
+    Plain,
+    /// どのPDFの何ページかを付ける。
+    Cited,
+}
+
+/// コピーする文章。
+pub struct Copied {
+    pub text: String,
+    /// 場所を付けるなら、選んだページ。
+    pub pages: Option<RangeInclusive<usize>>,
+}
+
 pub struct Viewer {
     pub tab: TabId,
     pub doc: DocId,
@@ -221,10 +237,9 @@ pub struct Viewer {
     /// ボタンを押したまま選んでいる途中か。
     selecting: bool,
     press: Option<Press>,
-    /// コピーを頼まれたが、まだ読んでいないページがあるか。
-    copying: bool,
-    /// コピーする文章。
-    pub copied: Option<String>,
+    /// 頼まれたコピー。まだ読んでいないページがあれば、読み終えるまで待つ。
+    copying: Option<CopyStyle>,
+    pub copied: Option<Copied>,
     search: Option<Search>,
     /// 最後に検索した言葉。次に欄を出したときに入れておく。
     last_query: String,
@@ -284,7 +299,7 @@ impl Viewer {
             selection: None,
             selecting: false,
             press: None,
-            copying: false,
+            copying: None,
             copied: None,
             search: None,
             last_query: String::new(),
@@ -335,7 +350,7 @@ impl Viewer {
             selection: None,
             selecting: false,
             press: None,
-            copying: false,
+            copying: None,
             copied: None,
             search: None,
             last_query: String::new(),
@@ -378,7 +393,7 @@ impl Viewer {
                 self.texts.clear();
                 self.selection = None;
                 self.selecting = false;
-                self.copying = false;
+                self.copying = None;
                 self.light = None;
                 if let Some(mut search) = self.search.take() {
                     search.reload(self.sizes.len(), self.top());
@@ -781,7 +796,7 @@ impl Viewer {
                 unit,
             });
             self.selecting = self.selection.is_some();
-            self.copying = false;
+            self.copying = None;
         }
         self.selecting &= down;
         if !self.selecting || !dragging {
@@ -810,7 +825,27 @@ impl Viewer {
         }
     }
 
-    /// `Ctrl+C`で、選んだ文字をコピーする。読んでいないページがあれば、読み終えてから行う。
+    /// 文字を選んでいれば、右クリックでコピーの仕方を選べる。
+    fn show_menu(&mut self, response: &egui::Response) {
+        if self.selected().is_none() {
+            return;
+        }
+        response.context_menu(|ui| {
+            let mut button = |text, keys| {
+                let text = egui::RichText::new(text).size(MENU_FONT);
+                ui.add(egui::Button::new(text).shortcut_text(keys))
+                    .clicked()
+            };
+            if button("コピー", "Ctrl+C") {
+                self.copying = Some(CopyStyle::Plain);
+            }
+            if button("場所を付けてコピー", "Ctrl+Shift+C") {
+                self.copying = Some(CopyStyle::Cited);
+            }
+        });
+    }
+
+    /// `Ctrl+C`で、選んだ文字をコピーする。`Shift`も押すと、場所を付ける。
     fn copy(&mut self, ui: &egui::Ui, focused: bool) {
         if let Some(Selection { from, to, .. }) = self.selection {
             for page in from.page.min(to.page)..=from.page.max(to.page) {
@@ -819,16 +854,22 @@ impl Viewer {
         }
         // 文字の欄で選んだものがあれば、そちらのコピーに任せる。
         if focused && !ui.ctx().text_edit_focused() {
-            self.copying |= ui.input(|input| input.events.contains(&egui::Event::Copy));
+            let cited = Modifiers::COMMAND | Modifiers::SHIFT;
+            if ui.input_mut(|input| input.consume_key(cited, Key::C)) {
+                self.copying = Some(CopyStyle::Cited);
+            } else if ui.input(|input| input.events.contains(&egui::Event::Copy)) {
+                self.copying = Some(CopyStyle::Plain);
+            }
         }
-        if !self.copying {
+        let Some(style) = self.copying else {
             return;
-        }
+        };
         let Some([start, end]) = self.selected() else {
             // 端のページを読み終えていて何も選んでいないなら、待っても変わらない。
             let ends = self.selection.map(|own| [own.from.page, own.to.page]);
-            self.copying =
-                ends.is_some_and(|ends| ends.iter().any(|page| self.text(*page).is_none()));
+            if !ends.is_some_and(|ends| ends.iter().any(|page| self.text(*page).is_none())) {
+                self.copying = None;
+            }
             return;
         };
         let part = |page| {
@@ -838,8 +879,10 @@ impl Viewer {
         let parts: Option<Vec<_>> = (start.0..=end.0).map(part).collect();
         if let Some(mut parts) = parts {
             parts.retain(|part| !part.is_empty());
-            self.copied = Some(parts.join("\n")).filter(|text| !text.is_empty());
-            self.copying = false;
+            let text = parts.join("\n");
+            let pages = (style == CopyStyle::Cited).then_some(start.0..=end.0);
+            self.copied = (!text.is_empty()).then_some(Copied { text, pages });
+            self.copying = None;
         }
     }
 
@@ -848,6 +891,7 @@ impl Viewer {
         let old = self.peek.take();
         let id = egui::Id::unique(("page", self.tab));
         let response = ui.interact(ui.clip_rect(), id, Sense::click_and_drag());
+        self.show_menu(&response);
         if self.select(ui, &response, origin, scale) {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
             return;
@@ -1907,6 +1951,23 @@ mod tests {
     }
 
     impl Pane {
+        /// 右クリックで出る項目の、上から`item`番目を押す。
+        fn choose(&mut self, pos: Pos2, item: usize) {
+            for pressed in [true, false] {
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            self.settle();
+            self.click(pos + Vec2::new(30.0, 16.0 + 20.0 * item as f32));
+        }
+
         fn press(&mut self, pos: Pos2, pressed: bool) {
             self.frame(vec![
                 egui::Event::PointerMoved(pos),
@@ -1931,7 +1992,7 @@ mod tests {
 
         fn copy(&mut self) -> Option<String> {
             self.frame(vec![egui::Event::Copy]);
-            self.viewer.copied.take()
+            Some(self.viewer.copied.take()?.text)
         }
     }
 
@@ -1950,7 +2011,7 @@ mod tests {
         // クリックすると選択が消える。
         pane.click(on_page(400.0, 300.0));
         assert_eq!(pane.copy(), None);
-        assert!(!pane.viewer.copying);
+        assert_eq!(pane.viewer.copying, None);
     }
 
     #[test]
@@ -1993,7 +2054,27 @@ mod tests {
         assert_eq!(pane.copy(), None);
         pane.viewer.read(1, page_text(100.0, &["efgh"]));
         pane.frame(Vec::new());
-        assert_eq!(pane.viewer.copied.take().unwrap(), "cd\nef");
+        let copied = pane.viewer.copied.take().unwrap();
+        assert_eq!((copied.text.as_str(), copied.pages), ("cd\nef", None));
+
+        // `Shift`も押すと、ページも分かる。
+        let cited = Modifiers::COMMAND | Modifiers::SHIFT;
+        pane.frame(vec![egui::Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: cited,
+        }]);
+        let copied = pane.viewer.copied.take().unwrap();
+        assert_eq!(copied.text, "cd\nef");
+        assert_eq!(copied.pages, Some(0..=1));
+
+        // 右クリックで出した項目からでも、同じようにコピーできる。
+        for (item, pages) in [(0, None), (1, Some(0..=1))] {
+            pane.choose(on_page(110.0, 100.0), item);
+            assert_eq!(pane.viewer.copied.take().unwrap().pages, pages);
+        }
 
         // 読み直したら、選択も読んだ文字も消える。
         let sizes = Arc::clone(&pane.viewer.sizes);
