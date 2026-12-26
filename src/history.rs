@@ -497,9 +497,11 @@ mod tests {
         );
         let tab = panes.new_id();
         panes.open(tab, panes.focused());
-        let session = panes.save(|_| Tab {
-            path: "a.pdf".to_owned(),
-            place: Some(place(2)),
+        let session = panes.save(|_| {
+            Some(Tab {
+                path: "a.pdf".to_owned(),
+                place: Some(place(2)),
+            })
         });
         history.set_session(session.clone());
         history.finish();

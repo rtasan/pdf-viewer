@@ -17,7 +17,7 @@ use crate::{
     panes::TabId,
     pdfium::PageSize,
     renderer::{Ask, DocId, Job},
-    target::{Link, Spotlight, Target},
+    target::{Destination, Link, Spotlight, Target},
     web,
 };
 
@@ -168,6 +168,8 @@ pub struct Viewer {
     pub asks: Vec<Ask>,
     /// クリックされたURL。
     pub url: Option<String>,
+    /// `Ctrl`を押しながらクリックされた参照先。横の参照用区画に出す。
+    pub aside: Option<Destination>,
     /// 次のフレームで飛ぶ先。
     jump: Option<Spotlight>,
     light: Option<Light>,
@@ -206,6 +208,7 @@ impl Viewer {
             still: false,
             asks: Vec::new(),
             url: None,
+            aside: None,
             jump: None,
             light: None,
             back: Vec::new(),
@@ -243,6 +246,7 @@ impl Viewer {
             still: false,
             asks: Vec::new(),
             url: None,
+            aside: None,
             jump: None,
             light: None,
             back: self.back.clone(),
@@ -306,6 +310,13 @@ impl Viewer {
     /// GPUに送っている途中の画像。
     pub fn uploading(&self) -> impl Iterator<Item = Job> {
         self.uploads.iter().map(|upload| upload.job)
+    }
+
+    /// 参照用区画として使い始める。幅に合わせ、元のタブの履歴は引き継がない。
+    pub fn begin_reference(&mut self) {
+        self.page_width = None;
+        self.back.clear();
+        self.forward.clear();
     }
 
     pub fn linked(&mut self, page: usize, links: Vec<Link>) {
@@ -418,7 +429,9 @@ impl Viewer {
         let target = link.target.clone();
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         let clicked = response.clicked();
+        let aside = ui.input(|input| input.modifiers.command);
         match target {
+            Target::Place(to) if clicked && aside => self.aside = Some(to),
             Target::Place(to) if clicked => self.asks.push(Ask::Spotlight(to)),
             Target::Url(url) if clicked => self.url = Some(url),
             Target::Url(url) => {
@@ -938,7 +951,7 @@ fn nearby(visible: &Range<usize>, count: usize, distance: usize, backward: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::target::{Area, Destination};
+    use crate::target::Area;
 
     #[test]
     fn 進む方向を先に近い順で並べる() {

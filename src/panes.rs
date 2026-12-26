@@ -130,8 +130,8 @@ impl Panes {
         }
     }
 
-    /// 並びを書き出す。`tab`は、タブの中身を作る。
-    pub fn save<T>(&self, mut tab: impl FnMut(TabId) -> T) -> Saved<T> {
+    /// 並びを書き出す。`tab`は、タブの中身を作る。`None`なら、そのタブは書き出さない。
+    pub fn save<T>(&self, mut tab: impl FnMut(TabId) -> Option<T>) -> Saved<T> {
         let mut groups = Vec::new();
         let root = self.save_node(&self.root, &mut tab, &mut groups);
         Saved {
@@ -143,16 +143,18 @@ impl Panes {
     fn save_node<T>(
         &self,
         node: &Node,
-        tab: &mut impl FnMut(TabId) -> T,
+        tab: &mut impl FnMut(TabId) -> Option<T>,
         groups: &mut Vec<GroupId>,
     ) -> SavedNode<T> {
         match node {
             Node::Group(id) => {
                 groups.push(*id);
                 let group = &self.groups[id];
+                let saved = group.tabs.iter().filter_map(|id| Some((*id, tab(*id)?)));
+                let (ids, tabs): (Vec<_>, _) = saved.unzip();
                 SavedNode::Group {
-                    tabs: group.tabs.iter().map(|id| tab(*id)).collect(),
-                    recent: positions(&group.recent, &group.tabs),
+                    tabs,
+                    recent: positions(&group.recent, &ids),
                 }
             }
             Node::Split(split) => {
@@ -584,12 +586,12 @@ mod tests {
         before.drag_sash(&sash, 150.0);
         before.focus(0);
 
-        let json = serde_json::to_string(&before.save(|tab| tab)).unwrap();
+        let json = serde_json::to_string(&before.save(Some)).unwrap();
         let (mut after, old) = reopen(&json);
         let mut places = places(&after);
         places.iter_mut().for_each(|(tab, _)| *tab = old[tab]);
         assert_eq!(places, super::tests::places(&before));
-        assert_eq!(after.save(|tab| old[&tab]), before.save(|tab| tab));
+        assert_eq!(after.save(|tab| Some(old[&tab])), before.save(Some));
         // 閉じたときに戻る順番も残る。
         let active = after.group(after.focused()).active().unwrap();
         assert_eq!(old[&active], 11);
