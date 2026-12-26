@@ -1,6 +1,6 @@
-//! PDFを1つ、縦に連続して表示する。
+//! タブ1枚分の表示。PDFを1つ、縦に連続して出す。
 
-use std::{collections::VecDeque, ops::Range};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, ScrollArea, TextureHandle, TextureOptions, Vec2,
@@ -8,8 +8,9 @@ use eframe::egui::{
 
 use crate::{
     layout::{Layout, Region, Span, page_height},
+    panes::TabId,
     pdfium::PageSize,
-    renderer::{Event, Job, Renderer},
+    renderer::{DocId, Job},
 };
 
 /// 描画が間に合わないときに出す、低解像度版の幅。
@@ -17,8 +18,8 @@ const PREVIEW_WIDTH: usize = 240;
 /// 見えている範囲から何ページ先まで、低解像度版と本来の解像度を用意するか。
 const PREVIEW_AHEAD: usize = 30;
 const FULL_AHEAD: usize = 2;
-/// 1フレームでGPUに送るピクセル数の目安。多いとフレームが遅れる。
-const UPLOAD_PIXELS_PER_FRAME: usize = 2_000_000;
+/// 1フレームでGPUに送るピクセル数の目安。全部の区画の合計。多いとフレームが遅れる。
+pub const UPLOAD_PIXELS_PER_FRAME: usize = 2_000_000;
 /// ページの幅の範囲（物理ピクセル）。下限は低解像度版より大きくする。
 const MIN_WIDTH: usize = 300;
 const MAX_WIDTH: usize = 16_000;
@@ -37,7 +38,8 @@ const ZOOM_STEP: f32 = 1.2;
 const MAX_UPLOADS: usize = 3;
 
 /// 1ページ分の画像。横帯を上から順に並べたもの。
-struct Picture {
+#[derive(Clone)]
+pub struct Picture {
     /// ページ全体の幅。
     width: usize,
     /// ページの一部だけの画像なら、その範囲。
@@ -45,7 +47,7 @@ struct Picture {
     strips: Vec<TextureHandle>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Page {
     preview: Option<Picture>,
     full: Option<Picture>,
@@ -86,12 +88,20 @@ pub struct Coverage {
     pub blank: usize,
 }
 
+/// 描く依頼と、急ぐ順（小さいほど先）。
+pub type Wanted = Vec<(u8, Job)>;
+
 pub struct Viewer {
-    renderer: Renderer,
-    sizes: Vec<PageSize>,
+    tab: TabId,
+    pub doc: DocId,
+    /// 表に出ているか。裏にある間は描かず、画像も減らす。
+    shown: bool,
+    sizes: Arc<[PageSize]>,
     layout: Layout,
     pages: Vec<Page>,
     uploads: VecDeque<Upload>,
+    /// 送り終えたばかりの、ページ全体の画像。同じPDFを出しているほかのタブに渡す。
+    finished: Vec<(usize, Picture)>,
     /// 左上に見えている位置（ポイント）。
     offset: Vec2,
     /// 区画の大きさ（ポイント）。
@@ -113,13 +123,16 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(renderer: Renderer) -> Self {
+    pub fn new(tab: TabId, doc: DocId) -> Self {
         Self {
-            renderer,
-            sizes: Vec::new(),
+            tab,
+            doc,
+            shown: true,
+            sizes: Arc::default(),
             layout: Layout::default(),
             pages: Vec::new(),
             uploads: VecDeque::new(),
+            finished: Vec::new(),
             offset: Vec2::ZERO,
             pane: Vec2::ZERO,
             page_width: None,
@@ -131,6 +144,98 @@ impl Viewer {
             scroll_to: None,
             error: None,
             coverage: Coverage::default(),
+        }
+    }
+
+    /// 同じPDFの同じ場所を、別のタブとして開く。画像は共有する。
+    pub fn duplicate(&self, tab: TabId) -> Self {
+        Self {
+            tab,
+            doc: self.doc,
+            shown: true,
+            sizes: Arc::clone(&self.sizes),
+            layout: Layout::new(&self.sizes, self.layout.width),
+            pages: self.pages.clone(),
+            uploads: VecDeque::new(),
+            finished: Vec::new(),
+            offset: self.offset,
+            pane: self.pane,
+            page_width: self.page_width,
+            focus: Vec2::ZERO,
+            resized_at: f64::NEG_INFINITY,
+            settled: true,
+            backward: false,
+            fast: false,
+            scroll_to: Some(self.offset),
+            error: self.error.clone(),
+            coverage: Coverage::default(),
+        }
+    }
+
+    pub fn opened(&mut self, sizes: Result<Arc<[PageSize]>, String>) {
+        match sizes {
+            Ok(sizes) => {
+                self.pages = vec![Page::default(); sizes.len()];
+                self.sizes = sizes;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    pub fn rendered(&mut self, job: Job, strips: Vec<ColorImage>) {
+        if self.shown {
+            self.uploads.push_back(Upload {
+                job,
+                waiting: strips.into(),
+                done: Vec::new(),
+            });
+        }
+    }
+
+    /// 左上に見えている場所。
+    #[cfg(test)]
+    pub fn place(&self) -> crate::layout::Anchor {
+        self.layout.anchor(self.offset.y)
+    }
+
+    pub fn take_finished(&mut self) -> Vec<(usize, Picture)> {
+        std::mem::take(&mut self.finished)
+    }
+
+    /// 同じPDFを出しているほかのタブが描いた画像を、使えるなら使う。
+    pub fn adopt(&mut self, index: usize, picture: &Picture) {
+        let Some(page) = self.pages.get_mut(index).filter(|_| self.shown) else {
+            return;
+        };
+        if picture.width == PREVIEW_WIDTH {
+            page.preview.get_or_insert_with(|| picture.clone());
+        } else if picture.width == full_width(self.sizes[index], self.layout.width) {
+            page.full = Some(picture.clone());
+        }
+    }
+
+    /// GPUに送っている途中の画像。
+    pub fn uploading(&self) -> impl Iterator<Item = Job> {
+        self.uploads.iter().map(|upload| upload.job)
+    }
+
+    /// 裏に回ったら、戻ったときにすぐ出す分だけを残して画像を捨てる。
+    pub fn hide(&mut self, scale: f32) {
+        if !std::mem::replace(&mut self.shown, false) {
+            return;
+        }
+        self.uploads.clear();
+        self.coverage = Coverage::default();
+        self.scroll_to = Some(self.offset);
+        let top = (self.offset.y * scale) as usize;
+        let visible = self
+            .layout
+            .visible(top..top + (self.pane.y * scale) as usize);
+        for (index, page) in self.pages.iter_mut().enumerate() {
+            page.detail = None;
+            if !visible.contains(&index) {
+                page.full = None;
+            }
         }
     }
 
@@ -147,20 +252,20 @@ impl Viewer {
     }
 
     /// 拡大と縮小の操作を受け取る。
-    fn zoom_input(&mut self, ui: &egui::Ui, scale: f32) {
+    fn zoom_input(&mut self, ui: &egui::Ui, scale: f32, focused: bool) {
         let command = egui::Modifiers::COMMAND;
         let (pinch, pointer, keys, fit) = ui.input_mut(|input| {
             // 日本語配列では、`Ctrl++`をShiftなしで押すと`;`になる。
             let bigger = [egui::Key::Plus, egui::Key::Equals, egui::Key::Semicolon]
                 .into_iter()
-                .filter(|key| input.consume_key(command, *key))
+                .filter(|key| focused && input.consume_key(command, *key))
                 .count() as i32;
-            let smaller = i32::from(input.consume_key(command, egui::Key::Minus));
+            let smaller = i32::from(focused && input.consume_key(command, egui::Key::Minus));
             (
                 input.zoom_delta(),
                 input.pointer.hover_pos(),
                 ZOOM_STEP.powi(bigger - smaller),
-                input.consume_key(command, egui::Key::Num0),
+                focused && input.consume_key(command, egui::Key::Num0),
             )
         });
         let mut factor = keys;
@@ -212,20 +317,21 @@ impl Viewer {
         self.resized_at = now;
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        self.receive();
-        self.upload(ui.ctx());
+    /// 表示して、描いてほしいページを返す。`budget`は、このフレームでGPUに送れる残り。
+    pub fn show(&mut self, ui: &mut egui::Ui, focused: bool, budget: &mut usize) -> Wanted {
+        self.shown = true;
+        self.upload(ui.ctx(), budget);
         if let Some(error) = &self.error {
             let text = egui::RichText::new(error).size(16.0).color(Color32::WHITE);
             ui.centered_and_justified(|ui| ui.label(text));
-            return;
+            return Wanted::new();
         }
         if self.sizes.is_empty() {
-            return;
+            return Wanted::new();
         }
 
         let scale = ui.pixels_per_point();
-        self.zoom_input(ui, scale);
+        self.zoom_input(ui, scale, focused);
         let now = ui.input(|input| input.time);
         self.relayout(ui.max_rect().size(), scale, now);
         self.settled = now - self.resized_at >= SETTLE_SECONDS;
@@ -236,6 +342,7 @@ impl Viewer {
         // 端での跳ね返りは、拡大した直後に位置をずらすので切る。
         ui.spacing_mut().scroll.kinetic.rubber_band = false;
         let mut area = ScrollArea::both()
+            .id_salt(self.tab)
             .auto_shrink(false)
             .content_margin(egui::Margin::ZERO);
         let asked = self.scroll_to.take();
@@ -282,61 +389,49 @@ impl Viewer {
         let view = output.inner;
         let visible = self.layout.visible(view.y.start..view.y.end);
         self.evict(&visible, view);
-        let mut wanted = self.wanted(&visible, view);
         if self.uploads.len() >= MAX_UPLOADS {
-            wanted.clear();
+            return Wanted::new();
         }
-        self.renderer.request(wanted);
-    }
-
-    fn receive(&mut self) {
-        while let Some(event) = self.renderer.try_next() {
-            match event {
-                Event::Opened(Ok(sizes)) => {
-                    self.pages = sizes.iter().map(|_| Page::default()).collect();
-                    self.sizes = sizes;
-                }
-                Event::Opened(Err(error)) => self.error = Some(error),
-                Event::Rendered { job, strips } => self.uploads.push_back(Upload {
-                    job,
-                    waiting: strips.into(),
-                    done: Vec::new(),
-                }),
-            }
-        }
+        self.wanted(&visible, view)
     }
 
     /// 上限まで画像をGPUに送る。ページ全体を送り終えてから表示を切り替える。
-    fn upload(&mut self, ctx: &egui::Context) {
-        let mut budget = UPLOAD_PIXELS_PER_FRAME;
+    fn upload(&mut self, ctx: &egui::Context, budget: &mut usize) {
+        if *budget == 0 && !self.uploads.is_empty() {
+            ctx.request_repaint();
+            return;
+        }
         while let Some(upload) = self.uploads.front_mut() {
             while let Some(strip) = upload.waiting.pop_front() {
-                budget = budget.saturating_sub(strip.pixels().len());
+                *budget = budget.saturating_sub(strip.pixels().len());
                 let name = format!("page {}", upload.job.page);
                 upload
                     .done
                     .push(ctx.load_texture(name, strip, TextureOptions::LINEAR));
-                if budget == 0 {
+                if *budget == 0 {
                     break;
                 }
             }
             if upload.waiting.is_empty() {
                 let upload = self.uploads.pop_front().expect("先頭がある");
                 let page = &mut self.pages[upload.job.page];
-                let picture = Some(Picture {
+                let picture = Picture {
                     width: upload.job.width,
                     region: upload.job.region,
                     strips: upload.done,
-                });
+                };
                 if upload.job.region.is_some() {
-                    page.detail = picture;
-                } else if upload.job.width == PREVIEW_WIDTH {
-                    page.preview = picture;
+                    page.detail = Some(picture);
                 } else {
-                    page.full = picture;
+                    self.finished.push((upload.job.page, picture.clone()));
+                    if upload.job.width == PREVIEW_WIDTH {
+                        page.preview = Some(picture);
+                    } else {
+                        page.full = Some(picture);
+                    }
                 }
             }
-            if budget == 0 {
+            if *budget == 0 {
                 ctx.request_repaint();
                 return;
             }
@@ -425,35 +520,34 @@ impl Viewer {
         let uploading = self.uploads.iter().any(|upload| {
             upload.job.page == page && upload.job.width == width && covers(upload.job.region)
         });
-        (!ready && !uploading).then(|| Job {
+        (!ready && !uploading)
+            .then(|| self.job(page, width, Some(shown.grow(DETAIL_MARGIN, width, height))))
+    }
+
+    fn job(&self, page: usize, width: usize, region: Option<Region>) -> Job {
+        Job {
+            doc: self.doc,
+            tab: self.tab,
             page,
             width,
-            region: Some(shown.grow(DETAIL_MARGIN, width, height)),
-        })
+            region,
+        }
     }
 
     /// 急ぐ順に、まだ描いていないページを並べる。
-    fn wanted(&self, visible: &Range<usize>, view: Region) -> Vec<Job> {
+    fn wanted(&self, visible: &Range<usize>, view: Region) -> Wanted {
         let uploading = |job: &Job| self.uploads.iter().any(|upload| upload.job == *job);
         let previews = |pages: Vec<usize>| {
             pages.into_iter().filter_map(|page| {
                 let missing = self.pages[page].preview.is_none() && self.pages[page].full.is_none();
-                missing.then_some(Job {
-                    page,
-                    width: PREVIEW_WIDTH,
-                    region: None,
-                })
+                missing.then(|| self.job(page, PREVIEW_WIDTH, None))
             })
         };
         let fulls = |pages: Vec<usize>| {
             pages.into_iter().filter_map(|page| {
                 let width = full_width(self.sizes[page], self.layout.width);
                 let full = self.pages[page].full.as_ref();
-                (full.is_none_or(|full| full.width != width)).then_some(Job {
-                    page,
-                    width,
-                    region: None,
-                })
+                (full.is_none_or(|full| full.width != width)).then(|| self.job(page, width, None))
             })
         };
         let count = self.layout.len();
@@ -465,12 +559,14 @@ impl Viewer {
         let details = sharpen.clone().filter_map(|page| self.detail(page, view));
         let ahead = |distance| nearby(visible, count, distance, self.backward);
         let shown = || visible.clone().collect();
+        let ranked = |rank: u8| move |job: Job| (rank, job);
         previews(shown())
-            .chain(details)
-            .chain(fulls(sharpen.collect()))
-            .chain(fulls(ahead(full_ahead)))
-            .chain(previews(ahead(PREVIEW_AHEAD)))
-            .filter(|job| !uploading(job))
+            .map(ranked(0))
+            .chain(details.map(ranked(1)))
+            .chain(fulls(sharpen.collect()).map(ranked(2)))
+            .chain(fulls(ahead(full_ahead)).map(ranked(3)))
+            .chain(previews(ahead(PREVIEW_AHEAD)).map(ranked(4)))
+            .filter(|(_, job)| !uploading(job))
             .collect()
     }
 
@@ -570,12 +666,14 @@ mod tests {
     }
 
     /// 10ページのPDFを800×600の区画に出し、`frames`の操作を1フレームずつ渡す。
-    fn operate(frames: Vec<Vec<egui::Event>>) -> Viewer {
+    fn operate(frames: Vec<Vec<egui::Event>>) -> (Viewer, Wanted) {
         let size = PageSize {
             width: 595.0,
             height: 842.0,
         };
-        let mut viewer = Viewer::new(Renderer::fake(vec![size; 10]));
+        let mut viewer = Viewer::new(1, 2);
+        viewer.opened(Ok(vec![size; 10].into()));
+        let mut wanted = Wanted::new();
         let ctx = egui::Context::default();
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
         // 最後に、動きが落ち着くまで待つ。
@@ -590,11 +688,11 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ui, |ui| viewer.show(ui));
+                    .show(ui, |ui| wanted = viewer.show(ui, true, &mut 0));
             });
             output.textures_delta.clear();
         }
-        viewer
+        (viewer, wanted)
     }
 
     fn wheel(delta: f32, modifiers: egui::Modifiers) -> Vec<egui::Event> {
@@ -640,13 +738,13 @@ mod tests {
         let none = egui::Modifiers::NONE;
         let start = || vec![Vec::new(), wheel(-distance, none)];
         let settle = || vec![Vec::new(); 60];
-        let before = operate(start());
+        let before = operate(start()).0;
         let frames = [
             start(),
             settle(),
             vec![wheel(200.0, egui::Modifiers::COMMAND)],
         ];
-        let after = operate(frames.concat());
+        let after = operate(frames.concat()).0;
 
         assert!(after.layout.width > before.layout.width * 3 / 2);
         let (before, after) = (under_pointer(&before), under_pointer(&after));
@@ -661,7 +759,7 @@ mod tests {
         let start = vec![Vec::new()];
         let zoom = |keys: &[egui::Key]| {
             let keys = keys.iter().map(|k| key(*k)).collect();
-            operate([start.clone(), keys].concat()).layout.width
+            operate([start.clone(), keys].concat()).0.layout.width
         };
         use egui::Key::{Minus, Num0, Plus, Semicolon};
         assert_eq!(zoom(&[Plus]), 960);
@@ -673,9 +771,9 @@ mod tests {
     #[test]
     fn 大きく拡大したら見えている部分だけを頼む() {
         let keys = [vec![Vec::new()], vec![key(egui::Key::Plus); 12]].concat();
-        let viewer = operate(keys);
+        let (viewer, jobs) = operate(keys);
         let width = viewer.layout.width;
-        let jobs = viewer.renderer.requested();
+        let jobs: Vec<_> = jobs.into_iter().map(|(_, job)| job).collect();
         let job = jobs.iter().find(|job| job.region.is_some());
         let job = job.expect("部分の依頼がある");
         let region = job.region.unwrap();

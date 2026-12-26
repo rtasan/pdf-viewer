@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::viewer::{Coverage, Viewer};
+use crate::{viewer::Coverage, workspace::Workspace};
 
 /// 端から端まで動く時間。
 const SWEEP: Duration = Duration::from_secs(3);
@@ -38,6 +38,8 @@ enum Step {
 pub struct Bench {
     /// 測る前に拡大しておく倍率。
     zoom: f32,
+    /// 測る前に、同じPDFを2×2に分割するか。
+    split: bool,
     step: Step,
     last_frame: Option<Instant>,
     intervals: Vec<f64>,
@@ -48,9 +50,10 @@ pub struct Bench {
 }
 
 impl Bench {
-    pub fn new(zoom: f32) -> Self {
+    pub fn new(zoom: f32, split: bool) -> Self {
         Self {
             zoom,
+            split,
             step: Step::FirstPage,
             last_frame: None,
             intervals: Vec::new(),
@@ -60,15 +63,27 @@ impl Bench {
         }
     }
 
-    /// 毎フレーム、表示の前に呼ぶ。`viewer.coverage`には前のフレームの内訳が入っている。
-    pub fn drive(&mut self, ui: &egui::Ui, frame: &eframe::Frame, viewer: &mut Viewer) {
+    /// 毎フレーム、表示の前に呼ぶ。分割していれば、全部の区画を同時に動かす。
+    ///
+    /// `Viewer::coverage`には前のフレームの内訳が入っている。
+    pub fn drive(&mut self, ui: &egui::Ui, frame: &eframe::Frame, workspace: &mut Workspace) {
         let now = Instant::now();
-        let shown = viewer.coverage;
+        let mut shown = Coverage::default();
+        for viewer in workspace.shown() {
+            shown.full += viewer.coverage.full;
+            shown.preview += viewer.coverage.preview;
+            shown.blank += viewer.coverage.blank;
+        }
         let sharp = shown.full > 0 && shown.preview + shown.blank == 0;
         match self.step {
             Step::FirstPage if sharp => {
                 println!("起動から1ページ目の表示まで: {:.0} ms", process_age_ms());
-                viewer.set_zoom(self.zoom);
+                if self.split {
+                    workspace.split_in_four();
+                }
+                if self.zoom != 1.0 {
+                    workspace.shown().for_each(|v| v.set_zoom(self.zoom));
+                }
                 self.step = Step::Settle {
                     start: now,
                     next: Some(Motion::Down),
@@ -87,11 +102,18 @@ impl Bench {
                 let progress = (now - start).as_secs_f32() / SWEEP.as_secs_f32();
                 let progress = progress.min(1.0);
                 let scale = ui.pixels_per_point();
-                match motion {
-                    Motion::Down => viewer.scroll_to_part(progress, scale),
-                    Motion::Up => viewer.scroll_to_part(1.0 - progress, scale),
-                    Motion::ZoomIn => viewer.set_zoom(ZOOM.powf(progress)),
-                    Motion::ZoomOut => viewer.set_zoom(ZOOM.powf(1.0 - progress)),
+                // 分割していたら、区画ごとに文書の4分の1ずつ位置をずらす。
+                let shifted = |part: f32, index: usize| {
+                    let part = (part + index as f32 * 0.25) % 2.0;
+                    if part > 1.0 { 2.0 - part } else { part }
+                };
+                for (index, viewer) in workspace.shown().enumerate() {
+                    match motion {
+                        Motion::Down => viewer.scroll_to_part(shifted(progress, index), scale),
+                        Motion::Up => viewer.scroll_to_part(shifted(1.0 - progress, index), scale),
+                        Motion::ZoomIn => viewer.set_zoom(ZOOM.powf(progress)),
+                        Motion::ZoomOut => viewer.set_zoom(ZOOM.powf(1.0 - progress)),
+                    }
                 }
                 self.last_frame = Some(now);
                 if progress == 1.0 {
