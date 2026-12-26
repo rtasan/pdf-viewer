@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bench;
+mod fonts;
 mod layout;
 mod pdfium;
 mod renderer;
@@ -35,11 +36,6 @@ impl eframe::App for App {
                 }
                 self.viewer.show(ui);
             });
-        if let Some(error) = self.viewer.error.take() {
-            eprintln!("{error}");
-            let title = egui::ViewportCommand::Title(error);
-            ui.ctx().send_viewport_cmd(title);
-        }
         let start = Instant::now();
         wait_for_compositor();
         if let Some(bench) = &mut self.bench {
@@ -96,6 +92,7 @@ fn main() -> eframe::Result {
         "pdf-viewer",
         options,
         Box::new(move |cc| {
+            fonts::install(&cc.egui_ctx);
             repaint.attach(cc.egui_ctx.clone());
             cc.egui_ctx
                 .options_mut(|options| options.input_options.line_scroll_speed = WHEEL_STEP);
