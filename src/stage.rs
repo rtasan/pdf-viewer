@@ -182,8 +182,8 @@ impl Stage {
             let mut events = vec![event];
             // 本物のウィンドウでは、これらの組み合わせは別の出来事として届く。
             let extra = match key {
-                Key::C if modifiers.command => Some(Event::Copy),
-                Key::X if modifiers.command => Some(Event::Cut),
+                Key::C if modifiers.command_only() => Some(Event::Copy),
+                Key::X if modifiers.command_only() => Some(Event::Cut),
                 _ => None,
             };
             events.extend(extra.filter(|_| pressed));

@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -20,7 +21,7 @@ use crate::{
     sidebar::{Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     target::{Area, Destination, Spotlight},
     tie::{self, End},
-    viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
+    viewer::{Copied, UPLOAD_PIXELS_PER_FRAME, Viewer},
     web,
 };
 
@@ -784,8 +785,12 @@ impl Workspace {
                     if let Some(link) = viewer.aside.take() {
                         aside = Some((viewer.tab, link));
                     }
-                    if let Some(text) = viewer.copied.take() {
-                        ui.ctx().copy_text(text);
+                    if let Some(Copied { text, pages }) = viewer.copied.take() {
+                        let path = &self.documents[&viewer.doc].path;
+                        ui.ctx().copy_text(match pages {
+                            Some(pages) => cite(&text, path, &pages),
+                            None => text,
+                        });
                     }
                     if let Some(url) = viewer.url.take() {
                         web::open(&url);
@@ -1047,6 +1052,20 @@ fn target(pointer: Pos2, places: &[Place]) -> Option<Target> {
             None
         }
     })
+}
+
+/// 引用した文章に、どのPDFの何ページかを付ける。AIのアプリに貼って質問するときに使う。
+fn cite(text: &str, path: &Path, pages: &RangeInclusive<usize>) -> String {
+    let quote: Vec<_> = text.lines().map(|line| format!("> {line}")).collect();
+    let (first, last) = (pages.start() + 1, pages.end() + 1);
+    let pages = if first == last {
+        first.to_string()
+    } else {
+        format!("{first}〜{last}")
+    };
+    // 段落の間は1行空けないと、貼った先で1つの段落になる。
+    let quote = quote.join("\n>\n");
+    format!("{quote}\n\n{} の{pages}ページ\n", path.display())
 }
 
 #[cfg(test)]
@@ -1393,6 +1412,16 @@ mod tests {
         assert!(peeks(&mut screen));
         screen.workspace.history.set_peeks(false);
         assert!(!peeks(&mut screen));
+    }
+
+    #[test]
+    fn 引用には段落ごとの印とページが付く() {
+        let path = Path::new(r"C:\資料\論文 1.pdf");
+        assert_eq!(
+            cite("一つめ。\n二つめ。", path, &(4..=4)),
+            "> 一つめ。\n>\n> 二つめ。\n\nC:\\資料\\論文 1.pdf の5ページ\n"
+        );
+        assert!(cite("a", path, &(4..=6)).ends_with(" の5〜7ページ\n"));
     }
 
     #[test]
