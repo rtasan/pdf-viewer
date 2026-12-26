@@ -38,7 +38,7 @@ use std::{
 use bench::Bench;
 use bench_wheel::WheelBench;
 use eframe::{
-    egui::{self, Frame, ViewportBuilder},
+    egui::{self, Frame, IconData, ViewportBuilder},
     egui_glow::GlowConfiguration,
 };
 use history::History;
@@ -53,6 +53,8 @@ use workspace::Workspace;
 const WHEEL_STEP: f32 = 100.0;
 /// `Ctrl`を押しながらホイールを1目盛り動かしたときの倍率。
 const WHEEL_ZOOM: f32 = 1.2;
+/// `build.rs`で描いたアイコンの、1辺のピクセル数。
+const ICON_SIZE: u32 = 64;
 
 struct App {
     workspace: Workspace,
@@ -155,8 +157,15 @@ fn main() -> eframe::Result {
         }
     };
 
+    let icon = IconData {
+        rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")).to_vec(),
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+    };
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default().with_maximized(true),
+        viewport: ViewportBuilder::default()
+            .with_maximized(true)
+            .with_icon(icon),
         // 垂直同期は`Paced`で行う。
         glow_options: GlowConfiguration {
             vsync: false,
