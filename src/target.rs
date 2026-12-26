@@ -230,9 +230,23 @@ pub fn estimate(
     };
     let captions = LazyCell::new(|| captions_of(Caption::Figure));
     let with_table = |first: Area| {
-        let caption = whole_caption(first, &lines);
-        table(caption, texts, shapes).map(|table| table.union(caption))
+        // 題名と本体の間に罫線があれば、その下の行は題名に含めない。
+        let below = |shape: &&Area| shape.top >= first.bottom - 2.0 && shape.beside(first) > 0.0;
+        let rules = shapes.iter().filter(below).map(|shape| shape.top);
+        let rule = rules.min_by(f32::total_cmp).unwrap_or(f32::MAX);
+        let above = lines.iter().copied().filter(|line| line.top < rule);
+        let caption = whole_caption(first, &above.collect::<Vec<_>>());
+        let table = table(caption, texts, shapes)?.union(caption);
+        // 題名のすぐ上の罫線も含める。
+        let own = |shape: &&Area| {
+            let gap = caption.top - shape.bottom;
+            shape.height() < 3.0 && is_inside(**shape, table) && (-2.0..LABEL_GAP).contains(&gap)
+        };
+        let rules = shapes.iter().copied();
+        Some(rules.filter(|shape| own(&shape)).fold(table, Area::union))
     };
+
+    let formula = LazyCell::new(|| equation(line?, &lines, &read));
 
     // 図の上端を指しているなら、図とその下のキャプション。
     if let Some(start) = aim.start(shapes) {
@@ -241,7 +255,15 @@ pub fn estimate(
         if let Some(table) = tables.filter_map(with_table).find(own) {
             return Some(table);
         }
-        if let Some(figure) = aim.figure(start, line, texts, shapes, &captions) {
+        let figure = aim.figure(start, line, texts, shapes, &captions);
+        // 分数の横線だけなら、図ではなく式。
+        let is_formula = |figure: &Area| {
+            let mut own = shapes
+                .iter()
+                .filter(|shape| figure.union(**shape) == *figure);
+            own.all(|shape| shape.height() < 3.0) && formula.is_some()
+        };
+        if let Some(figure) = figure.filter(|figure| !is_formula(figure)) {
             let caption = captions.iter().copied().find(|line| {
                 let gap = line.top - figure.bottom;
                 (-2.0..FIGURE_GAP).contains(&gap) && line.beside(figure) > 0.0
@@ -273,7 +295,7 @@ pub fn estimate(
     if is_footnote(&text) {
         return Some(footnote(line, &lines));
     }
-    Some(entry(equation(line, &lines, read), &lines))
+    Some(formula.unwrap_or_else(|| entry(line, &lines)))
 }
 
 /// `area`を、すぐ下に続く同じ段の文章の、左右の端まで広げる。`down`は、上端から調べる高さ。
@@ -554,13 +576,16 @@ fn join(parts: Vec<Part>, near: impl Fn(Part, Part) -> bool) -> Vec<Area> {
     lines.into_iter().map(|line| line.area).collect()
 }
 
-/// 式なら右の端にある番号も、番号なら左にある式も含める。
-fn equation(line: Area, lines: &[Area], read: impl Fn(Area) -> String) -> Area {
-    /// 式と番号の間の、最大の長さ。
+/// 番号の付いた式なら、上下に続く行と、右の端にある番号も含めた範囲。番号を指していても同じ。
+fn equation(line: Area, lines: &[Area], read: impl Fn(Area) -> String) -> Option<Area> {
+    /// 式と番号の間の、横と縦の最大の長さ。
     const REACH: f32 = 250.0;
+    const HEIGHT: f32 = 100.0;
     let is_number = |line: &Area| {
-        let text = read(*line);
-        is_short(*line) && text.trim().starts_with('(') && text.trim().ends_with(')')
+        is_short(*line) && {
+            let text = read(*line);
+            text.trim().starts_with('(') && text.trim().ends_with(')')
+        }
     };
     let nearest = |gap: &dyn Fn(Area) -> f32| {
         let row = lines.iter().copied();
@@ -568,12 +593,67 @@ fn equation(line: Area, lines: &[Area], read: impl Fn(Area) -> String) -> Area {
         let row = row.filter(|other| (0.0..REACH).contains(&gap(*other)));
         row.min_by(|a, b| gap(*a).total_cmp(&gap(*b)))
     };
-    let other = if is_number(&line) {
-        nearest(&|formula| line.left - formula.right)
+    let level = if is_number(&line) {
+        nearest(&|formula| line.left - formula.right).map(|formula| (formula, line))
     } else {
-        nearest(&|number| number.left - line.right).filter(is_number)
+        let number = nearest(&|number| number.left - line.right).filter(is_number);
+        number.map(|number| (line, number))
     };
-    other.map_or(line, |other| line.union(other))
+    if let Some((formula, number)) = level {
+        let one = formula.union(number);
+        let whole = rows(formula, number, lines, is_number).map(|rows| rows.union(number));
+        return Some(whole.unwrap_or_else(|| entry(one, lines)));
+    }
+    // 番号が行と行の間の高さにあれば、続きの行を足すと届く。
+    let near = |number: &Area| {
+        is_short(*number)
+            && (0.0..REACH).contains(&(number.left - line.right))
+            && number.overlap(line) > -HEIGHT
+    };
+    let mut numbers: Vec<_> = lines.iter().copied().filter(near).collect();
+    numbers.sort_by(|a, b| b.overlap(line).total_cmp(&a.overlap(line)));
+    numbers.into_iter().find_map(|number| {
+        let rows = rows(line, number, lines, is_number)?;
+        (rows.overlap(number) > 0.0 && is_number(&number)).then(|| rows.union(number))
+    })
+}
+
+/// `number`の付いた式の、`formula`の上下に続く行を足す。近くに本文がなければ、見分けられない。
+fn rows(
+    formula: Area,
+    number: Area,
+    lines: &[Area],
+    is_number: impl Fn(&Area) -> bool,
+) -> Option<Area> {
+    /// 本文の左端から式までの、最小の長さ。段落の字下げより広い。
+    const MARGIN: f32 = 15.0;
+    /// 1つの行の中の、最大の空き。
+    const SPACE: f32 = 20.0;
+    // 番号は、本文の右端にそろえてある。
+    let ends = lines.iter().copied();
+    let ends = ends.filter(|line| (line.right - number.right).abs() < 5.0 && *line != number);
+    let ends: Vec<_> = ends.collect();
+    let lefts = ends.iter().map(|line| line.left + MARGIN);
+    let margin = lefts.filter(|left| *left < formula.left);
+    let margin = margin.max_by(f32::total_cmp)?;
+    let inside = |line: &Area| line.left > margin && line.right < number.left;
+    let inside: Vec<_> = lines.iter().copied().filter(inside).collect();
+    // ほかの番号のある行は、別の式。
+    let is_other = |row: Area| {
+        let mut others = ends.iter().filter(|end| end.overlap(row) > 0.0);
+        others.any(&is_number)
+    };
+    let mut whole = formula;
+    loop {
+        let next = inside.iter().copied().find(|row| {
+            let near = row.overlap(whole) > -ROW_GAP && row.beside(whole) > -SPACE;
+            near && whole.union(*row) != whole && !is_other(*row)
+        });
+        let Some(next) = next else {
+            return Some(whole);
+        };
+        whole = whole.union(next);
+    }
 }
 
 /// 2行目からを下げて書く文献なら、1件分の行をまとめる。そうでなければ1行だけ。
@@ -762,6 +842,82 @@ mod tests {
         assert_eq!(found, whole);
         let found = estimate(Some(72.0), 176.0, &texts, &shapes, &read);
         assert_eq!(found, whole);
+    }
+
+    #[test]
+    fn 手順の表は題名から下の罫線までを含める() {
+        let title = area(206.0, 103.0, 330.0, 112.0);
+        // 題名と同じ左端から、間を空けずに15行続く。
+        let step = |index: usize| {
+            let top = 118.0 + index as f32 * 12.0;
+            area(206.0, top, 300.0, top + 9.0)
+        };
+        let mut texts = vec![title];
+        texts.extend((0..15).map(step));
+        texts.push(area(206.0, 320.0, 467.0, 330.0));
+        let shapes = [100.0, 114.0, 298.0].map(rule);
+        let read = only(title, "Algorithm 1 投げる手順");
+        // 飛び先は、上の罫線のことも、題名の下のこともある。
+        for y in [98.0, 116.0] {
+            let found = estimate(Some(206.0), y, &texts, &shapes, &read);
+            assert_eq!(found, Some(area(206.0, 100.0, 467.0, 299.0)), "{y}");
+        }
+    }
+
+    /// 本文に挟まれた式。式番号は、本文の右端にそろえてある。
+    fn between(formulas: &[Area]) -> Vec<Area> {
+        let before = [area(72.0, 70.0, 520.0, 80.0), area(72.0, 85.0, 160.0, 95.0)];
+        let after = [
+            area(72.0, 176.0, 160.0, 186.0),
+            area(82.0, 191.0, 520.0, 201.0),
+        ];
+        [&before, formulas, &after].concat()
+    }
+
+    #[test]
+    fn 何行もある式は全部の行と番号を含める() {
+        let read = |area: Area| if area.left == 505.0 { "(1)" } else { "a = b" }.to_owned();
+        let texts = between(&[
+            area(200.0, 108.0, 330.0, 118.0),
+            area(215.0, 123.0, 340.0, 133.0),
+            area(200.0, 138.0, 350.0, 148.0),
+            area(505.0, 138.0, 520.0, 148.0),
+            area(203.0, 153.0, 320.0, 163.0),
+        ]);
+        for y in [104.0, 134.0] {
+            let found = estimate(Some(200.0), y, &texts, &[], read);
+            assert_eq!(found, Some(area(200.0, 108.0, 520.0, 163.0)), "{y}");
+        }
+        // 番号が、行と行の間の高さにあるとき。
+        let texts = between(&[
+            area(200.0, 120.0, 330.0, 130.0),
+            area(505.0, 131.0, 520.0, 139.0),
+            area(215.0, 140.0, 340.0, 150.0),
+        ]);
+        let whole = Some(area(200.0, 120.0, 520.0, 150.0));
+        assert_eq!(estimate(Some(200.0), 116.0, &texts, &[], read), whole);
+        // 分数の横線を、図とみなさない。
+        let bars = [
+            area(220.0, 124.0, 230.0, 124.8),
+            area(230.0, 145.0, 240.0, 145.8),
+        ];
+        let found = estimate(Some(200.0), 122.0, &texts, &bars, read);
+        assert_eq!(found, whole);
+    }
+
+    #[test]
+    fn 行ごとに番号のある式は1行だけにする() {
+        let read = |area: Area| if area.left == 505.0 { "(1)" } else { "a = b" }.to_owned();
+        let texts = between(&[
+            area(200.0, 120.0, 330.0, 130.0),
+            area(505.0, 120.0, 520.0, 130.0),
+            area(200.0, 138.0, 340.0, 148.0),
+            area(505.0, 138.0, 520.0, 148.0),
+        ]);
+        let found = estimate(Some(200.0), 116.0, &texts, &[], read);
+        assert_eq!(found, Some(area(200.0, 120.0, 520.0, 130.0)));
+        let found = estimate(Some(200.0), 134.0, &texts, &[], read);
+        assert_eq!(found, Some(area(200.0, 138.0, 520.0, 148.0)));
     }
 
     #[test]
