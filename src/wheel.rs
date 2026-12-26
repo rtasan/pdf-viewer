@@ -97,9 +97,47 @@ fn longest(delta: Vec2) -> f32 {
     }
 }
 
+/// 目標まで滑らかに動く途中の、残りの動き。
+#[derive(Default)]
+pub struct Motion(Option<Glide>);
+
+impl Motion {
+    /// まだ動いていない量。
+    pub fn left(&self) -> Vec2 {
+        let left = |glide: &Glide| glide.total - glide.moved;
+        self.0.as_ref().map_or(Vec2::ZERO, left)
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn stop(&mut self) {
+        self.0 = None;
+    }
+
+    /// 目標を`more`だけ延ばす。動いている途中なら、速さを保つ。
+    pub fn add(&mut self, now: f64, more: Vec2) {
+        let total = self.left() + more;
+        let (start, speed) = match &self.0 {
+            Some(glide) => (now, glide.speed(now)),
+            None => (now - HEAD_START, 0.0),
+        };
+        let moves = longest(total).abs() >= 0.01;
+        self.0 = moves.then(|| Glide::new(start, total, speed));
+    }
+
+    /// 前に呼んでから、時刻`now`までに動く量。
+    pub fn step(&mut self, now: f64) -> Vec2 {
+        let delta = self.0.as_mut().map_or(Vec2::ZERO, |glide| glide.step(now));
+        self.0.take_if(|glide| now >= glide.start + glide.seconds);
+        delta
+    }
+}
+
 #[derive(Default)]
 pub struct Wheel {
-    glide: Option<Glide>,
+    motion: Motion,
     modifiers: Modifiers,
     fine_until: f64,
 }
@@ -136,35 +174,15 @@ impl Wheel {
         });
         // `Ctrl`などを押し替えたら、残りの動きを別の操作に持ち越さない。指で動かし始めたときも止める。
         if modifiers != self.modifiers || fine != Vec2::ZERO {
-            self.glide = None;
+            self.motion.stop();
         }
         self.modifiers = modifiers;
 
-        let mut delta = fine;
-        if let Some(glide) = &mut self.glide {
-            delta += glide.step(now);
-        }
+        let mut delta = fine + self.motion.step(now);
         if notches != Vec2::ZERO {
-            let (left, speed) = match &self.glide {
-                Some(glide) => (glide.total - glide.moved, glide.speed(now)),
-                None => (Vec2::ZERO, 0.0),
-            };
-            let total = left + notches;
-            if longest(total).abs() < 0.01 {
-                self.glide = None;
-            } else {
-                let start = if self.glide.is_some() {
-                    now
-                } else {
-                    now - HEAD_START
-                };
-                let mut glide = Glide::new(start, total, speed);
-                delta += glide.step(now);
-                self.glide = Some(glide);
-            }
+            self.motion.add(now, notches);
+            delta += self.motion.step(now);
         }
-        self.glide
-            .take_if(|glide| now >= glide.start + glide.seconds);
 
         if delta != Vec2::ZERO {
             // `Start`の後の`Move`は、eguiがならさずそのまま使う。
@@ -178,7 +196,7 @@ impl Wheel {
                 });
             }
         }
-        self.glide.is_some()
+        self.motion.is_moving()
     }
 }
 
