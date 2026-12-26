@@ -17,7 +17,8 @@ use crate::{
     panes::TabId,
     pdfium::PageSize,
     renderer::{Ask, DocId, Job},
-    target::{Destination, Link, Spotlight, Target},
+    target::{Area, Destination, Link, Spotlight, Target},
+    text::PageText,
     web,
 };
 
@@ -50,6 +51,19 @@ const LIGHT_FADE: f64 = 0.4;
 const LIGHT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x00);
 /// 飛んだ先を、区画の上からどれだけ下に出すか（区画の高さに対する割合）。
 const JUMP_PART: f32 = 0.25;
+
+/// 選んだ文字の上に重ねる色。
+const SELECTION_COLOR: Color32 = Color32::from_rgb(0x1E, 0x90, 0xFF);
+/// 続けて押したとみなす間隔（秒）と、動いてよい距離（ポイント）。
+const PRESS_SECONDS: f64 = 0.4;
+const PRESS_REACH: f32 = 6.0;
+/// 選んでいる間、区画の端からこの距離に入ったら、その方向へ動かす。
+const EDGE: f32 = 16.0;
+/// 端に入った距離1ポイントあたりの、1秒に動く量と、その上限。
+const EDGE_SPEED: f32 = 40.0;
+const EDGE_MAX: f32 = 3000.0;
+/// 文字を覚えておくページ数の目安。
+const MAX_TEXTS: usize = 64;
 
 /// 1ページ分の画像。横帯を上から順に並べたもの。
 #[derive(Clone)]
@@ -120,6 +134,37 @@ struct Light {
     since: Option<f64>,
 }
 
+/// ページの中の点（ポイント）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Point {
+    page: usize,
+    x: f32,
+    y: f32,
+}
+
+/// 選ぶ単位。続けて押すと、単語、行に変わる。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    Char,
+    Word,
+    Line,
+}
+
+/// 選んでいる範囲。倍率を変えても、文字を読み終える前でも使えるように、点で持つ。
+#[derive(Clone, Copy, Debug)]
+struct Selection {
+    from: Point,
+    to: Point,
+    unit: Unit,
+}
+
+/// 最後に押した時刻と位置と、続けて押した回数。
+struct Press {
+    time: f64,
+    pos: Pos2,
+    count: usize,
+}
+
 /// 描く依頼と、急ぐ順（小さいほど先）。
 pub type Wanted = Vec<(u8, Job)>;
 
@@ -162,6 +207,16 @@ pub struct Viewer {
     pub coverage: Coverage,
     /// 読み終えたページのリンク。頼んだだけのページは空にしておく。
     links: HashMap<usize, Vec<Link>>,
+    /// 読み終えたページの文字。頼んだだけのページは`None`。
+    texts: HashMap<usize, Option<PageText>>,
+    selection: Option<Selection>,
+    /// ボタンを押したまま選んでいる途中か。
+    selecting: bool,
+    press: Option<Press>,
+    /// コピーを頼まれたが、まだ読んでいないページがあるか。
+    copying: bool,
+    /// コピーする文章。
+    pub copied: Option<String>,
     /// 前のフレームで位置が変わらなかったか。動いている間はリンクを読まない。
     still: bool,
     /// 描画スレッドに読んでほしいもの。
@@ -205,6 +260,12 @@ impl Viewer {
             error: None,
             coverage: Coverage::default(),
             links: HashMap::new(),
+            texts: HashMap::new(),
+            selection: None,
+            selecting: false,
+            press: None,
+            copying: false,
+            copied: None,
             still: false,
             asks: Vec::new(),
             url: None,
@@ -243,6 +304,12 @@ impl Viewer {
             error: self.error.clone(),
             coverage: Coverage::default(),
             links: HashMap::new(),
+            texts: HashMap::new(),
+            selection: None,
+            selecting: false,
+            press: None,
+            copying: false,
+            copied: None,
             still: false,
             asks: Vec::new(),
             url: None,
@@ -273,6 +340,10 @@ impl Viewer {
                 self.finished.clear();
                 self.sizes = sizes;
                 self.links.clear();
+                self.texts.clear();
+                self.selection = None;
+                self.selecting = false;
+                self.copying = false;
                 self.light = None;
                 self.reloaded = true;
                 self.error = None;
@@ -321,6 +392,10 @@ impl Viewer {
 
     pub fn linked(&mut self, page: usize, links: Vec<Link>) {
         self.links.insert(page, links);
+    }
+
+    pub fn read(&mut self, page: usize, text: PageText) {
+        self.texts.insert(page, Some(text));
     }
 
     /// 飛び先の範囲が分かった。次のフレームで飛ぶ。
@@ -398,32 +473,206 @@ impl Viewer {
         });
     }
 
-    /// ポインターの下のリンク。`origin`は、1ページ目の左上（物理ピクセル）。
-    fn link_at(&mut self, pointer: Pos2, origin: Pos2, scale: f32) -> Option<&Link> {
+    /// ポインターの下のページと、その中の位置。`origin`は、1ページ目の左上（物理ピクセル）。
+    fn point_at(&self, pointer: Pos2, origin: Pos2, scale: f32) -> Option<Point> {
         let at = pointer * scale - origin.to_vec2();
-        let row = at.y.max(0.0) as usize;
-        let index = self.layout.visible(row..row + 1).next()?;
+        let row = (at.y.max(0.0) as usize).min(self.layout.total_height().saturating_sub(1));
+        let page = self.layout.visible(row..row + 1).next()?;
+        let unit = self.layout.width as f32 / self.sizes[page].width;
+        let top = self.layout.page(page).start as f32;
+        Some(Point {
+            page,
+            x: at.x / unit,
+            y: (at.y - top) / unit,
+        })
+    }
+
+    /// 点の下のリンク。
+    fn link_at(&mut self, at: Point) -> Option<&Link> {
+        let index = at.page;
         if self.still && !self.links.contains_key(&index) {
             self.links.insert(index, Vec::new());
             self.asks.push(Ask::Links(index));
         }
-        let unit = self.layout.width as f32 / self.sizes[index].width;
-        let top = self.layout.page(index).start as f32;
-        let (x, y) = (at.x / unit, (at.y - top) / unit);
         let usable = |link: &&Link| match &link.target {
             Target::Place(_) => true,
             Target::Url(url) => web::is_safe(url),
         };
         let mut links = self.links.get(&index)?.iter().filter(usable);
-        links.find(|link| link.area.contains(x, y))
+        links.find(|link| link.area.contains(at.x, at.y))
     }
 
-    /// リンクの上でカーソルを変え、クリックされたら行き先を頼む。
+    /// ページの文字を、まだなら頼む。
+    fn want_text(&mut self, page: usize) {
+        if self.texts.contains_key(&page) {
+            return;
+        }
+        if self.selection.is_none() && self.texts.len() >= MAX_TEXTS {
+            self.texts.clear();
+        }
+        self.texts.insert(page, None);
+        self.asks.push(Ask::Text(page));
+    }
+
+    fn text(&self, page: usize) -> Option<&PageText> {
+        self.texts.get(&page)?.as_ref()
+    }
+
+    /// 選んでいる文字の、始まりと終わり（ページと、その中の番号）。何も選んでいなければ`None`。
+    fn selected(&self) -> Option<[(usize, usize); 2]> {
+        let selection = self.selection?;
+        let ends = |at: Point| {
+            let text = self.text(at.page)?;
+            let range = match selection.unit {
+                Unit::Char => {
+                    let caret = text.caret(at.x, at.y);
+                    caret..caret
+                }
+                Unit::Word => text.word(at.x, at.y),
+                Unit::Line => text.line(at.x, at.y),
+            };
+            Some([(at.page, range.start), (at.page, range.end)])
+        };
+        let (a, b) = (ends(selection.from)?, ends(selection.to)?);
+        let (start, end) = (a[0].min(b[0]), a[1].max(b[1]));
+        (start < end).then_some([start, end])
+    }
+
+    /// 選んでいる範囲のうち、このページの分。
+    fn selected_in(&self, page: usize, [start, end]: [(usize, usize); 2]) -> Option<Range<usize>> {
+        let from = if page == start.0 { start.1 } else { 0 };
+        let to = if page == end.0 { end.1 } else { usize::MAX };
+        (start.0..=end.0).contains(&page).then_some(from..to)
+    }
+
+    /// ドラッグとダブルクリックで文字を選ぶ。選んでいる途中なら`true`を返す。
+    fn select(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        origin: Pos2,
+        scale: f32,
+    ) -> bool {
+        let (now, pointer, pressed, down, dragging) = ui.input(|input| {
+            let pointer = &input.pointer;
+            (
+                input.time,
+                pointer.interact_pos(),
+                pointer.primary_pressed(),
+                pointer.primary_down(),
+                pointer.is_decidedly_dragging(),
+            )
+        });
+        let Some(pointer) = pointer else {
+            return false;
+        };
+        if pressed && response.is_pointer_button_down_on() {
+            let near = |press: &&Press| {
+                now - press.time < PRESS_SECONDS && press.pos.distance(pointer) < PRESS_REACH
+            };
+            let count = self
+                .press
+                .as_ref()
+                .filter(near)
+                .map_or(0, |press| press.count)
+                + 1;
+            self.press = Some(Press {
+                time: now,
+                pos: pointer,
+                count,
+            });
+            let unit = [Unit::Char, Unit::Word, Unit::Line][(count - 1) % 3];
+            let at = self.point_at(pointer, origin, scale);
+            self.selection = at.map(|at| Selection {
+                from: at,
+                to: at,
+                unit,
+            });
+            self.selecting = self.selection.is_some();
+            self.copying = false;
+        }
+        self.selecting &= down;
+        if !self.selecting || !dragging {
+            return false;
+        }
+        let at = self.point_at(pointer, origin, scale);
+        if let (Some(selection), Some(at)) = (&mut self.selection, at) {
+            selection.to = at;
+        }
+        self.scroll_at_edge(ui, pointer, scale);
+        true
+    }
+
+    /// 選んでいる間、ポインターが区画の端にあれば、その先が見えるように動かす。
+    fn scroll_at_edge(&mut self, ui: &egui::Ui, pointer: Pos2, scale: f32) {
+        let pane = ui.clip_rect().shrink(EDGE);
+        let speed = (pointer - pane.clamp(pointer)) * EDGE_SPEED;
+        let speed = speed.clamp(Vec2::splat(-EDGE_MAX), Vec2::splat(EDGE_MAX));
+        let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
+        let limit = (content / scale - self.pane).max(Vec2::ZERO);
+        let time = ui.input(|input| input.stable_dt).min(0.05);
+        let target = (self.offset + speed * time).clamp(Vec2::ZERO, limit);
+        if target != self.offset {
+            self.scroll_to = Some(target);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// `Ctrl+C`で、選んだ文字をコピーする。読んでいないページがあれば、読み終えてから行う。
+    fn copy(&mut self, ui: &egui::Ui, focused: bool) {
+        if let Some(Selection { from, to, .. }) = self.selection {
+            for page in from.page.min(to.page)..=from.page.max(to.page) {
+                self.want_text(page);
+            }
+        }
+        // 文字の欄で選んだものがあれば、そちらのコピーに任せる。
+        if focused && !ui.ctx().text_edit_focused() {
+            self.copying |= ui.input(|input| input.events.contains(&egui::Event::Copy));
+        }
+        if !self.copying {
+            return;
+        }
+        let Some([start, end]) = self.selected() else {
+            // 端のページを読み終えていて何も選んでいないなら、待っても変わらない。
+            let ends = self.selection.map(|own| [own.from.page, own.to.page]);
+            self.copying =
+                ends.is_some_and(|ends| ends.iter().any(|page| self.text(*page).is_none()));
+            return;
+        };
+        let part = |page| {
+            let range = self.selected_in(page, [start, end])?;
+            Some(self.text(page)?.copy(range))
+        };
+        let parts: Option<Vec<_>> = (start.0..=end.0).map(part).collect();
+        if let Some(mut parts) = parts {
+            parts.retain(|part| !part.is_empty());
+            self.copied = Some(parts.join("\n")).filter(|text| !text.is_empty());
+            self.copying = false;
+        }
+    }
+
+    /// リンクと文字の上でカーソルを変え、リンクがクリックされたら行き先を頼む。
     fn follow(&mut self, ui: &egui::Ui, origin: Pos2, scale: f32) {
         let id = egui::Id::unique(("page", self.tab));
-        let response = ui.interact(ui.clip_rect(), id, Sense::click());
+        let response = ui.interact(ui.clip_rect(), id, Sense::click_and_drag());
+        if self.select(ui, &response, origin, scale) {
+            ui.ctx().set_cursor_icon(CursorIcon::Text);
+            return;
+        }
         let pointer = response.hover_pos().or(response.interact_pointer_pos());
-        let Some(link) = pointer.and_then(|pointer| self.link_at(pointer, origin, scale)) else {
+        let Some(at) = pointer.and_then(|pointer| self.point_at(pointer, origin, scale)) else {
+            return;
+        };
+        if self.still {
+            self.want_text(at.page);
+        }
+        let Some(link) = self.link_at(at) else {
+            if self
+                .text(at.page)
+                .is_some_and(|text| text.covers(at.x, at.y))
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::Text);
+            }
             return;
         };
         let target = link.target.clone();
@@ -646,8 +895,10 @@ impl Viewer {
                 x: span(view.min.x - left / scale, view.max.x - left / scale),
                 y: span(view.min.y, view.max.y),
             };
-            self.paint(ui, origin, scale, view);
+            // 選んだ範囲が、同じフレームで見えるようにする。
             self.follow(ui, origin, scale);
+            self.copy(ui, focused);
+            self.paint(ui, origin, scale, view);
             view
         });
         let mut offset = output.state.clamped_offset();
@@ -730,6 +981,7 @@ impl Viewer {
         let painter = ui.painter();
         let to_points = |rect: Rect| rect / scale;
         let light = self.light_color(ui);
+        let selected = self.selected();
         let mut coverage = Coverage::default();
         for index in self.layout.visible(view.y.start..view.y.end) {
             let span = self.layout.page(index);
@@ -764,17 +1016,25 @@ impl Viewer {
                     painter.image(strip.id(), to_points(strip_rect), uv, Color32::WHITE);
                 }
             }
+            let unit = self.layout.width as f32 / self.sizes[index].width;
+            let place = |area: Area| {
+                let corner = |x: f32, y: f32| rect.min + Vec2::new(x, y) * unit;
+                let min = corner(area.left, area.top);
+                let max = corner(area.right, area.bottom);
+                to_points(Rect::from_min_max(min, max).intersect(rect))
+            };
+            if let Some(range) = selected.and_then(|ends| self.selected_in(index, ends))
+                && let Some(text) = self.text(index)
+            {
+                for area in text.areas(range) {
+                    let color = SELECTION_COLOR.gamma_multiply(0.35);
+                    painter.rect_filled(place(area), 0.0, color);
+                }
+            }
             if let (Some(color), Some(light)) = (light, &self.light)
                 && light.spotlight.page == index
             {
-                let unit = self.layout.width as f32 / self.sizes[index].width;
-                let area = light.spotlight.area;
-                let corner = |x: f32, y: f32| rect.min + Vec2::new(x, y) * unit;
-                let lit = Rect::from_min_max(
-                    corner(area.left, area.top),
-                    corner(area.right, area.bottom),
-                );
-                let lit = to_points(lit.intersect(rect)).expand(3.0);
+                let lit = place(light.spotlight.area).expand(3.0);
                 painter.rect_filled(lit, 3.0, color);
             }
         }
@@ -951,7 +1211,7 @@ fn nearby(visible: &Range<usize>, count: usize, distance: usize, backward: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::target::Area;
+    use crate::text::Glyph;
 
     #[test]
     fn 進む方向を先に近い順で並べる() {
@@ -1322,8 +1582,8 @@ mod tests {
         let unit = 800.0 / 595.0;
         let inside = Pos2::new(110.0 * unit, 105.0 * unit);
         pane.click(inside);
-        // リンクは、ポインターが載ったページの分だけ、1回だけ頼む。
-        assert_eq!(pane.viewer.asks, [Ask::Links(0)]);
+        // 文字とリンクは、ポインターが載ったページの分だけ、1回だけ頼む。
+        assert_eq!(pane.viewer.asks, [Ask::Text(0), Ask::Links(0)]);
         pane.viewer.asks.clear();
 
         let link = |left: f32, target| Link {
@@ -1356,6 +1616,170 @@ mod tests {
         pane.click(Pos2::new(310.0 * unit, 105.0 * unit));
         pane.click(Pos2::new(110.0 * unit, 200.0 * unit));
         assert!(pane.viewer.asks.is_empty() && pane.viewer.url.is_none());
+    }
+
+    /// 高さ10の行を、上から`top`、`top + 12`…に並べる。1文字の幅は10。
+    fn page_text(top: f32, lines: &[&str]) -> PageText {
+        let mut glyphs = Vec::new();
+        for (row, line) in lines.iter().enumerate() {
+            let top = top + row as f32 * 12.0;
+            for (index, char) in line.chars().enumerate() {
+                let left = 100.0 + index as f32 * 10.0;
+                let area = Area {
+                    left,
+                    top,
+                    right: left + 10.0,
+                    bottom: top + 10.0,
+                };
+                glyphs.push(Glyph {
+                    char,
+                    area,
+                    generated: false,
+                });
+            }
+        }
+        PageText::new(glyphs)
+    }
+
+    /// 1ページ目の中の位置（ポイント）を、区画の中の位置に直す。
+    fn on_page(x: f32, y: f32) -> Pos2 {
+        Pos2::new(x, y) * (800.0 / 595.0)
+    }
+
+    impl Pane {
+        fn press(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.press(from, true);
+            for step in 1..=4 {
+                let pos = from + (to - from) * (step as f32 / 4.0);
+                self.frame(vec![egui::Event::PointerMoved(pos)]);
+            }
+            self.press(to, false);
+        }
+
+        fn copy(&mut self) -> Option<String> {
+            self.frame(vec![egui::Event::Copy]);
+            self.viewer.copied.take()
+        }
+    }
+
+    #[test]
+    fn ドラッグで選んでコピーできる() {
+        let mut pane = Pane::new();
+        pane.viewer
+            .read(0, page_text(100.0, &["abcdefgh", "ijklmnop"]));
+        assert_eq!(pane.copy(), None);
+        pane.drag(on_page(121.0, 105.0), on_page(139.0, 117.0));
+        assert_eq!(pane.copy().unwrap(), "cdefgh ijkl");
+        // 下から上へ選んでも同じ。拡大しても変わらない。
+        pane.drag(on_page(139.0, 117.0), on_page(121.0, 105.0));
+        pane.frame(key(Key::Plus));
+        assert_eq!(pane.copy().unwrap(), "cdefgh ijkl");
+        // クリックすると選択が消える。
+        pane.click(on_page(400.0, 300.0));
+        assert_eq!(pane.copy(), None);
+        assert!(!pane.viewer.copying);
+    }
+
+    #[test]
+    fn 続けて押すと単語と行を選ぶ() {
+        let mut pane = Pane::new();
+        pane.viewer
+            .read(0, page_text(100.0, &["some words", "next line"]));
+        let word = on_page(165.0, 105.0);
+        let mut copied = Vec::new();
+        for _ in 0..4 {
+            pane.press(word, true);
+            pane.press(word, false);
+            copied.push(pane.copy());
+        }
+        let text = |text: &str| Some(text.to_owned());
+        assert_eq!(copied, [None, text("words"), text("some words"), None]);
+
+        // 2回目を押したまま動かすと、単語ごとに広がる。
+        pane.settle();
+        pane.settle();
+        pane.press(word, true);
+        pane.press(word, false);
+        pane.press(word, true);
+        pane.frame(vec![egui::Event::PointerMoved(on_page(112.0, 117.0))]);
+        assert_eq!(pane.copy().unwrap(), "words next");
+    }
+
+    #[test]
+    fn ページをまたいで選ぶと全部を読んでからコピーする() {
+        let mut pane = Pane::new();
+        pane.viewer.read(0, page_text(800.0, &["abcd"]));
+        let bottom = pane.viewer.layout.page(0).end as f32;
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, bottom - 300.0));
+        pane.settle();
+        let unit = 800.0 / 595.0;
+        let first = Pos2::new(121.0 * unit, 300.0 - (842.0 - 805.0) * unit);
+        let second = Pos2::new(119.0 * unit, 312.0 + 105.0 * unit);
+        pane.drag(first, second);
+        assert!(pane.viewer.asks.contains(&Ask::Text(1)));
+        assert_eq!(pane.copy(), None);
+        pane.viewer.read(1, page_text(100.0, &["efgh"]));
+        pane.frame(Vec::new());
+        assert_eq!(pane.viewer.copied.take().unwrap(), "cd\nef");
+
+        // 読み直したら、選択も読んだ文字も消える。
+        let sizes = Arc::clone(&pane.viewer.sizes);
+        pane.viewer.opened(Ok(sizes));
+        assert!(pane.viewer.selection.is_none() && pane.viewer.texts.is_empty());
+        assert_eq!(pane.copy(), None);
+    }
+
+    #[test]
+    fn 選びながら区画の下端に近づけると先へ動く() {
+        let mut pane = Pane::new();
+        pane.viewer.read(0, page_text(100.0, &["abcdefgh"]));
+        pane.press(on_page(121.0, 105.0), true);
+        let bottom = vec![egui::Event::PointerMoved(Pos2::new(300.0, 598.0))];
+        pane.frame(bottom);
+        pane.settle();
+        let moved = pane.viewer.offset.y;
+        assert!(moved > 50.0, "{moved}");
+        pane.press(Pos2::new(300.0, 598.0), false);
+        pane.settle();
+        let stopped = pane.viewer.offset.y;
+        pane.settle();
+        assert_eq!(pane.viewer.offset.y, stopped);
+    }
+
+    #[test]
+    fn リンクの上からドラッグすると飛ばずに選ぶ() {
+        let mut pane = Pane::new();
+        pane.viewer.read(0, page_text(100.0, &["abcdefgh"]));
+        let area = Area {
+            left: 100.0,
+            top: 100.0,
+            right: 180.0,
+            bottom: 110.0,
+        };
+        let to = Destination {
+            page: 3,
+            x: None,
+            y: None,
+        };
+        let target = Target::Place(to);
+        pane.viewer.linked(0, vec![Link { area, target }]);
+        pane.viewer.asks.clear();
+        pane.drag(on_page(121.0, 105.0), on_page(159.0, 105.0));
+        assert_eq!(pane.viewer.asks, []);
+        assert_eq!(pane.copy().unwrap(), "cdef");
     }
 
     #[test]
