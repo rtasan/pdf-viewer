@@ -181,7 +181,7 @@ impl Document {
             init();
             let handle = load(data.as_ptr(), data.len(), ptr::null());
             if handle.is_null() {
-                return Err(format!("PDFを開けない（PDFiumのエラー{}）", last_error()));
+                return Err(reason(last_error()));
             }
             let sizes = (0..page_count(handle))
                 .map(|page| {
@@ -386,6 +386,16 @@ fn read(boxes: &[(char, [f64; 4])], rect: [f64; 4]) -> String {
     };
     let chars = boxes.iter().filter(inside).map(|(char, _)| char);
     chars.take(LIMIT).collect()
+}
+
+/// PDFを開けなかった理由。番号は、PDFiumの`fpdfview.h`に合わせてある。
+fn reason(code: u32) -> String {
+    match code {
+        3 => "PDFとして読めない。壊れているか、書き出しの途中".to_owned(),
+        4 => "パスワードが必要なPDFなので、開けない".to_owned(),
+        5 => "対応していない方式で暗号化されているので、開けない".to_owned(),
+        _ => format!("PDFを開けない（PDFiumのエラー{code}）"),
+    }
 }
 
 /// 2つに分かれた文字（サロゲートペア）を1つにし、部首の記号を漢字に直す。元の番号と一緒に返す。
@@ -679,6 +689,14 @@ impl Drop for Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 開けない理由を言葉で知らせる() {
+        assert!(reason(3).contains("PDFとして読めない"));
+        assert!(reason(4).contains("パスワード"));
+        assert!(reason(5).contains("暗号化"));
+        assert!(reason(1).contains("エラー1"));
+    }
 
     #[test]
     fn 四角形の中の文字だけを順に読む() {
