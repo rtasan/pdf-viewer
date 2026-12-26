@@ -2,6 +2,8 @@
 //!
 //! 座標はすべてポイントで、ページの左上を原点とし、下へ向かって増える。
 
+use std::cell::LazyCell;
+
 /// ページの中の四角い範囲。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {
@@ -118,11 +120,11 @@ pub fn estimate(
         .filter(|line| below(*line) <= REACH)
         .min_by(|a, b| distance(*a).total_cmp(&distance(*b)));
 
-    let captions: Vec<_> = lines
-        .iter()
-        .copied()
-        .filter(|l| is_caption(&read(*l)))
-        .collect();
+    // 文字を読むのは時間がかかるので、近くに図があるときだけ全部の行を調べる。
+    let captions = LazyCell::new(|| {
+        let captions = lines.iter().filter(|line| is_caption(&read(**line)));
+        captions.copied().collect::<Vec<_>>()
+    });
 
     // 図の上端を指しているなら、図とその下のキャプション。
     let limit = line.map_or(y + REACH, |line| line.top);
@@ -143,7 +145,7 @@ pub fn estimate(
     }
 
     let line = line?;
-    if captions.contains(&line) {
+    if is_caption(&read(line)) {
         // キャプションの上に図があれば含める。
         let above = |shape: &&Area| {
             let gap = line.top - shape.bottom;
@@ -268,9 +270,32 @@ fn lines(parts: Vec<Area>, read: impl Fn(Area) -> String) -> Vec<Area> {
                 .trim_start()
                 .starts_with(|c: char| c.is_alphanumeric() || c == '[')
     };
-    let mut lines = join(join(parts, words), heading);
+    let joined = bands(parts).into_iter().flat_map(|band| {
+        let mut parts = join(band, words);
+        // 番号は本文の左にあるので、左から順につなぐ。
+        parts.sort_by(|a, b| a.left.total_cmp(&b.left));
+        join(parts, heading)
+    });
+    let mut lines: Vec<_> = joined.collect();
     lines.sort_by(|a, b| a.top.total_cmp(&b.top));
     lines
+}
+
+/// 縦に重ならないものどうしを比べなくて済むように、上から順に分ける。
+fn bands(mut parts: Vec<Area>) -> Vec<Vec<Area>> {
+    parts.sort_by(|a, b| a.top.total_cmp(&b.top));
+    let mut bands = Vec::new();
+    let mut band: Vec<Area> = Vec::new();
+    let mut bottom = f32::MIN;
+    for part in parts {
+        if part.top >= bottom {
+            bands.push(std::mem::take(&mut band));
+        }
+        bottom = bottom.max(part.bottom);
+        band.push(part);
+    }
+    bands.push(band);
+    bands
 }
 
 /// 番号くらいの長さしかないか。
@@ -279,31 +304,22 @@ fn is_short(line: Area) -> bool {
 }
 
 /// 縦に重なっていて、`near`が左右のつながりを認めたものをまとめる。
-fn join(mut parts: Vec<Area>, near: impl Fn(Area, Area) -> bool) -> Vec<Area> {
-    let mut index = 0;
-    while index < parts.len() {
-        let line = parts[index];
-        let joins = |other: Area| {
-            let small = line.height().min(other.height());
-            let ordered = if line.left <= other.left {
-                (line, other)
-            } else {
-                (other, line)
-            };
-            line.overlap(other) > small * 0.3 && near(ordered.0, ordered.1)
-        };
-        let other = (0..parts.len()).find(|other| *other != index && joins(parts[*other]));
-        match other {
-            Some(other) => {
-                parts[index] = line.union(parts[other]);
-                parts.swap_remove(other);
-                // 広がったので、前に離れていたものも見直す。
-                index = 0;
-            }
-            None => index += 1,
+fn join(parts: Vec<Area>, near: impl Fn(Area, Area) -> bool) -> Vec<Area> {
+    let joins = |a: Area, b: Area| {
+        let small = a.height().min(b.height());
+        let (left, right) = if a.left <= b.left { (a, b) } else { (b, a) };
+        a.overlap(b) > small * 0.3 && near(left, right)
+    };
+    // どれもつながっていないものだけが入る。
+    let mut lines: Vec<Area> = Vec::new();
+    for mut part in parts {
+        // まとめると広がるので、つながるものがなくなるまで探し直す。続きは最後の方に多い。
+        while let Some(index) = lines.iter().rposition(|line| joins(part, *line)) {
+            part = part.union(lines.remove(index));
         }
+        lines.push(part);
     }
-    parts
+    lines
 }
 
 /// 番号だけを指していたら、左にある式も含める。
@@ -381,6 +397,25 @@ mod tests {
             };
             text.to_owned()
         }
+    }
+
+    #[test]
+    fn 文字のかたまりが何千もあっても比べる回数は増えすぎない() {
+        let part = |index: usize| {
+            let (column, row) = ((index % 100) as f32, (index / 100) as f32);
+            let (left, top) = (column * 6.0, row * 12.0);
+            area(left, top, left + 4.0, top + 10.0)
+        };
+        let parts: Vec<_> = (0..5000).map(part).collect();
+        let count = std::cell::Cell::new(0);
+        let near = |left: Area, right: Area| {
+            count.set(count.get() + 1);
+            right.left - left.right < 3.0
+        };
+        let lines = join(parts, near);
+        assert_eq!(lines.len(), 50);
+        assert!(lines.iter().all(|line| line.width() == 598.0));
+        assert!(count.get() < 20_000, "{}回", count.get());
     }
 
     #[test]
