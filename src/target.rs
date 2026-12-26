@@ -22,6 +22,11 @@ impl Area {
         self.bottom - self.top
     }
 
+    /// 左右の中央。
+    fn middle(self) -> f32 {
+        self.left.midpoint(self.right)
+    }
+
     pub fn contains(self, x: f32, y: f32) -> bool {
         (self.left..=self.right).contains(&x) && (self.top..=self.bottom).contains(&y)
     }
@@ -79,8 +84,12 @@ pub struct Spotlight {
     pub band: bool,
 }
 
-/// 飛び先から文字までが、これより離れていたら推定しない。
+/// 飛び先から文字までが、これより離れていたら推定しない。章の見出しの上は、広く空いている。
+const FAR: f32 = 130.0;
+/// 飛び先や図の上下で、関係のある文字を探す範囲。
 const REACH: f32 = 60.0;
+/// 段と段の間の、中央までの長さの目安。
+const HALF_GUTTER: f32 = 15.0;
 /// 図の部品どうしと、図とキャプションの間が、これより空いていたら別のものとみなす。
 const FIGURE_GAP: f32 = 24.0;
 /// 同じ高さに並んだ図は、横にこれだけ空いていても1つの図とみなす。
@@ -93,9 +102,107 @@ const FIGURE_HEIGHT: f32 = 20.0;
 const ENTRY_LINES: usize = 12;
 const LINE_PITCH: f32 = 1.75;
 
+/// 飛び先の点。
+struct Aim {
+    x: Option<f32>,
+    y: f32,
+    /// 飛び先のある段の、右端の位置。
+    edge: Option<f32>,
+}
+
+impl Aim {
+    fn new(x: Option<f32>, y: f32, lines: &[Area]) -> Self {
+        // 飛び先は段の左端にあることが多いので、そこから始まる行の右端を、段の右端とみなす。
+        let edge = x.and_then(|x| {
+            let own = |line: &&Area| (-5.0..30.0).contains(&(line.left - x));
+            let rights = lines.iter().filter(own).map(|line| line.right);
+            rights.max_by(f32::total_cmp)
+        });
+        Self { x, y, edge }
+    }
+
+    /// 飛び先と同じ段にあるか。
+    fn in_column(&self, area: Area) -> bool {
+        let Some(x) = self.x else {
+            return true;
+        };
+        // 図や式は、段の幅より狭く、中央に置いてあることが多い。
+        let edge = self.edge.map(|edge| edge + HALF_GUTTER);
+        let inside = area.left >= x && edge.is_none_or(|edge| area.middle() < edge);
+        inside || (area.left - 30.0 <= x && x <= area.right + 2.0)
+    }
+
+    /// 飛び先から、下にある行までの長さ。
+    fn below(&self, line: Area) -> f32 {
+        (line.top - self.y).max(0.0)
+    }
+
+    /// 飛び先から、右にある行の左端までの長さ。
+    fn aside(&self, line: Area) -> f32 {
+        self.x.map_or(0.0, |x| (line.left - x).max(0.0))
+    }
+
+    /// 段の中央に置いてあるか。
+    fn is_centered(&self, line: Area) -> bool {
+        let left = self.aside(line);
+        let right = self.edge.map(|edge| edge - line.right);
+        left > 30.0 && right.is_some_and(|right| (left - right).abs() < 20.0)
+    }
+
+    /// 飛び先が指していそうな行ほど小さい。
+    fn distance(&self, line: Area) -> f32 {
+        let aside = self.aside(line);
+        // 飛び先の高さにかかっていて右にずれている行は、前の文献の続きであることが多い。
+        let rest = line.top < self.y && aside > 5.0 && !self.is_centered(line);
+        // 飛び先が行の右端にあるなら、右の段の行を指していることが多い。
+        let end = self.x.is_some_and(|x| x > line.right - 2.0);
+        self.below(line) + aside * if rest { 3.0 } else { 0.1 } + if end { 5.0 } else { 0.0 }
+    }
+
+    /// 飛び先の高さを含むか、すぐ下にある行。
+    fn line(&self, lines: &[Area]) -> Option<Area> {
+        let near = |line: &Area| {
+            self.in_column(*line)
+                && line.top.midpoint(line.bottom) >= self.y - 1.0
+                && self.below(*line) <= FAR
+        };
+        let lines = lines.iter().copied().filter(near);
+        lines.min_by(|a, b| self.distance(*a).total_cmp(&self.distance(*b)))
+    }
+
+    /// 飛び先のすぐ下から始まる図。`line`は、飛び先が指していそうな行。
+    fn figure(
+        &self,
+        line: Option<Area>,
+        texts: &[Area],
+        shapes: &[Area],
+        captions: &LazyCell<Vec<Area>, impl FnOnce() -> Vec<Area>>,
+    ) -> Option<Area> {
+        // 上にあるものは、前の図や、文章の罫線。
+        let own = |shape: &&Area| shape.top >= self.y - 6.0;
+        let shapes: Vec<_> = shapes.iter().filter(own).copied().collect();
+        let starts = |shape: &Area| shape.top <= self.y + FIGURE_GAP && self.in_column(*shape);
+        let start = shapes.iter().copied().find(starts)?;
+        let shape = grow(start, None, &shapes, captions);
+        if shape.height() < FIGURE_HEIGHT {
+            return None;
+        }
+        let figure = with_labels(shape, texts, captions);
+        // 図の題名ではない文字が、図の上や左にあれば、そちらを指している。
+        let other = line.is_some_and(|line| {
+            let centered = (line.middle() - start.middle()).abs() < 10.0;
+            let title = centered && self.aside(line) > 5.0 && figure.union(line) == figure;
+            let left = line.right < figure.left && line.overlap(figure) > 0.0;
+            (line.top < start.top && !title) || (left && self.below(line) < FIGURE_GAP)
+        });
+        (!other).then_some(figure)
+    }
+}
+
 /// ページの上の`x`と`y`が指すものの範囲。推定できなければ`None`。
 ///
-/// `texts`は文字のかたまり、`shapes`は文字以外（画像と線）の範囲。`read`は範囲の中の文字を読む。
+/// `texts`は文字のかたまりをPDFに書かれた順に並べたもので、`shapes`は文字以外（画像と線）の範囲。
+/// `read`は範囲の中の文字を読む。
 pub fn estimate(
     x: Option<f32>,
     y: f32,
@@ -103,23 +210,11 @@ pub fn estimate(
     shapes: &[Area],
     read: impl Fn(Area) -> String,
 ) -> Option<Area> {
-    let near = |area: &&Area| area.bottom > y - REACH && area.top < y + 400.0;
-    let lines = lines(texts.iter().filter(near).copied().collect(), &read);
-    // 右にずれているのは、隣の段であることが多い。
-    let in_column = |area: Area| x.is_none_or(|x| area.left - 30.0 <= x && x <= area.right + 2.0);
-
-    // 飛び先の高さを含むか、すぐ下にある行。
-    let below = |line: Area| (line.top - y).max(0.0);
-    // 左右にずれている行は、離れているものとして扱う。
-    let aside = |line: Area| x.map_or(0.0, |x| (line.left - x).max(x - line.right).max(0.0));
-    let distance = |line: Area| below(line) + aside(line) * 3.0;
-    let line = lines
-        .iter()
-        .copied()
-        .filter(|line| in_column(*line) && (line.top + line.bottom) / 2.0 >= y - 1.0)
-        .filter(|line| below(*line) <= REACH)
-        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)));
-
+    let lines = lines(texts, |area| {
+        area.bottom > y - REACH && area.top < y + 400.0
+    });
+    let aim = Aim::new(x, y, &lines);
+    let line = aim.line(&lines);
     // 文字を読むのは時間がかかるので、近くに図があるときだけ全部の行を調べる。
     let captions = LazyCell::new(|| {
         let captions = lines.iter().filter(|line| is_caption(&read(**line)));
@@ -127,21 +222,13 @@ pub fn estimate(
     });
 
     // 図の上端を指しているなら、図とその下のキャプション。
-    let limit = line.map_or(y + REACH, |line| line.top);
-    let starts_here = |shape: &&Area| {
-        in_column(**shape) && shape.top >= y - 6.0 && shape.top <= limit.min(y + FIGURE_GAP)
-    };
-    if let Some(start) = shapes.iter().copied().find(|shape| starts_here(&shape)) {
-        let figure = grow(start, None, shapes, &captions);
-        if figure.height() >= FIGURE_HEIGHT {
-            let figure = with_labels(figure, texts, &captions, &read);
-            let caption = captions.iter().copied().find(|line| {
-                let gap = line.top - figure.bottom;
-                (-2.0..FIGURE_GAP).contains(&gap) && line.beside(figure) > 0.0
-            });
-            let caption = caption.map(|caption| whole_caption(caption, &lines));
-            return Some(caption.map_or(figure, |caption| figure.union(caption)));
-        }
+    if let Some(figure) = aim.figure(line, texts, shapes, &captions) {
+        let caption = captions.iter().copied().find(|line| {
+            let gap = line.top - figure.bottom;
+            (-2.0..FIGURE_GAP).contains(&gap) && line.beside(figure) > 0.0
+        });
+        let caption = caption.map(|caption| whole_caption(caption, &lines));
+        return Some(caption.map_or(figure, |caption| figure.union(caption)));
     }
 
     let line = line?;
@@ -155,21 +242,17 @@ pub fn estimate(
         let figure =
             figure.map(|start| grow(start, Some(line), &above_only(shapes, line.top), &captions));
         let figure = figure.filter(|figure| figure.height() >= FIGURE_HEIGHT);
-        let figure = figure.map(|figure| with_labels(figure, texts, &captions, &read));
+        let figure = figure.map(|figure| with_labels(figure, texts, &captions));
         let caption = whole_caption(line, &lines);
         return Some(figure.map_or(caption, |figure| figure.union(caption)));
     }
-    let line = equation(line, &read(line), &lines);
-    Some(entry(line, &lines))
+    Some(entry(equation(line, &lines, read), &lines))
 }
 
 /// `area`を、すぐ下に続く同じ段の文章の、左右の端まで広げる。`down`は、上端から調べる高さ。
 pub fn column(area: Area, down: f32, texts: &[Area]) -> Area {
     let bottom = area.bottom.max(area.top + down);
-    let near = |text: &&Area| text.bottom > area.top && text.top < bottom;
-    let lines = lines(texts.iter().filter(near).copied().collect(), |_| {
-        String::new()
-    });
+    let lines = lines(texts, |text| text.bottom > area.top && text.top < bottom);
     let own = lines.into_iter().filter(|line| line.beside(area) > 0.0);
     own.fold(area, |whole, line| Area {
         left: whole.left.min(line.left),
@@ -225,18 +308,11 @@ fn grow(start: Area, own: Option<Area>, shapes: &[Area], captions: &[Area]) -> A
 }
 
 /// 図のすぐ外にある、軸の名前や目盛りなどの短い文字を含める。
-fn with_labels(
-    figure: Area,
-    texts: &[Area],
-    captions: &[Area],
-    read: impl Fn(Area) -> String,
-) -> Area {
+fn with_labels(figure: Area, texts: &[Area], captions: &[Area]) -> Area {
     // 図の中の文字は、数が多いことがあり、範囲も変えないので除く。
-    let outside = |text: &&Area| {
-        let inside = figure.union(**text) == figure;
-        !inside && text.overlap(figure) > -REACH
-    };
-    let lines = lines(texts.iter().filter(outside).copied().collect(), read);
+    let lines = lines(texts, |text| {
+        figure.union(text) != figure && text.overlap(figure) > -REACH
+    });
     let mut whole = figure;
     loop {
         let label = |line: &Area| {
@@ -254,44 +330,47 @@ fn with_labels(
     }
 }
 
-/// 同じ行の文字をまとめる。2段組の、隣の段とはまとめない。
-fn lines(parts: Vec<Area>, read: impl Fn(Area) -> String) -> Vec<Area> {
-    // 段の間は10ポイントほどしかないので、普通は語の間より広くは空けない。
-    let words = |left: Area, right: Area| {
-        let large = left.height().max(right.height());
-        -left.beside(right) < (large * 0.6).min(8.0)
-    };
-    // 見出しや文献の番号と本文の間は、段の間より広いことがある。行の端の式番号とは区別する。
-    let heading = |left: Area, right: Area| {
-        let large = left.height().max(right.height());
-        -left.beside(right) < large * 1.3
-            && is_short(left)
-            && read(left)
-                .trim_start()
-                .starts_with(|c: char| c.is_alphanumeric() || c == '[')
-    };
-    let joined = bands(parts).into_iter().flat_map(|band| {
-        let mut parts = join(band, words);
-        // 番号は本文の左にあるので、左から順につなぐ。
-        parts.sort_by(|a, b| a.left.total_cmp(&b.left));
-        join(parts, heading)
+/// 行にまとめている途中の文字。`first`と`last`は、PDFに書かれた順の番号。
+#[derive(Clone, Copy)]
+struct Part {
+    area: Area,
+    first: usize,
+    last: usize,
+}
+
+/// `texts`のうち`near`が選んだものを、同じ行どうしでまとめる。2段組の、隣の段とはまとめない。
+fn lines(texts: &[Area], near: impl Fn(Area) -> bool) -> Vec<Area> {
+    let parts = texts.iter().enumerate().filter(|(_, area)| near(**area));
+    let parts = parts.map(|(index, area)| Part {
+        area: *area,
+        first: index,
+        last: index,
     });
-    let mut lines: Vec<_> = joined.collect();
+    let joins = |left: Part, right: Part| {
+        let gap = -left.area.beside(right.area);
+        let large = left.area.height().max(right.area.height());
+        // 見出しの番号と題名の間や、行をそろえるために広げた語の間は、10ポイントほどしかない
+        // 段の間より広いことがある。続けて書かれていれば、同じ行とみなす。
+        let follows = left.last + 1 == right.first;
+        gap < (large * 0.6).min(8.0) || (follows && gap < large * 2.0)
+    };
+    let bands = bands(parts.collect()).into_iter();
+    let mut lines: Vec<_> = bands.flat_map(|band| join(band, joins)).collect();
     lines.sort_by(|a, b| a.top.total_cmp(&b.top));
     lines
 }
 
 /// 縦に重ならないものどうしを比べなくて済むように、上から順に分ける。
-fn bands(mut parts: Vec<Area>) -> Vec<Vec<Area>> {
-    parts.sort_by(|a, b| a.top.total_cmp(&b.top));
+fn bands(mut parts: Vec<Part>) -> Vec<Vec<Part>> {
+    parts.sort_by(|a, b| a.area.top.total_cmp(&b.area.top));
     let mut bands = Vec::new();
-    let mut band: Vec<Area> = Vec::new();
+    let mut band: Vec<Part> = Vec::new();
     let mut bottom = f32::MIN;
     for part in parts {
-        if part.top >= bottom {
+        if part.area.top >= bottom {
             bands.push(std::mem::take(&mut band));
         }
-        bottom = bottom.max(part.bottom);
+        bottom = bottom.max(part.area.bottom);
         band.push(part);
     }
     bands.push(band);
@@ -304,37 +383,53 @@ fn is_short(line: Area) -> bool {
 }
 
 /// 縦に重なっていて、`near`が左右のつながりを認めたものをまとめる。
-fn join(parts: Vec<Area>, near: impl Fn(Area, Area) -> bool) -> Vec<Area> {
-    let joins = |a: Area, b: Area| {
-        let small = a.height().min(b.height());
-        let (left, right) = if a.left <= b.left { (a, b) } else { (b, a) };
-        a.overlap(b) > small * 0.3 && near(left, right)
+fn join(parts: Vec<Part>, near: impl Fn(Part, Part) -> bool) -> Vec<Area> {
+    let joins = |a: Part, b: Part| {
+        let small = a.area.height().min(b.area.height());
+        let (left, right) = if a.area.left <= b.area.left {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        a.area.overlap(b.area) > small * 0.3 && near(left, right)
     };
     // どれもつながっていないものだけが入る。
-    let mut lines: Vec<Area> = Vec::new();
+    let mut lines: Vec<Part> = Vec::new();
     for mut part in parts {
         // まとめると広がるので、つながるものがなくなるまで探し直す。続きは最後の方に多い。
         while let Some(index) = lines.iter().rposition(|line| joins(part, *line)) {
-            part = part.union(lines.remove(index));
+            let line = lines.remove(index);
+            part = Part {
+                area: part.area.union(line.area),
+                first: part.first.min(line.first),
+                last: part.last.max(line.last),
+            };
         }
         lines.push(part);
     }
-    lines
+    lines.into_iter().map(|line| line.area).collect()
 }
 
-/// 番号だけを指していたら、左にある式も含める。
-fn equation(number: Area, text: &str, lines: &[Area]) -> Area {
+/// 式なら右の端にある番号も、番号なら左にある式も含める。
+fn equation(line: Area, lines: &[Area], read: impl Fn(Area) -> String) -> Area {
     /// 式と番号の間の、最大の長さ。
     const REACH: f32 = 250.0;
-    let text = text.trim();
-    if !(text.starts_with('(') && text.ends_with(')') && is_short(number)) {
-        return number;
-    }
-    let gap = |line: Area| number.left - line.right;
-    let beside = |line: &Area| number.overlap(*line) > 0.0 && (0.0..REACH).contains(&gap(*line));
-    let lines = lines.iter().copied().filter(beside);
-    let formula = lines.min_by(|a, b| gap(*a).total_cmp(&gap(*b)));
-    formula.map_or(number, |formula| formula.union(number))
+    let is_number = |line: &Area| {
+        let text = read(*line);
+        is_short(*line) && text.trim().starts_with('(') && text.trim().ends_with(')')
+    };
+    let nearest = |gap: &dyn Fn(Area) -> f32| {
+        let row = lines.iter().copied();
+        let row = row.filter(|other| line.overlap(*other) > 0.0);
+        let row = row.filter(|other| (0.0..REACH).contains(&gap(*other)));
+        row.min_by(|a, b| gap(*a).total_cmp(&gap(*b)))
+    };
+    let other = if is_number(&line) {
+        nearest(&|formula| line.left - formula.right)
+    } else {
+        nearest(&|number| number.left - line.right).filter(is_number)
+    };
+    other.map_or(line, |other| line.union(other))
 }
 
 /// 2行目からを下げて書く文献なら、1件分の行をまとめる。そうでなければ1行だけ。
@@ -400,6 +495,121 @@ mod tests {
     }
 
     #[test]
+    fn 章の見出しは飛び先より離れていても見つける() {
+        // 章の始まりのページ。飛び先はページの上端にある。
+        let texts = [
+            area(87.0, 190.0, 260.0, 210.0),
+            area(87.0, 260.0, 500.0, 270.0),
+        ];
+        let found = estimate(Some(86.0), 100.0, &texts, &[], plain);
+        assert_eq!(found, Some(texts[0]));
+        // 離れすぎていれば、関係のない文字とみなす。
+        assert_eq!(estimate(Some(86.0), -30.0, &texts, &[], plain), None);
+    }
+
+    #[test]
+    fn 段の中央に置いた狭い図と式も見つける() {
+        let title = area(150.0, 220.0, 420.0, 230.0);
+        let texts = [title, area(72.0, 260.0, 500.0, 270.0)];
+        let shapes = [area(200.0, 100.0, 372.0, 210.0)];
+        // 飛び先の横の位置は、図ではなく段の左端になる。
+        let found = estimate(Some(72.0), 95.0, &texts, &shapes, caption(title));
+        assert_eq!(found, Some(area(150.0, 100.0, 420.0, 230.0)));
+
+        let texts = [
+            area(72.0, 80.0, 500.0, 90.0),
+            area(236.0, 100.0, 336.0, 115.0),
+            area(72.0, 125.0, 500.0, 135.0),
+        ];
+        let found = estimate(Some(72.0), 96.0, &texts, &[], plain);
+        assert_eq!(found, Some(texts[1]));
+    }
+
+    #[test]
+    fn 上に題名のある図も図全体になる() {
+        let texts = [
+            // 図の題名と、図の後の本文。
+            area(250.0, 102.0, 330.0, 112.0),
+            area(72.0, 330.0, 520.0, 340.0),
+        ];
+        let shapes = [area(180.0, 117.0, 400.0, 300.0)];
+        let whole = Some(area(180.0, 102.0, 400.0, 300.0));
+        assert_eq!(estimate(Some(72.0), 97.0, &texts, &shapes, plain), whole);
+        // 左端にあれば、図の前にある見出しとみなす。
+        let texts = [area(72.0, 102.0, 130.0, 112.0), texts[1]];
+        let shapes = [area(72.0, 117.0, 400.0, 300.0)];
+        let found = estimate(Some(72.0), 97.0, &texts, &shapes, plain);
+        assert_eq!(found, Some(texts[0]));
+    }
+
+    #[test]
+    fn 飛び先より上の罫線や図は含めない() {
+        // 脚注の上の線と、その上にある図。
+        let texts = [area(72.0, 712.0, 400.0, 720.0)];
+        let shapes = [
+            area(72.0, 640.0, 520.0, 690.0),
+            area(72.0, 706.0, 200.0, 706.4),
+        ];
+        let found = estimate(Some(82.0), 704.0, &texts, &shapes, plain);
+        assert_eq!(found, Some(texts[0]));
+    }
+
+    #[test]
+    fn 見出しの右に並んだ図は選ばない() {
+        let texts = [
+            area(72.0, 100.0, 252.0, 112.0),
+            area(87.0, 122.0, 540.0, 132.0),
+        ];
+        let shapes = [area(273.0, 100.0, 375.0, 200.0)];
+        let found = estimate(Some(72.0), 98.0, &texts, &shapes, plain);
+        assert_eq!(found, Some(texts[0]));
+    }
+
+    #[test]
+    fn 右の段の少し左を指していても左の段の行を選ばない() {
+        // ACMの書式で組んだ文献の値。飛び先は、左の段の行末に重なる。
+        let texts = [
+            area(51.6, 456.0, 293.9, 464.4),
+            area(51.6, 502.8, 293.9, 511.5),
+            area(308.0, 446.0, 552.0, 454.0),
+            area(308.0, 465.0, 552.0, 473.0),
+            area(317.0, 475.0, 552.0, 483.0),
+            area(308.0, 486.0, 552.0, 494.0),
+        ];
+        let found = estimate(Some(294.5), 463.3, &texts, &[], plain);
+        assert_eq!(found, Some(area(308.0, 465.0, 552.0, 483.0)));
+    }
+
+    #[test]
+    fn 飛び先が語の右端にあっても次の行を選ばない() {
+        let texts = [
+            area(72.0, 105.0, 106.0, 114.0),
+            area(72.0, 124.0, 400.0, 133.0),
+        ];
+        let found = estimate(Some(107.0), 96.0, &texts, &[], plain);
+        assert_eq!(found, Some(texts[0]));
+    }
+
+    #[test]
+    fn 長い番号や書体の変わる行でも途中で切れない() {
+        // 「2.11.2　右寄せ，左寄せ，センタリング」の値。
+        let texts = [
+            area(144.4, 375.5, 177.4, 383.3),
+            area(192.0, 373.4, 352.2, 384.3),
+            area(144.0, 397.8, 500.0, 407.7),
+        ];
+        let found = estimate(Some(143.7), 373.0, &texts, &[], plain);
+        assert_eq!(found, Some(area(144.4, 373.4, 352.2, 384.3)));
+        // 脚注の値。語の間が、行をそろえるために広がっている。
+        let texts = [
+            area(104.7, 730.7, 292.5, 739.5),
+            area(299.5, 731.4, 430.9, 739.4),
+        ];
+        let found = estimate(Some(108.5), 727.5, &texts, &[], plain);
+        assert_eq!(found, Some(area(104.7, 730.7, 430.9, 739.5)));
+    }
+
+    #[test]
     fn 文字のかたまりが何千もあっても比べる回数は増えすぎない() {
         let part = |index: usize| {
             let (column, row) = ((index % 100) as f32, (index / 100) as f32);
@@ -407,12 +617,17 @@ mod tests {
             area(left, top, left + 4.0, top + 10.0)
         };
         let parts: Vec<_> = (0..5000).map(part).collect();
+        let parts = parts.into_iter().enumerate().map(|(index, area)| Part {
+            area,
+            first: index,
+            last: index,
+        });
         let count = std::cell::Cell::new(0);
-        let near = |left: Area, right: Area| {
+        let near = |left: Part, right: Part| {
             count.set(count.get() + 1);
-            right.left - left.right < 3.0
+            right.area.left - left.area.right < 3.0
         };
-        let lines = join(parts, near);
+        let lines = join(parts.collect(), near);
         assert_eq!(lines.len(), 50);
         assert!(lines.iter().all(|line| line.width() == 598.0));
         assert!(count.get() < 20_000, "{}回", count.get());
@@ -562,6 +777,7 @@ mod tests {
     fn 二段組の隣の段は含めない() {
         let texts = [
             area(48.0, 100.0, 300.0, 110.0),
+            area(48.0, 114.0, 300.0, 124.0),
             area(312.0, 100.0, 330.0, 110.0),
             area(338.0, 100.0, 563.0, 110.0),
         ];
@@ -577,9 +793,10 @@ mod tests {
             // 左の段の見出し。番号と題名の間は、段の間より広い。
             area(72.0, 100.0, 80.0, 112.0),
             area(94.5, 100.0, 299.0, 112.0),
-            area(307.0, 101.0, 540.0, 111.0),
             // 左の段の式番号。
             area(288.0, 201.0, 299.0, 211.0),
+            // 右の段。
+            area(307.0, 101.0, 540.0, 111.0),
             area(307.0, 200.0, 540.0, 210.0),
         ];
         let read = |area: Area| {
@@ -589,7 +806,7 @@ mod tests {
         let heading = estimate(Some(72.0), 95.0, &texts, &[], read);
         assert_eq!(heading, Some(area(72.0, 100.0, 299.0, 112.0)));
         let number = estimate(Some(288.0), 195.0, &texts, &[], read);
-        assert_eq!(number, Some(texts[3]));
+        assert_eq!(number, Some(texts[2]));
     }
 
     #[test]
@@ -614,8 +831,10 @@ mod tests {
             let number = area.left == 527.0;
             (if number { "(2)" } else { "a = b" }).to_owned()
         };
-        let found = estimate(Some(526.0), 95.0, &texts, &[], read);
-        assert_eq!(found, Some(area(380.0, 95.0, 538.0, 118.0)));
+        let whole = Some(area(380.0, 95.0, 538.0, 118.0));
+        assert_eq!(estimate(Some(526.0), 95.0, &texts, &[], read), whole);
+        // 式を指していたら、番号も含める。
+        assert_eq!(estimate(Some(380.0), 93.0, &texts, &[], read), whole);
     }
 
     #[test]
