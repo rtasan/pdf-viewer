@@ -145,7 +145,7 @@ impl Workspace {
         let rect = whole.with_max_x(split);
         let open = self.active().map(|tab| self.viewers[&tab].doc);
         let open = open.map(|doc| self.documents[&doc].path.as_path());
-        if let Some(path) = self.sidebar.show(ui, rect, &self.history, open) {
+        if let Some(path) = self.sidebar.show(ui, rect, &mut self.history, open) {
             self.open(Path::new(&path));
         }
         let response = show_sash(ui, "sidebar sash", line, false);
@@ -168,6 +168,10 @@ impl Workspace {
         self.panes = panes;
         for (tab, Tab { path, place }) in tabs {
             let doc = self.document(path.into());
+            // 前回読めなかったPDFは、読めたときに初めて記録する。
+            if place.is_none() {
+                self.documents.get_mut(&doc).expect("今作った").opening = true;
+            }
             self.add_viewer(tab, doc, place);
         }
     }
@@ -207,9 +211,8 @@ impl Workspace {
         }
         let doc = self.panes.new_id();
         let document = Document {
-            // 前回読めなかったPDFは、まだ記録にない。
-            opening: !self.history.knows(&path),
             path,
+            opening: false,
             loading: false,
             sizes: None,
             place: None,
@@ -781,6 +784,7 @@ fn target(pointer: Pos2, places: &[Place]) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidebar::FILTER_HEIGHT;
 
     const SCREEN: Vec2 = Vec2::new(1000.0, 600.0);
 
@@ -1147,12 +1151,53 @@ mod tests {
         assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
         screen.key(Key::B);
         // 1行目はフォルダ、2行目がファイル。
-        screen.click(Pos2::new(60.0, 12.0), egui::PointerButton::Primary);
+        screen.click(
+            Pos2::new(60.0, FILTER_HEIGHT + 12.0),
+            egui::PointerButton::Primary,
+        );
         assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
-        screen.click(Pos2::new(60.0, 36.0), egui::PointerButton::Primary);
+        screen.click(
+            Pos2::new(60.0, FILTER_HEIGHT + 36.0),
+            egui::PointerButton::Primary,
+        );
         assert_eq!(screen.names(), ["a.pdf *old.pdf b.pdf", "*b.pdf"]);
         screen.key(Key::B);
         assert!(!screen.workspace.history.sidebar().shown);
+    }
+
+    #[test]
+    fn 絞り込んでenterで開きescで元に戻せる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        for name in ["検定.pdf", "回帰.pdf"] {
+            let path = std::path::absolute(name).unwrap();
+            screen.workspace.history.opened(&path);
+        }
+        screen.key(Key::B);
+        let filter = Pos2::new(100.0, FILTER_HEIGHT / 2.0);
+        let press = |screen: &mut Screen, key| {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            screen.frame(vec![event], Modifiers::NONE);
+            screen.frame(Vec::new(), Modifiers::NONE);
+        };
+        let write = |screen: &mut Screen, text: &str| {
+            screen.click(filter, egui::PointerButton::Primary);
+            screen.frame(vec![egui::Event::Text(text.to_owned())], Modifiers::NONE);
+        };
+        write(&mut screen, "検定");
+        press(&mut screen, Key::Escape);
+        // 消えた後は、新しい順の先頭に戻る。
+        let first = Pos2::new(60.0, FILTER_HEIGHT + 36.0);
+        screen.click(first, egui::PointerButton::Primary);
+        assert_eq!(screen.names(), ["a.pdf *回帰.pdf"]);
+        write(&mut screen, "検定");
+        press(&mut screen, Key::Enter);
+        assert_eq!(screen.names(), ["a.pdf 回帰.pdf *検定.pdf"]);
     }
 
     #[test]
@@ -1214,6 +1259,19 @@ mod tests {
         for (index, job) in four.iter().enumerate() {
             assert!(!four[..index].iter().any(|other| job.same_picture(other)));
         }
+    }
+
+    #[test]
+    fn 履歴から消したpdfは復元しても履歴に戻らない() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let path = std::path::absolute("a.pdf").unwrap();
+        screen.workspace.history.opened(&path);
+        screen.workspace.history.remove(&path);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let screen = screen.restart();
+        assert_eq!(screen.names(), ["*a.pdf"]);
+        assert!(screen.workspace.documents.values().all(|d| !d.opening));
+        assert_eq!(screen.workspace.history.files().count(), 0);
     }
 
     #[derive(Debug)]
