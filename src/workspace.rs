@@ -953,7 +953,12 @@ impl Workspace {
             let Area { top, bottom, .. } = spotlight.area;
             let part = (spotlight.gap - top) / (bottom - top).max(0.1);
             let at = target.mark.min.y + target.mark.height() * part;
-            tie::show(ui.painter(), link, target, at, !spotlight.band);
+            let lane = self.tie.as_ref().and_then(|tie| {
+                let (page, area) = tie.link;
+                let viewer = self.viewers.get(&tie.from)?;
+                viewer.lane(page, area, ui.pixels_per_point())
+            });
+            tie::show(ui.painter(), link, lane, target, at, !spotlight.band);
         }
     }
 

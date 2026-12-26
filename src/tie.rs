@@ -9,6 +9,8 @@ const FAINT: f32 = 0.35;
 const WIDTH: f32 = 1.5;
 /// 区画の境目から、曲がり始める所と曲がり終わる所までの長さ（ポイント）。
 const BEND: f32 = 40.0;
+/// 段の境目で、隣の段の行の間に移るまでの長さ。
+const GUTTER: f32 = 10.0;
 /// 区画の端との間。
 const EDGE: f32 = 2.0;
 /// 枠と、囲む文字や図との間。
@@ -23,6 +25,23 @@ pub struct End {
     pub mark: Rect,
 }
 
+/// 両端で水平になる3次曲線。
+fn bend(from: Pos2, to: Pos2) -> impl Iterator<Item = Pos2> {
+    const STEPS: usize = 24;
+    (0..=STEPS).map(move |step| {
+        let t = step as f32 / STEPS as f32;
+        let middle = (from.x + to.x) / 2.0;
+        let mix = |a: f32, b: f32, c: f32, d: f32| {
+            let u = 1.0 - t;
+            u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+        };
+        Pos2::new(
+            mix(from.x, middle, middle, to.x),
+            mix(from.y, from.y, to.y, to.y),
+        )
+    })
+}
+
 impl End {
     fn is_visible(self) -> bool {
         self.pane.intersects(self.mark)
@@ -31,8 +50,9 @@ impl End {
 
 /// リンクの下から行の間を進み、区画の境目で曲がって、参照先の横に着く道。
 ///
-/// `at`は参照先に着く高さ。両方が画面の外にあるときや、区画が左右に並んでいないときは`None`。
-fn route(link: End, target: End, at: f32) -> Option<Vec<Pos2>> {
+/// `lane`は、リンクの右に隣の段があるときの、その段の左端と行の間の高さ。`at`は参照先に着く高さ。
+/// 両方が画面の外にあるときや、区画が左右に並んでいないときは`None`。
+fn route(link: End, lane: Option<Pos2>, target: End, at: f32) -> Option<Vec<Pos2>> {
     if !link.is_visible() && !target.is_visible() {
         return None;
     }
@@ -62,24 +82,19 @@ fn route(link: End, target: End, at: f32) -> Option<Vec<Pos2>> {
         at.clamp(shown.0, shown.1),
     );
 
-    let from = Pos2::new(start.x.max(link_pane.1 - BEND), start.y);
-    let to = Pos2::new(end.x.min(target_pane.0 + BEND), end.y);
-    const STEPS: usize = 24;
-    let curve = (0..=STEPS).map(|step| {
-        let t = step as f32 / STEPS as f32;
-        // 両端で水平になる3次曲線。
-        let middle = (from.x + to.x) / 2.0;
-        let mix = |a: f32, b: f32, c: f32, d: f32| {
-            let u = 1.0 - t;
-            u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
-        };
-        Pos2::new(
-            mix(from.x, middle, middle, to.x),
-            mix(from.y, from.y, to.y, to.y),
-        )
-    });
     let mut points = vec![start];
-    points.extend(curve);
+    let mut from = Pos2::new(start.x.max(link_pane.1 - BEND), start.y);
+    // 右へ進むときは、段の境目で隣の段の行の間に移る。
+    let lane = lane.filter(|lane| {
+        let shown = start.y == link.mark.max.y && within(lane.y, link.pane) == lane.y;
+        mirror > 0.0 && shown && start.x < lane.x - GUTTER && lane.x < from.x
+    });
+    if let Some(lane) = lane {
+        points.extend(bend(Pos2::new(lane.x - GUTTER, start.y), lane));
+        from.y = lane.y;
+    }
+    let to = Pos2::new(end.x.min(target_pane.0 + BEND), end.y);
+    points.extend(bend(from, to));
     points.push(end);
     points.dedup_by(|a, b| (*a - *b).length() < 0.01);
     points.iter_mut().for_each(|point| point.x *= mirror);
@@ -92,8 +107,8 @@ fn within(y: f32, pane: Rect) -> f32 {
     y.clamp((pane.min.y + EDGE).min(bottom), bottom)
 }
 
-/// 線と、両端を囲む枠を描く。`at`は参照先に着く高さ。`framed`が偽なら、参照先は囲まない。
-pub fn show(painter: &Painter, link: End, target: End, at: f32, framed: bool) {
+/// 線と、両端を囲む枠を描く。`lane`と`at`は`route`と同じ。`framed`が偽なら、参照先は囲まない。
+pub fn show(painter: &Painter, link: End, lane: Option<Pos2>, target: End, at: f32, framed: bool) {
     let outside = |end: End, around: f32| End {
         mark: end.mark.expand(around),
         ..end
@@ -109,7 +124,7 @@ pub fn show(painter: &Painter, link: End, target: End, at: f32, framed: bool) {
             painter.rect_stroke(end.mark, 2.0, stroke, StrokeKind::Middle);
         }
     }
-    if let Some(points) = route(link, target, at) {
+    if let Some(points) = route(link, lane, target, at) {
         painter.line(points, stroke);
     }
 }
@@ -147,14 +162,36 @@ mod tests {
 
     /// 参照先の真ん中に着ける。
     fn meet(link: End, target: End) -> Option<Vec<Pos2>> {
-        route(link, target, target.mark.center().y)
+        route(link, None, target, target.mark.center().y)
+    }
+
+    #[test]
+    fn 段の境目で隣の段の行の間に移る() {
+        let link = rect(100.0, 300.0, 10.0, 12.0);
+        let (a, b) = ends(link, rect(800.0, 500.0, 300.0, 200.0));
+        let lane = Pos2::new(400.0, 318.0);
+        let points = route(a, Some(lane), b, 600.0).unwrap();
+        assert!(points.windows(2).all(|pair| pair[0].x < pair[1].x));
+        for point in &points {
+            assert!(point.x > 390.0 || point.y == 312.0, "{point}");
+            let across = (400.0..660.0).contains(&point.x);
+            assert!(!across || point.y == 318.0, "{point}");
+        }
+        // リンクが画面の外に出たら、区画の端をまっすぐ進む。
+        let (a, b) = ends(link.translate(Vec2::new(0.0, -400.0)), b.mark);
+        let points = route(a, Some(lane), b, 600.0).unwrap();
+        assert!(
+            points
+                .iter()
+                .all(|point| point.x > 659.0 || point.y == 32.0)
+        );
     }
 
     #[test]
     fn 決めた高さで参照先に着く() {
         let link = rect(100.0, 300.0, 10.0, 12.0);
         let (a, b) = ends(link, rect(800.0, 500.0, 300.0, 200.0));
-        let end = |at| *route(a, b, at).unwrap().last().unwrap();
+        let end = |at| *route(a, None, b, at).unwrap().last().unwrap();
         assert_eq!(end(520.0), Pos2::new(800.0, 520.0));
         // 参照先から外れる高さなら、端に着ける。
         assert_eq!(end(490.0), Pos2::new(800.0, 500.0));

@@ -579,6 +579,18 @@ impl Viewer {
         inside.then(|| self.in_pages(page, area).translate(self.corner.to_vec2()) / scale)
     }
 
+    /// リンクから右へ進む線が隣の段に入る所の、最後に描いた画面での位置。
+    pub fn lane(&self, page: usize, link: Area, scale: f32) -> Option<Pos2> {
+        let (x, y) = self.text(page)?.lane(link)?;
+        let spot = Area {
+            left: x,
+            top: y,
+            right: x,
+            bottom: y,
+        };
+        Some(self.on_screen(page, spot, scale)?.min)
+    }
+
     /// 見えている範囲の上端の、ページと、その中の高さ（ポイント）。
     fn top(&self) -> (usize, f32) {
         self.place
