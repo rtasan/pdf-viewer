@@ -11,6 +11,7 @@ mod panes;
 mod pdfium;
 mod presence;
 mod renderer;
+mod search;
 mod sidebar;
 mod single;
 mod target;

@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
     sync::Arc,
+    time::Duration,
 };
 
 use eframe::egui::{
@@ -17,6 +18,7 @@ use crate::{
     panes::TabId,
     pdfium::PageSize,
     renderer::{Ask, DocId, Job},
+    search::{self, CURRENT_COLOR, FOUND_COLOR, Search},
     target::{Area, Destination, Link, Spotlight, Target},
     text::PageText,
     web,
@@ -62,8 +64,13 @@ const EDGE: f32 = 16.0;
 /// 端に入った距離1ポイントあたりの、1秒に動く量と、その上限。
 const EDGE_SPEED: f32 = 40.0;
 const EDGE_MAX: f32 = 3000.0;
-/// 文字を覚えておくページ数の目安。
+/// 文字を覚えておくページ数の目安。超えたら、見えている所からこれだけ離れたページを忘れる。
 const MAX_TEXTS: usize = 64;
+const KEPT_TEXTS: usize = 16;
+/// 選んだ文字を検索の言葉にするときの、長さの上限。
+const MAX_QUERY: usize = 100;
+/// 1フレームで、検索の件数を数える時間。残りは次のフレームに回す。
+const COUNT_TIME: Duration = Duration::from_millis(3);
 
 /// 1ページ分の画像。横帯を上から順に並べたもの。
 #[derive(Clone)]
@@ -217,6 +224,11 @@ pub struct Viewer {
     copying: bool,
     /// コピーする文章。
     pub copied: Option<String>,
+    search: Option<Search>,
+    /// 最後に検索した言葉。次に欄を出したときに入れておく。
+    last_query: String,
+    /// 検索のために、描画スレッドに文章を読んでほしいページ。空なら、前に頼んだ分を取り消す。
+    pub reads: Option<Vec<usize>>,
     /// 前のフレームで位置が変わらなかったか。動いている間はリンクを読まない。
     still: bool,
     /// 描画スレッドに読んでほしいもの。
@@ -266,6 +278,9 @@ impl Viewer {
             press: None,
             copying: false,
             copied: None,
+            search: None,
+            last_query: String::new(),
+            reads: None,
             still: false,
             asks: Vec::new(),
             url: None,
@@ -310,6 +325,9 @@ impl Viewer {
             press: None,
             copying: false,
             copied: None,
+            search: None,
+            last_query: String::new(),
+            reads: None,
             still: false,
             asks: Vec::new(),
             url: None,
@@ -345,6 +363,11 @@ impl Viewer {
                 self.selecting = false;
                 self.copying = false;
                 self.light = None;
+                if let Some(mut search) = self.search.take() {
+                    search.reload(self.sizes.len(), self.top());
+                    self.reads = Some(search.order());
+                    self.search = Some(search);
+                }
                 self.reloaded = true;
                 self.error = None;
             }
@@ -405,8 +428,9 @@ impl Viewer {
 
     /// `Alt+←`と`Alt+→`、マウスの戻る・進むボタンで、飛ぶ前と後の場所を行き来する。
     fn travel(&mut self, ui: &egui::Ui) {
-        // 文字の欄では、`Alt+←`は語の移動に使う。
-        let typing = ui.ctx().text_edit_focused();
+        // 文字の欄では、`Alt+←`は語の移動に使う。検索の欄では、見つけた所から戻れる方を選ぶ。
+        let searching = self.search.as_ref().is_some_and(Search::is_typing);
+        let typing = ui.ctx().text_edit_focused() && !searching;
         let pressed = |key, button| {
             ui.input_mut(|input| {
                 let key = !typing && input.consume_key(Modifiers::ALT, key);
@@ -427,6 +451,9 @@ impl Viewer {
             self.light = None;
             self.scroll_to = None;
             self.restore(place);
+            if let Some(search) = &mut self.search {
+                search.left = false;
+            }
         }
     }
 
@@ -436,41 +463,161 @@ impl Viewer {
             return;
         };
         // 頼んだ後に読み直して、ページが減っていることがある。
-        let Some(size) = self.sizes.get(spotlight.page) else {
+        if spotlight.page >= self.sizes.len() {
             return;
-        };
-        let pane = self.pane * scale;
-        let width = self.layout.width as f32;
-        let unit = width / size.width;
-        let area = spotlight.area;
-
-        let page = self.layout.page(spotlight.page);
-        let top = page.start as f32 + area.top * unit;
-        // 大きい図は、下端が切れないように上へ寄せる。
-        let spare = (pane.y * 0.95 - area.height() * unit).max(0.0);
-        let y = top - (pane.y * JUMP_PART).min(spare);
-
-        // 横は、飛び先がはみ出すときだけ動かす。
-        let mut x = self.offset.x * scale;
-        let left = margin(self.layout.width, pane.x) + area.left * unit;
-        let across = area.width() * unit;
-        if !spotlight.band && (left < x || left + across > x + pane.x) {
-            x = left - ((pane.x - across) / 2.0).max(0.0);
         }
-        let content = Vec2::new(width, self.layout.total_height() as f32);
-        let limit = (content - pane).max(Vec2::ZERO);
-        let target = Vec2::new(x, y).clamp(Vec2::ZERO, limit) / scale;
-        if (target - self.offset).length() >= 1.0
-            && let Some(here) = self.place
-        {
-            self.back.push(here);
-            self.forward.clear();
+        let target = self.target(spotlight.page, spotlight.area, !spotlight.band, scale);
+        if (target - self.offset).length() >= 1.0 {
+            self.leave();
         }
         self.scroll_to = Some(target);
         self.light = Some(Light {
             spotlight,
             since: None,
         });
+    }
+
+    /// 今の場所を、戻れるように覚える。
+    fn leave(&mut self) {
+        if let Some(here) = self.place {
+            self.back.push(here);
+            self.forward.clear();
+        }
+    }
+
+    /// `area`を見やすい高さに出す位置。`across`なら、横も見える所まで動かす。
+    fn target(&self, page: usize, area: Area, across: bool, scale: f32) -> Vec2 {
+        let pane = self.pane * scale;
+        let place = self.place_of(page, area, scale);
+        // 大きい図は、下端が切れないように上へ寄せる。
+        let spare = (pane.y * 0.95 - place.height()).max(0.0);
+        let y = place.min.y - (pane.y * JUMP_PART).min(spare);
+
+        // 横は、飛び先がはみ出すときだけ動かす。
+        let mut x = self.offset.x * scale;
+        if across && (place.min.x < x || place.max.x > x + pane.x) {
+            x = place.min.x - ((pane.x - place.width()) / 2.0).max(0.0);
+        }
+        let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
+        let limit = (content - pane).max(Vec2::ZERO);
+        Vec2::new(x, y).clamp(Vec2::ZERO, limit) / scale
+    }
+
+    /// ページの中の範囲が、文書全体のどこにあるか（物理ピクセル）。
+    fn place_of(&self, page: usize, area: Area, scale: f32) -> Rect {
+        let unit = self.layout.width as f32 / self.sizes[page].width;
+        let left = margin(self.layout.width, self.pane.x * scale);
+        let corner = Pos2::new(left, self.layout.page(page).start as f32);
+        Rect::from_min_max(
+            corner + Vec2::new(area.left, area.top) * unit,
+            corner + Vec2::new(area.right, area.bottom) * unit,
+        )
+    }
+
+    /// 見えている範囲の上端の、ページと、その中の高さ（ポイント）。
+    fn top(&self) -> (usize, f32) {
+        let top = self.place.map(|place| place.top);
+        top.filter(|top| top.page < self.sizes.len())
+            .map_or((0, 0.0), |top| {
+                (top.page, top.part * self.sizes[top.page].height)
+            })
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// 検索の欄を出す。文字を選んでいれば、その言葉を探す。
+    pub fn open_search(&mut self) {
+        let chosen = self.chosen();
+        if let Some(search) = &mut self.search {
+            search.focus(chosen);
+            return;
+        }
+        let (typed, start) = chosen.unwrap_or_else(|| (self.last_query.clone(), self.top()));
+        let search = Search::new(self.sizes.len(), start, typed);
+        self.reads = Some(search.order());
+        self.search = Some(search);
+    }
+
+    pub fn close_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            search.typed().clone_into(&mut self.last_query);
+            self.reads = Some(Vec::new());
+        }
+    }
+
+    /// 選んでいる短い言葉と、その場所。
+    fn chosen(&self) -> Option<(String, (usize, f32))> {
+        let [start, end] = self.selected()?;
+        let text = self.text(start.0).filter(|_| start.0 == end.0)?;
+        let chosen = text.copy(start.1..end.1).trim().to_owned();
+        let short = !chosen.is_empty() && chosen.chars().count() <= MAX_QUERY;
+        let top = text.areas(start.1..end.1).next()?.top;
+        (short && !chosen.contains('\n')).then_some((chosen, (start.0, top)))
+    }
+
+    /// 検索のために読んだ、ページの文章。
+    pub fn read_plain(&mut self, page: usize, text: String) {
+        if let Some(search) = &mut self.search {
+            search.read(page, text);
+        }
+    }
+
+    /// 検索を進め、次の所が決まったら見える位置に出す。
+    fn find(&mut self, ui: &egui::Ui, scale: f32) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        if search.count(COUNT_TIME) {
+            ui.ctx().request_repaint();
+        }
+        let mut wanted = None;
+        let found = search.settle(
+            |page| self.texts.get(&page)?.as_ref(),
+            |page| wanted = Some(page),
+        );
+        if let Some(page) = wanted {
+            self.want_text(page);
+        }
+        if let Some((page, area)) = found {
+            // 上は、検索の欄に隠れる分を除く。
+            let hidden = search::HEIGHT + search::MARGIN * 2.0;
+            let mut view = Rect::from_min_size(self.offset.to_pos2(), self.pane) * scale;
+            view.min.y += hidden * scale;
+            let target = self.target(page, area, true, scale);
+            let far = (target - self.offset).length() >= 1.0;
+            if far && !view.contains_rect(self.place_of(page, area, scale)) {
+                // 何か所見て回っても、1回で元の場所に戻れるようにする。
+                if !std::mem::replace(&mut search.left, true) {
+                    self.leave();
+                }
+                self.scroll_to = Some(target);
+            }
+        }
+        self.search = Some(search);
+    }
+
+    /// 検索の欄を出し、操作を受け取る。
+    fn show_search(&mut self, ui: &mut egui::Ui, visible: &Range<usize>, focused: bool) {
+        let top = self.top();
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let id = egui::Id::unique(("search", self.tab));
+        let answer = search.show(ui, id, focused);
+        if answer.typed {
+            // 前に探した所から離れていたら、今見ている所から探し直す。
+            let page = search.current_page().unwrap_or(search.start().0);
+            let start = search.start();
+            search.restart(if visible.contains(&page) { start } else { top });
+        }
+        if answer != search::Answer::default() {
+            ui.ctx().request_repaint();
+        }
+        if answer.closed {
+            self.close_search();
+        }
     }
 
     /// ポインターの下のページと、その中の位置。`origin`は、1ページ目の左上（物理ピクセル）。
@@ -506,9 +653,6 @@ impl Viewer {
     fn want_text(&mut self, page: usize) {
         if self.texts.contains_key(&page) {
             return;
-        }
-        if self.selection.is_none() && self.texts.len() >= MAX_TEXTS {
-            self.texts.clear();
         }
         self.texts.insert(page, None);
         self.asks.push(Ask::Text(page));
@@ -856,6 +1000,7 @@ impl Viewer {
         let now = ui.input(|input| input.time);
         self.relayout(ui.max_rect().size(), scale, now);
         self.jump(scale);
+        self.find(ui, scale);
         self.settled = now - self.resized_at >= SETTLE_SECONDS;
         if !self.settled {
             ui.ctx().request_repaint();
@@ -927,6 +1072,11 @@ impl Viewer {
         let view = output.inner;
         let visible = self.layout.visible(view.y.start..view.y.end);
         self.evict(&visible, view);
+        self.forget_texts(&visible);
+        if !self.fast && self.search.as_ref().is_some_and(|own| !own.is_empty()) {
+            visible.clone().for_each(|page| self.want_text(page));
+        }
+        self.show_search(ui, &visible, focused);
         if self.uploads.len() >= MAX_UPLOADS {
             return Wanted::new();
         }
@@ -1023,6 +1173,22 @@ impl Viewer {
                 let max = corner(area.right, area.bottom);
                 to_points(Rect::from_min_max(min, max).intersect(rect))
             };
+            let text = self.texts.get(&index).and_then(Option::as_ref);
+            if let (Some(search), Some(text)) = (&mut self.search, text)
+                && !search.is_empty()
+            {
+                let current = search.current_in(index);
+                for (number, areas) in search.areas(index, text).iter().enumerate() {
+                    let color = if current == Some(number) {
+                        CURRENT_COLOR.gamma_multiply(0.55)
+                    } else {
+                        FOUND_COLOR.gamma_multiply(0.45)
+                    };
+                    for area in areas {
+                        painter.rect_filled(place(*area), 0.0, color);
+                    }
+                }
+            }
             if let Some(range) = selected.and_then(|ends| self.selected_in(index, ends))
                 && let Some(text) = self.text(index)
             {
@@ -1133,6 +1299,24 @@ impl Viewer {
             .chain(previews(ahead(PREVIEW_AHEAD)).map(ranked(4)))
             .filter(|(_, job)| !uploading(job))
             .collect()
+    }
+
+    /// 離れたページの文字を忘れ、メモリが増え続けないようにする。
+    fn forget_texts(&mut self, visible: &Range<usize>) {
+        if self.texts.len() <= MAX_TEXTS {
+            return;
+        }
+        let chosen = self.selection.map_or(0..0, |Selection { from, to, .. }| {
+            from.page.min(to.page)..from.page.max(to.page) + 1
+        });
+        let near = visible.start.saturating_sub(KEPT_TEXTS)..visible.end + KEPT_TEXTS;
+        let current = self.search.as_ref().and_then(Search::current_page);
+        let keep =
+            |page: usize| near.contains(&page) || chosen.contains(&page) || current == Some(page);
+        self.texts.retain(|page, _| keep(*page));
+        if let Some(search) = &mut self.search {
+            search.forget(keep);
+        }
     }
 
     /// 離れたページの画像を捨て、メモリが増え続けないようにする。
@@ -1740,6 +1924,195 @@ mod tests {
         pane.viewer.opened(Ok(sizes));
         assert!(pane.viewer.selection.is_none() && pane.viewer.texts.is_empty());
         assert_eq!(pane.copy(), None);
+    }
+
+    /// 1、4、8ページ目に`word`がある文書で、検索の欄を出す。
+    fn searching() -> Pane {
+        let mut pane = Pane::new();
+        pane.viewer.open_search();
+        assert_eq!(pane.viewer.reads.take().unwrap().len(), 10);
+        for page in 0..10 {
+            let text = if [0, 3, 7].contains(&page) {
+                "a word"
+            } else {
+                ""
+            };
+            let text = page_text(400.0, &[text]);
+            pane.viewer.read_plain(page, text.plain().text);
+        }
+        pane.settle();
+        pane
+    }
+
+    impl Pane {
+        fn write(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.to_owned())]);
+            self.answer();
+        }
+
+        fn enter(&mut self, modifiers: Modifiers) {
+            self.frame(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ]);
+            self.frame(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            self.answer();
+        }
+
+        /// 頼まれた文字を返しながら、落ち着くまで待つ。
+        fn answer(&mut self) {
+            for _ in 0..20 {
+                for ask in std::mem::take(&mut self.viewer.asks) {
+                    if let Ask::Text(page) = ask {
+                        self.viewer.read(page, page_text(400.0, &["a word"]));
+                    }
+                }
+                self.frame(Vec::new());
+            }
+        }
+
+        fn page(&self) -> usize {
+            self.viewer.layout.anchor(self.viewer.offset.y + 200.0).page
+        }
+    }
+
+    #[test]
+    fn 検索で順に動いても1回で元の場所に戻れる() {
+        let mut pane = searching();
+        // 見えている所にあれば動かない。
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, 300.0));
+        pane.settle();
+        pane.write("word");
+        assert_eq!((pane.page(), pane.viewer.offset.y), (0, 300.0));
+        assert!(pane.viewer.back.is_empty());
+        let next = Modifiers::NONE;
+        let pages: Vec<_> = [next, next, Modifiers::SHIFT]
+            .into_iter()
+            .map(|modifiers| {
+                pane.enter(modifiers);
+                pane.page()
+            })
+            .collect();
+        assert_eq!(pages, [3, 7, 3]);
+        assert_eq!(pane.viewer.back.len(), 1);
+        pane.alt(Key::ArrowLeft);
+        assert!((pane.viewer.offset.y - 300.0).abs() < 1.0);
+        // 戻った後にまた進んでも、同じように戻れる。
+        pane.enter(next);
+        assert_eq!((pane.page(), pane.viewer.back.len()), (7, 1));
+    }
+
+    #[test]
+    fn 変換が決まるまでは探さない() {
+        use egui::ImeEvent::{Commit, Preedit};
+        let mut pane = searching();
+        pane.write("a word");
+        pane.enter(Modifiers::NONE);
+        assert_eq!(pane.page(), 3);
+        let write = |pane: &mut Pane, events: Vec<egui::ImeEvent>| {
+            pane.frame(events.into_iter().map(egui::Event::Ime).collect());
+            pane.answer();
+        };
+        let draft = |text: &str| Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        };
+        write(&mut pane, vec![draft("し")]);
+        assert_eq!(pane.page(), 3);
+        // やめたら、前の結果のまま。
+        write(&mut pane, vec![draft("")]);
+        assert_eq!(pane.page(), 3);
+        write(
+            &mut pane,
+            vec![draft("s"), draft(""), Commit("s".to_owned())],
+        );
+        assert!(
+            pane.viewer
+                .search
+                .as_ref()
+                .unwrap()
+                .current_page()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn 離れた所で打ち直すとそこから探す() {
+        let mut pane = searching();
+        pane.write("x");
+        assert_eq!(pane.page(), 0);
+        let fifth = pane.viewer.layout.page(4).start as f32;
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, fifth));
+        pane.settle();
+        let back = vec![egui::Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }];
+        pane.frame(back);
+        pane.write("word");
+        assert_eq!(pane.page(), 7);
+    }
+
+    #[test]
+    fn 選んだ短い言葉で検索しescで閉じる() {
+        let mut pane = Pane::new();
+        pane.viewer
+            .read(0, page_text(100.0, &["abcdefgh", "ijklmnop"]));
+        pane.drag(on_page(121.0, 105.0), on_page(159.0, 105.0));
+        pane.viewer.open_search();
+        let typed = |pane: &Pane| {
+            let search = pane.viewer.search.as_ref();
+            search.map(|search| search.typed().to_owned())
+        };
+        assert_eq!(typed(&pane).unwrap(), "cdef");
+        pane.settle();
+        // 入っている言葉は選ばれているので、打つと入れ替わる。
+        pane.write("gh");
+        assert_eq!(typed(&pane).unwrap(), "gh");
+        pane.viewer.reads = None;
+        pane.frame(vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(typed(&pane), None);
+        // 残りの読み込みを取り消す。
+        assert_eq!(pane.viewer.reads.take(), Some(Vec::new()));
+        // 選んでいなければ、前の言葉で始める。
+        pane.click(on_page(400.0, 300.0));
+        pane.viewer.open_search();
+        assert_eq!(typed(&pane).unwrap(), "gh");
+    }
+
+    #[test]
+    fn 検索しながら進んでも覚える文字は増え続けない() {
+        let mut pane = Pane::new();
+        let size = pane.viewer.sizes[0];
+        pane.viewer.opened(Ok(vec![size; 300].into()));
+        pane.viewer.open_search();
+        for page in 0..300 {
+            let text = page_text(400.0, &["a word"]);
+            pane.viewer.read_plain(page, text.plain().text);
+        }
+        pane.settle();
+        pane.write("word");
+        for _ in 0..200 {
+            pane.enter(Modifiers::NONE);
+        }
+        assert_eq!(pane.page(), 200);
+        let most = pane.viewer.texts.len();
+        assert!((1..=MAX_TEXTS + 2).contains(&most), "{most}");
     }
 
     #[test]

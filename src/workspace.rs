@@ -244,6 +244,7 @@ impl Workspace {
         let Some(viewer) = self.viewers.remove(&tab) else {
             return;
         };
+        self.renderer.read(viewer.doc, tab, Vec::new());
         if self.viewers.values().all(|other| other.doc != viewer.doc) {
             self.documents.remove(&viewer.doc);
             self.renderer.close(viewer.doc);
@@ -456,6 +457,11 @@ impl Workspace {
                         viewer.read(page, text);
                     }
                 }
+                Event::Read { tab, page, text } => {
+                    if let Some(viewer) = self.viewers.get_mut(&tab) {
+                        viewer.read_plain(page, text);
+                    }
+                }
                 Event::Found { tab, spotlight } => {
                     if let Some(viewer) = self.viewers.get_mut(&tab) {
                         viewer.found(spotlight);
@@ -470,7 +476,19 @@ impl Workspace {
         if pressed(Key::B) {
             self.toggle_sidebar();
         }
-        if let Some(tab) = self.reference.filter(|_| !self.typing)
+        let find = pressed(Key::F);
+        let active = self.active().and_then(|tab| self.viewers.get_mut(&tab));
+        let mut searching = false;
+        if let Some(viewer) = active {
+            let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
+            searching = viewer.is_searching();
+            if find || (!searching && pressed(Key::F3)) {
+                viewer.open_search();
+            } else if searching && !self.typing && pressed(Key::Escape) {
+                viewer.close_search();
+            }
+        }
+        if let Some(tab) = self.reference.filter(|_| !self.typing && !searching)
             && self.dragging.is_none()
             && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -681,6 +699,9 @@ impl Workspace {
                     wanted.extend(viewer.show(&mut ui, place.group == focused, &mut budget));
                     for ask in viewer.asks.drain(..) {
                         self.renderer.ask(viewer.doc, viewer.tab, ask);
+                    }
+                    if let Some(pages) = viewer.reads.take() {
+                        self.renderer.read(viewer.doc, viewer.tab, pages);
                     }
                     if let Some(to) = viewer.aside.take() {
                         aside = Some((viewer.tab, to));
@@ -1519,6 +1540,35 @@ mod tests {
         };
         screen.frame(vec![event], Modifiers::NONE);
         screen.frame(Vec::new(), Modifiers::NONE);
+    }
+
+    #[test]
+    fn 検索の欄は使っている区画に出てescで先に閉じる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let body = screen.workspace.active().unwrap();
+        refer(&mut screen, "a.pdf", 200.0);
+        screen.key(Key::F);
+        let searching = |screen: &Screen| {
+            let viewers = screen.workspace.viewers.values();
+            let open = viewers.filter(|viewer| viewer.is_searching());
+            open.map(|viewer| viewer.tab).collect::<Vec<_>>()
+        };
+        assert_eq!(searching(&screen), [body]);
+        // 欄に入力できる。もう一度押しても、欄は1つのまま。
+        assert!(screen.workspace.typing);
+        screen.key(Key::F);
+        assert_eq!(searching(&screen), [body]);
+        escape(&mut screen);
+        assert_eq!((searching(&screen), screen.names().len()), (vec![], 2));
+
+        // 本文をクリックして欄から離れていても、Escは先に検索を閉じる。
+        screen.key(Key::F);
+        screen.click(Pos2::new(200.0, 500.0), egui::PointerButton::Primary);
+        assert!(!screen.workspace.typing);
+        escape(&mut screen);
+        assert_eq!((searching(&screen), screen.names().len()), (vec![], 2));
+        escape(&mut screen);
+        assert_eq!(screen.names(), ["*a.pdf"]);
     }
 
     #[test]
