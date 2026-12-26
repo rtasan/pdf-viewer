@@ -77,7 +77,6 @@ struct Api {
     is_generated: unsafe extern "C" fn(Handle, c_int) -> c_int,
     count_rects: unsafe extern "C" fn(Handle, c_int, c_int) -> c_int,
     get_rect: unsafe extern "C" fn(Handle, c_int, *mut f64, *mut f64, *mut f64, *mut f64) -> c_int,
-    bounded_text: unsafe extern "C" fn(Handle, f64, f64, f64, f64, *mut u16, c_int) -> c_int,
     count_objects: unsafe extern "C" fn(Handle) -> c_int,
     get_object: unsafe extern "C" fn(Handle, c_int) -> Handle,
     object_type: unsafe extern "C" fn(Handle) -> c_int,
@@ -153,7 +152,6 @@ impl Document {
                 is_generated: symbol!(b"FPDFText_IsGenerated\0"),
                 count_rects: symbol!(b"FPDFText_CountRects\0"),
                 get_rect: symbol!(b"FPDFText_GetRect\0"),
-                bounded_text: symbol!(b"FPDFText_GetBoundedText\0"),
                 count_objects: symbol!(b"FPDFPage_CountObjects\0"),
                 get_object: symbol!(b"FPDFPage_GetObject\0"),
                 object_type: symbol!(b"FPDFPageObj_GetType\0"),
@@ -360,20 +358,32 @@ impl Text<'_> {
         characters(&codes).into_iter().map(glyph).collect()
     }
 
-    fn read(&self, [l, t, r, b]: [f64; 4]) -> String {
-        const LIMIT: usize = 64;
-        // 端の文字が落ちないように、少し広げる。
-        let [l, t, r, b] = [l - 0.5, t + 0.5, r + 0.5, b - 0.5];
-        let mut buffer = [0; LIMIT];
-        let length = unsafe {
-            let buffer = buffer.as_mut_ptr();
-            (self.api.bounded_text)(self.handle, l, t, r, b, buffer, LIMIT as c_int)
+    /// 文字と、その枠。PDFの座標のまま、左、上、右、下の順で返す。
+    fn boxes(&self) -> Vec<(char, [f64; 4])> {
+        let count = unsafe { (self.api.count_chars)(self.handle) }.max(0);
+        let code = |index| unsafe { (self.api.get_char)(self.handle, index) };
+        let codes: Vec<_> = (0..count).map(code).collect();
+        let own = |(index, char)| {
+            let mut rect = RectF::default();
+            unsafe { (self.api.char_box)(self.handle, index as c_int, &mut rect) };
+            let sides = [rect.left, rect.top, rect.right, rect.bottom];
+            (char, sides.map(f64::from))
         };
-        let length = usize::try_from(length).unwrap_or(0).min(LIMIT);
-        let text = String::from_utf16_lossy(&buffer[..length]);
-        // 最後に0が付くことがある。
-        text.trim_end_matches('\0').to_owned()
+        characters(&codes).into_iter().map(own).collect()
     }
+}
+
+/// 四角形の中の、最初の何文字かを読む。`rect`も`boxes`も、PDFの座標の左、上、右、下。
+fn read(boxes: &[(char, [f64; 4])], rect: [f64; 4]) -> String {
+    const LIMIT: usize = 64;
+    let [left, top, right, bottom] = rect;
+    let height = f64::midpoint(top, bottom);
+    // 文字の枠は、字の形にかかわらず行の高さいっぱいにある。
+    let inside = |(_, [l, t, r, b]): &&(char, [f64; 4])| {
+        (left..=right).contains(&f64::midpoint(*l, *r)) && (*b..=*t).contains(&height)
+    };
+    let chars = boxes.iter().filter(inside).map(|(char, _)| char);
+    chars.take(LIMIT).collect()
 }
 
 /// 2つに分かれた文字（サロゲートペア）を1つにし、元の番号と一緒に返す。
@@ -590,6 +600,7 @@ impl Document {
             let text = page.text()?;
             let rects = text.rects();
             let areas = page.areas(&rects);
+            let boxes = text.boxes();
             // 推定では行にまとめた範囲を渡されるので、その中で最初のかたまりから読む。
             let read = |line: Area| {
                 let inside = rects.iter().zip(&areas).filter(|(_, area)| {
@@ -599,7 +610,7 @@ impl Document {
                     )
                 });
                 let first = inside.min_by(|a, b| a.1.left.total_cmp(&b.1.left));
-                first.map_or_else(String::new, |(rect, _)| text.read(*rect))
+                first.map_or_else(String::new, |(rect, _)| read(&boxes, *rect))
             };
             estimate(x, y, &areas, &page.shapes(), read)
         });
@@ -635,6 +646,22 @@ impl Drop for Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 四角形の中の文字だけを順に読む() {
+        let row = |text: &str, bottom: f64| {
+            let own = |(index, char): (usize, char)| {
+                let left = index as f64 * 10.0;
+                (char, [left, bottom + 12.0, left + 10.0, bottom - 2.0])
+            };
+            text.chars().enumerate().map(own).collect::<Vec<_>>()
+        };
+        let boxes = [row("Fig. 1", 100.0), row("本文", 86.0)].concat();
+        // 高さの低い文字だけのかたまりでも読める。
+        assert_eq!(read(&boxes, [0.0, 107.0, 40.0, 100.0]), "Fig.");
+        assert_eq!(read(&boxes, [30.0, 101.0, 40.0, 100.0]), ".");
+        assert_eq!(read(&boxes, [0.0, 95.0, 20.0, 86.0]), "本文");
+    }
 
     #[test]
     fn 二つに分かれた文字を一つにまとめる() {
