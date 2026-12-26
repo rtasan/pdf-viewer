@@ -11,7 +11,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::Anchor;
+use crate::{layout::Anchor, panes::Saved};
 
 const FILE: &str = "history.json";
 /// 変わってから保存するまでの時間。スクロール中に書き続けないようにまとめる。
@@ -40,8 +40,35 @@ struct Entry {
     place: Option<Spot>,
 }
 
+/// 開いていたタブ。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    pub path: String,
+    pub place: Option<Spot>,
+}
+
+pub type Session = Saved<Tab>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// 前回のタブと分割を復元するか。
+    restore: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { restore: true }
+    }
+}
+
+/// 項目が足りない古い記録も、そのまま読める。
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Record {
+    settings: Settings,
+    /// 開いていたタブと分割。
+    session: Option<Session>,
     /// 最後に開いた順。
     files: Vec<Entry>,
 }
@@ -133,6 +160,23 @@ impl History {
             && self.record.files[index].place != Some(place)
         {
             self.record.files[index].place = Some(place);
+            self.changed();
+        }
+    }
+
+    pub fn knows(&self, path: &Path) -> bool {
+        self.find(path).is_some()
+    }
+
+    /// 前回のタブと分割。復元しない設定なら`None`。
+    pub fn session(&self) -> Option<Session> {
+        let restore = self.record.settings.restore;
+        self.record.session.clone().filter(|_| restore)
+    }
+
+    pub fn set_session(&mut self, session: Session) {
+        if self.record.session.as_ref() != Some(&session) {
+            self.record.session = Some(session);
             self.changed();
         }
     }
@@ -332,6 +376,39 @@ mod tests {
         assert_eq!(history.save_if_due(), None);
         history.finish();
         assert_eq!(folder.files(), [FILE]);
+    }
+
+    #[test]
+    fn 復元の設定がオフなら前回の並びを返さない() {
+        let folder = Folder::new("setting");
+        let file = folder.0.join(FILE);
+        // 前の版の記録には、設定も並びもない。
+        fs::write(&file, r#"{"files": []}"#).unwrap();
+        let mut history = History::load(&folder.0);
+        assert!(history.record.settings.restore);
+        assert!(history.session().is_none());
+        let (mut panes, _) = crate::panes::Panes::restore::<Tab>(
+            serde_json::from_str(r#"{"root":{"group":{"tabs":[],"recent":[]}},"recent":[0]}"#)
+                .unwrap(),
+        );
+        let tab = panes.new_id();
+        panes.open(tab, panes.focused());
+        let session = panes.save(|_| Tab {
+            path: "a.pdf".to_owned(),
+            place: Some(place(2)),
+        });
+        history.set_session(session.clone());
+        history.finish();
+        assert_eq!(History::load(&folder.0).session(), Some(session));
+
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"restore\": true"), "{text}");
+        fs::write(
+            &file,
+            text.replace("\"restore\": true", "\"restore\": false"),
+        )
+        .unwrap();
+        assert!(History::load(&folder.0).session().is_none());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    history::{History, Spot},
+    history::{History, Spot, Tab},
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::PageSize,
     renderer::{DocId, Event, Job, Renderer},
@@ -32,6 +32,10 @@ const BACKGROUND: Color32 = Color32::from_gray(0x50);
 /// 開いているPDF。何枚のタブで見ていても1つだけ持つ。
 struct Document {
     path: PathBuf,
+    /// 描画スレッドに読み込みを頼んだか。復元したタブは、表に出るまで読まない。
+    loading: bool,
+    /// 読めたら、開いた日時を記録するか。復元や読み直しでは記録しない。
+    opening: bool,
     /// 読み終わるまでは`None`。
     sizes: Option<Result<Arc<[PageSize]>, String>>,
     /// 最後に記録した場所。
@@ -93,26 +97,14 @@ impl Workspace {
     /// 今使っている区画で開く。その区画ですでに開いていれば、そのタブを表に出す。
     pub fn open(&mut self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        let same = |document: &Document| document.path.as_os_str().eq_ignore_ascii_case(&path);
-        let known = self.documents.iter().find(|(_, document)| same(document));
-        let doc = if let Some((doc, document)) = known {
-            if matches!(document.sizes, Some(Ok(_))) {
-                self.history.opened(&document.path);
-            }
-            *doc
+        let doc = self.document(path);
+        let document = self.documents.get_mut(&doc).expect("今作った");
+        if matches!(document.sizes, Some(Ok(_))) {
+            self.history.opened(&document.path);
         } else {
-            let doc = self.panes.new_id();
-            self.renderer.open(doc, path.clone());
-            self.documents.insert(
-                doc,
-                Document {
-                    path,
-                    sizes: None,
-                    place: None,
-                },
-            );
-            doc
-        };
+            document.opening = true;
+        }
+        self.load(doc);
         let group = self.panes.focused();
         let tabs = &self.panes.group(group).tabs;
         if let Some(tab) = tabs.iter().find(|tab| self.viewers[tab].doc == doc) {
@@ -120,17 +112,69 @@ impl Workspace {
             return;
         }
         let tab = self.panes.new_id();
+        let place = self.history.place(&self.documents[&doc].path);
+        self.add_viewer(tab, doc, place);
+        self.panes.open(tab, group);
+        self.reveal = Some(tab);
+    }
+
+    /// 前回のタブと分割に戻す。ほかのPDFを開く前に呼ぶ。
+    pub fn restore(&mut self) {
+        let Some(session) = self.history.session() else {
+            return;
+        };
+        let (panes, tabs) = Panes::restore(session);
+        self.panes = panes;
+        for (tab, Tab { path, place }) in tabs {
+            let doc = self.document(path.into());
+            self.add_viewer(tab, doc, place);
+        }
+    }
+
+    /// 表に出ているタブのPDFを読み込む。
+    pub fn load_shown(&mut self) {
+        let shown: Vec<_> = self.panes.shown().collect();
+        for tab in shown {
+            self.load(self.viewers[&tab].doc);
+        }
+    }
+
+    fn load(&mut self, doc: DocId) {
+        let document = self.documents.get_mut(&doc).expect("開いている");
+        if !std::mem::replace(&mut document.loading, true) {
+            self.renderer.open(doc, document.path.clone());
+        }
+    }
+
+    fn add_viewer(&mut self, tab: TabId, doc: DocId, place: Option<Spot>) {
         let mut viewer = Viewer::new(tab, doc);
-        let document = &self.documents[&doc];
-        if let Some(place) = self.history.place(&document.path) {
+        if let Some(place) = place {
             viewer.restore(place);
         }
-        if let Some(sizes) = &document.sizes {
+        if let Some(sizes) = &self.documents[&doc].sizes {
             viewer.opened(sizes.clone());
         }
         self.viewers.insert(tab, viewer);
-        self.panes.open(tab, group);
-        self.reveal = Some(tab);
+    }
+
+    /// 開いているPDFを探し、なければ加える。読み込みはまだ頼まない。
+    fn document(&mut self, path: PathBuf) -> DocId {
+        let same = |document: &Document| document.path.as_os_str().eq_ignore_ascii_case(&path);
+        let known = self.documents.iter().find(|(_, document)| same(document));
+        if let Some((doc, _)) = known {
+            return *doc;
+        }
+        let doc = self.panes.new_id();
+        let document = Document {
+            // 前回読めなかったPDFは、まだ記録にない。
+            opening: !self.history.knows(&path),
+            path,
+            loading: false,
+            sizes: None,
+            place: None,
+        };
+        self.documents.insert(doc, document);
+        doc
     }
 
     fn activate(&mut self, tab: TabId) {
@@ -193,6 +237,7 @@ impl Workspace {
             self.open(file.path());
         }
         self.keys(ui);
+        self.load_shown();
 
         let (groups, sashes) = self.panes.layout(ui.max_rect(), SASH);
         self.focus_clicked(ui, &groups);
@@ -259,8 +304,17 @@ impl Workspace {
         }
     }
 
-    /// 見ている場所を記録する。同じPDFを並べていたら、最後に使った区画の方を残す。
+    /// 見ている場所と並びを記録する。同じPDFを並べていたら、最後に使った区画の場所を残す。
     fn remember(&mut self) {
+        let session = self.panes.save(|tab| {
+            let viewer = &self.viewers[&tab];
+            let path = &self.documents[&viewer.doc].path;
+            Tab {
+                path: path.to_string_lossy().into_owned(),
+                place: viewer.place,
+            }
+        });
+        self.history.set_session(session);
         let mut seen = Vec::new();
         for tab in self.panes.shown() {
             let viewer = &self.viewers[&tab];
@@ -292,8 +346,7 @@ impl Workspace {
                         viewer.opened(sizes.clone());
                     }
                     if let Some(document) = self.documents.get_mut(&doc) {
-                        // 読み直しは数えない。
-                        if sizes.is_ok() && !matches!(document.sizes, Some(Ok(_))) {
+                        if sizes.is_ok() && std::mem::take(&mut document.opening) {
                             self.history.opened(&document.path);
                         }
                         document.sizes = Some(sizes);
@@ -684,7 +737,46 @@ mod tests {
         time: f64,
     }
 
+    const A4: PageSize = PageSize {
+        width: 595.0,
+        height: 842.0,
+    };
+
     impl Screen {
+        /// 閉じて、起動し直した状態にする。読み込みはまだ終わっていない。
+        fn restart(self) -> Self {
+            let mut workspace = Workspace::new(Renderer::fake(), self.workspace.history);
+            workspace.restore();
+            Self {
+                ctx: egui::Context::default(),
+                workspace,
+                time: 0.0,
+            }
+        }
+
+        /// 読み込みを頼んだPDFを、読めたことにして表示する。
+        fn load(&mut self) {
+            let workspace = &mut self.workspace;
+            for viewer in workspace.viewers.values_mut() {
+                let document = workspace.documents.get_mut(&viewer.doc).unwrap();
+                if document.loading {
+                    document.sizes = Some(Ok(vec![A4; 10].into()));
+                    viewer.opened(Ok(vec![A4; 10].into()));
+                }
+            }
+            self.frame(Vec::new(), Modifiers::NONE);
+            self.frame(Vec::new(), Modifiers::NONE);
+        }
+
+        /// 読み込みを頼んだPDFの名前。
+        fn loading(&self) -> Vec<String> {
+            let documents = self.workspace.documents.iter();
+            let loading = documents.filter(|(_, document)| document.loading);
+            let mut names: Vec<_> = loading.map(|(d, _)| self.workspace.label(*d)).collect();
+            names.sort();
+            names
+        }
+
         fn new(files: &[&str]) -> Self {
             let mut workspace = Workspace::new(Renderer::fake(), History::default());
             for file in files {
@@ -897,6 +989,91 @@ mod tests {
         screen.frame(Vec::new(), Modifiers::NONE);
         let again = screen.workspace.viewers[&tab].place.unwrap();
         assert!(again.top.page > 0, "{again:?}");
+    }
+
+    #[test]
+    fn 起動し直すと分割とタブと場所が元に戻る() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf", "c.pdf"]);
+        screen.drag(
+            screen.tab("c.pdf"),
+            Pos2::new(980.0, 300.0),
+            Modifiers::NONE,
+        );
+        screen.key(Key::Backslash);
+        let tab = screen.workspace.active().unwrap();
+        let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
+        viewer.set_zoom(2.0);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
+        viewer.scroll_to_part(0.5, 1.0);
+        for _ in 0..3 {
+            screen.frame(Vec::new(), Modifiers::NONE);
+        }
+        let names = screen.names();
+        assert_eq!(names, ["a.pdf *b.pdf", "*c.pdf", "*c.pdf"]);
+        let places = |screen: &mut Screen| -> Vec<_> {
+            let shown: Vec<_> = screen.workspace.panes.shown().collect();
+            let viewers = &screen.workspace.viewers;
+            shown
+                .iter()
+                .map(|tab| viewers[tab].place.unwrap())
+                .collect()
+        };
+        let before = places(&mut screen);
+        assert!(before[0].top.page > 0 && before[0].width.is_some());
+
+        let mut screen = screen.restart();
+        assert_eq!(screen.names(), names);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        // 裏のタブは、表に出るまで読まない。
+        assert_eq!(screen.loading(), ["b.pdf", "c.pdf"]);
+        // 読み込む前に閉じても、場所を忘れない。
+        let mut screen = screen.restart();
+        assert_eq!(places(&mut screen), before);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.load();
+        for (before, after) in before.iter().zip(places(&mut screen)) {
+            assert_eq!(before.width, after.width);
+            assert_eq!(before.top.page, after.top.page);
+            assert!((before.top.part - after.top.part).abs() < 0.002);
+            assert!((before.left - after.left).abs() < 0.002);
+        }
+        screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(screen.loading(), ["a.pdf", "b.pdf", "c.pdf"]);
+    }
+
+    #[test]
+    fn 復元したうえで指定したpdfを表に出す() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]).restart();
+        screen.workspace.open(Path::new("c.pdf"));
+        assert_eq!(screen.names(), ["a.pdf b.pdf *c.pdf"]);
+        // 裏に回ったPDFは読まない。
+        screen.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(screen.loading(), ["c.pdf"]);
+        // 前回のタブにあれば、増やさずにそのタブを出す。
+        let mut screen = screen.restart();
+        screen.workspace.open(Path::new("a.pdf"));
+        assert_eq!(screen.names(), ["*a.pdf b.pdf c.pdf"]);
+    }
+
+    #[test]
+    fn 見つからないpdfのタブも場所と一緒に残る() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        let tab = screen.workspace.active().unwrap();
+        let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
+        viewer.scroll_to_part(0.5, 1.0);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let place = screen.workspace.viewers[&tab].place;
+        for _ in 0..2 {
+            screen = screen.restart();
+            let tab = screen.workspace.active().unwrap();
+            let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
+            viewer.opened(Err("読めない".to_owned()));
+            screen.frame(Vec::new(), Modifiers::NONE);
+            assert_eq!(screen.names(), ["a.pdf *b.pdf"]);
+            assert_eq!(screen.workspace.viewers[&tab].place, place);
+        }
     }
 
     #[test]

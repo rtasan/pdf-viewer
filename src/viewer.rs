@@ -134,7 +134,7 @@ pub struct Viewer {
     scroll_to: Option<Vec2>,
     /// 開いたら最初に出す場所。
     restore: Option<Spot>,
-    /// 今見えている場所。開き終わるまでは`None`。
+    /// 今見えている場所。開き終わるまでは、最初に出す場所。
     pub place: Option<Spot>,
     /// 最後に描いた位置の上端（ポイント）。
     pub drawn: f32,
@@ -204,6 +204,7 @@ impl Viewer {
     pub fn restore(&mut self, place: Spot) {
         self.page_width = place.width;
         self.restore = Some(place);
+        self.place = Some(place);
     }
 
     /// 開いたか、読み直した。読み直しなら、位置と倍率はそのままにする。
@@ -963,7 +964,7 @@ mod tests {
 
             let mut after = Viewer::new(3, 4);
             after.restore(before.place.unwrap());
-            assert_eq!(after.place, None);
+            assert_eq!(after.place, before.place);
             after.opened(Ok(vec![size; 10].into()));
             settle(&mut after);
             assert_eq!(after.layout.width, before.layout.width);
