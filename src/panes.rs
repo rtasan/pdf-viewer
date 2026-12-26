@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use eframe::egui::{Pos2, Rect, Vec2};
+use serde::{Deserialize, Serialize};
 
 pub type TabId = u64;
 pub type GroupId = u64;
@@ -76,6 +77,29 @@ impl Split {
     }
 }
 
+/// 次の起動で戻すための並び。区画とタブは、番号の代わりに並び順で指す。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Saved<T> {
+    root: SavedNode<T>,
+    /// 最近使った順の、左上から数えた区画。
+    recent: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SavedNode<T> {
+    Group {
+        tabs: Vec<T>,
+        /// 最近使った順の、左から数えたタブ。
+        recent: Vec<usize>,
+    },
+    Split {
+        stacked: bool,
+        children: Vec<SavedNode<T>>,
+        shares: Vec<f32>,
+    },
+}
+
 /// 区画の境目。
 #[derive(Clone, Debug)]
 pub struct Sash {
@@ -103,6 +127,119 @@ impl Panes {
             groups: HashMap::from([(0, Group::default())]),
             recent: vec![0],
             next_id: 1,
+        }
+    }
+
+    /// 並びを書き出す。`tab`は、タブの中身を作る。
+    pub fn save<T>(&self, mut tab: impl FnMut(TabId) -> T) -> Saved<T> {
+        let mut groups = Vec::new();
+        let root = self.save_node(&self.root, &mut tab, &mut groups);
+        Saved {
+            root,
+            recent: positions(&self.recent, &groups),
+        }
+    }
+
+    fn save_node<T>(
+        &self,
+        node: &Node,
+        tab: &mut impl FnMut(TabId) -> T,
+        groups: &mut Vec<GroupId>,
+    ) -> SavedNode<T> {
+        match node {
+            Node::Group(id) => {
+                groups.push(*id);
+                let group = &self.groups[id];
+                SavedNode::Group {
+                    tabs: group.tabs.iter().map(|id| tab(*id)).collect(),
+                    recent: positions(&group.recent, &group.tabs),
+                }
+            }
+            Node::Split(split) => {
+                let children = split.children.iter();
+                SavedNode::Split {
+                    stacked: split.stacked,
+                    children: children
+                        .map(|child| self.save_node(child, tab, groups))
+                        .collect(),
+                    shares: split.shares.clone(),
+                }
+            }
+        }
+    }
+
+    /// 書き出した並びから作る。タブには新しい番号を付け、中身と一緒に返す。
+    ///
+    /// ファイルは手で書き換えられるので、おかしな値は無視して、使える並びにする。
+    pub fn restore<T>(saved: Saved<T>) -> (Self, Vec<(TabId, T)>) {
+        let mut panes = Self {
+            groups: HashMap::new(),
+            ..Self::new()
+        };
+        let (mut groups, mut tabs) = (Vec::new(), Vec::new());
+        let Some(root) = panes.build(saved.root, &mut groups, &mut tabs) else {
+            return (Self::new(), Vec::new());
+        };
+        panes.root = root;
+        let recent = in_order(&saved.recent, groups.len());
+        panes.recent = recent.filter_map(|index| groups[index]).collect();
+        (panes, tabs)
+    }
+
+    /// 空の区画は作らない。`groups`には、作らなかった区画も`None`で数える。
+    fn build<T>(
+        &mut self,
+        node: SavedNode<T>,
+        groups: &mut Vec<Option<GroupId>>,
+        tabs: &mut Vec<(TabId, T)>,
+    ) -> Option<Node> {
+        match node {
+            SavedNode::Group { tabs: saved, .. } if saved.is_empty() => {
+                groups.push(None);
+                None
+            }
+            SavedNode::Group {
+                tabs: saved,
+                recent,
+            } => {
+                let ids: Vec<_> = saved.iter().map(|_| self.new_id()).collect();
+                tabs.extend(ids.iter().copied().zip(saved));
+                let recent = in_order(&recent, ids.len());
+                let group = Group {
+                    recent: recent.map(|index| ids[index]).collect(),
+                    tabs: ids,
+                };
+                let id = self.new_id();
+                self.groups.insert(id, group);
+                groups.push(Some(id));
+                Some(Node::Group(id))
+            }
+            SavedNode::Split {
+                stacked,
+                children,
+                shares,
+            } => {
+                let valid = shares.len() == children.len()
+                    && shares.iter().all(|share| *share > 0.0 && *share <= 1.0);
+                let mut split = Split {
+                    stacked,
+                    children: Vec::new(),
+                    shares: Vec::new(),
+                };
+                for (index, child) in children.into_iter().enumerate() {
+                    if let Some(child) = self.build(child, groups, tabs) {
+                        split.children.push(child);
+                        split.shares.push(if valid { shares[index] } else { 1.0 });
+                    }
+                }
+                let total: f32 = split.shares.iter().sum();
+                split.shares.iter_mut().for_each(|share| *share /= total);
+                if split.children.len() <= 1 {
+                    return split.children.pop();
+                }
+                flatten(&mut split);
+                Some(Node::Split(split))
+            }
         }
     }
 
@@ -240,6 +377,23 @@ impl Panes {
             split.make_even();
         }
     }
+}
+
+/// `ids`のそれぞれが、`all`の何番目か。
+fn positions(ids: &[u64], all: &[u64]) -> Vec<usize> {
+    let position = |id: &u64| all.iter().position(|other| other == id);
+    ids.iter().filter_map(position).collect()
+}
+
+/// `order`の順に0から`count`までを並べる。重なりと範囲の外は捨て、足りないものは後ろに足す。
+fn in_order(order: &[usize], count: usize) -> impl Iterator<Item = usize> {
+    let mut all: Vec<usize> = Vec::new();
+    for index in order.iter().copied().chain(0..count) {
+        if index < count && !all.contains(&index) {
+            all.push(index);
+        }
+    }
+    all.into_iter()
 }
 
 /// 区画`rect`の`pos`に落としたとき、どちら側に分割するか。`None`なら分割しない。
@@ -409,6 +563,83 @@ mod tests {
             panes.open(tab, 0);
         }
         panes
+    }
+
+    /// 書き出してJSONにし、読み戻す。タブの中身は元の番号。
+    fn reopen(json: &str) -> (Panes, HashMap<TabId, TabId>) {
+        let saved: Saved<TabId> = serde_json::from_str(json).unwrap();
+        let (panes, tabs) = Panes::restore(saved);
+        (panes, tabs.into_iter().collect())
+    }
+
+    #[test]
+    fn 書き出した並びを同じ形に戻せる() {
+        let mut before = panes();
+        before.activate(11);
+        before.move_tab_beside(12, 0, Side::Right);
+        before.open(13, before.group_of(12).unwrap());
+        before.move_tab_beside(13, before.group_of(12).unwrap(), Side::Down);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.0));
+        let sash = before.layout(rect, 0.0).1[0].clone();
+        before.drag_sash(&sash, 150.0);
+        before.focus(0);
+
+        let json = serde_json::to_string(&before.save(|tab| tab)).unwrap();
+        let (mut after, old) = reopen(&json);
+        let mut places = places(&after);
+        places.iter_mut().for_each(|(tab, _)| *tab = old[tab]);
+        assert_eq!(places, super::tests::places(&before));
+        assert_eq!(after.save(|tab| old[&tab]), before.save(|tab| tab));
+        // 閉じたときに戻る順番も残る。
+        let active = after.group(after.focused()).active().unwrap();
+        assert_eq!(old[&active], 11);
+        after.close(active);
+        let next = after.group(after.focused()).active().unwrap();
+        assert_eq!(old[&next], 10);
+        // 新しい番号は、戻したものと重ならない。
+        let new = after.new_id();
+        assert!(!old.contains_key(&new) && !after.groups.contains_key(&new));
+    }
+
+    #[test]
+    fn おかしな記録でも使える並びになる() {
+        let group = |tabs: &str, recent: &str| {
+            format!(r#"{{"group":{{"tabs":[{tabs}],"recent":[{recent}]}}}}"#)
+        };
+        let split = |children: &[String], shares: &str| {
+            let children = children.join(",");
+            format!(
+                r#"{{"split":{{"stacked":false,"children":[{children}],"shares":[{shares}]}}}}"#
+            )
+        };
+        let whole =
+            |root: String, recent: &str| format!(r#"{{"root":{root},"recent":[{recent}]}}"#);
+
+        // 空の区画、範囲の外と重なった番号、合計が1でない比率。
+        let children = [group("", ""), group("1,2", "7,1,1"), group("3", "")];
+        let (panes, old) = reopen(&whole(split(&children, "0.5,0.6,0.2"), "9,2,2"));
+        let places: Vec<_> = places(&panes)
+            .into_iter()
+            .map(|(t, r)| (old[&t], r))
+            .collect();
+        assert_eq!(
+            places,
+            [(2, [0.0, 0.0, 75.0, 100.0]), (3, [75.0, 0.0, 100.0, 100.0])]
+        );
+        assert_eq!(old[&panes.group(panes.focused()).active().unwrap()], 3);
+
+        // 比率が足りなければ均等にする。
+        let (panes, _) = reopen(&whole(split(&children[1..], "0.9"), ""));
+        assert_eq!(super::tests::places(&panes)[0].1[2], 50.0);
+
+        // 何も残らなければ、空の区画1つで始める。
+        for root in [split(&children[..1], "1"), split(&[], ""), group("", "0")] {
+            let (mut panes, old) = reopen(&whole(root, "0"));
+            assert!(old.is_empty());
+            let tab = panes.new_id();
+            panes.open(tab, panes.focused());
+            assert_eq!(panes.shown().count(), 1);
+        }
     }
 
     /// 幅と高さが100のときの、各区画の表のタブと場所。

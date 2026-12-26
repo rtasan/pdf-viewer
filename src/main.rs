@@ -141,9 +141,11 @@ fn main() -> eframe::Result {
     let history = history::folder().filter(|_| !measuring);
     let history = history.map_or_else(History::default, |folder| History::load(&folder));
     let mut workspace = Workspace::new(renderer, history);
+    workspace.restore();
     for path in &paths {
         workspace.open(path);
     }
+    workspace.load_shown();
     let event_loop = EventLoop::with_user_event().build()?;
     let app = eframe::create_native(
         "pdf-viewer",
