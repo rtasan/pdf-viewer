@@ -10,6 +10,11 @@ use crate::target::Area;
 /// PDFiumが、行末で語を分けたハイフンの代わりに返す文字。
 const HYPHEN: char = '\u{2}';
 
+/// 大きなかっこや根号を組み立てる、縦に並んだ部品か。1つずつでは意味がない。
+fn is_piece(char: char) -> bool {
+    ('\u{F8E5}'..='\u{F8FE}').contains(&char)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glyph {
     pub char: char,
@@ -67,7 +72,7 @@ impl PageText {
     pub fn new(raw: impl IntoIterator<Item = Glyph>) -> Self {
         let mut text = Self::default();
         let mut broken = false;
-        for glyph in raw {
+        for glyph in raw.into_iter().filter(|glyph| !is_piece(glyph.char)) {
             if matches!(glyph.char, '\r' | '\n') {
                 broken = true;
             } else if glyph.generated {
@@ -614,6 +619,30 @@ mod tests {
         let text = PageText::new(glyphs);
         assert_eq!(text.lines.len(), 1);
         assert_eq!(text.copy(0..usize::MAX), "x2i +y");
+    }
+
+    #[test]
+    fn 大きなかっこの部品は行として数えない() {
+        // 3行の式の左に、縦に5つの部品でできたかっこがある。
+        let pieces = "\u{F8F1}\u{F8F4}\u{F8F2}\u{F8F4}\u{F8F3}".chars();
+        let piece = |(row, char)| {
+            let top = row as f32 * 7.0;
+            Glyph {
+                char,
+                area: Area {
+                    left: 0.0,
+                    top,
+                    right: 2.0,
+                    bottom: top + 6.0,
+                },
+                generated: false,
+            }
+        };
+        let rows = "x = 1\ny = 2\nz = 3";
+        let mut glyphs: Vec<_> = pieces.enumerate().map(piece).collect();
+        glyphs.extend(column(10.0, 0.0, rows));
+        let text = PageText::new(glyphs);
+        assert_eq!(text.copy(0..usize::MAX), whole(rows));
     }
 
     #[test]
