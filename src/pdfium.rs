@@ -3,9 +3,11 @@
 //! PDFiumはスレッドセーフではない。`Document`は作ったスレッドだけで使う（`Send`ではない）。
 
 use std::{
+    cell::RefCell,
     env,
     ffi::{c_char, c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 use libloading::Library;
@@ -108,9 +110,11 @@ struct Api {
 }
 
 pub struct Document {
-    api: Api,
+    api: Rc<Api>,
     handle: Handle,
     sizes: Vec<PageSize>,
+    /// 開いたままのページ。最後に使ったものほど後ろにある。
+    pages: RefCell<Vec<Rc<Page>>>,
     /// PDFiumが読み続けるので、文書を閉じるまで残す。
     _data: Vec<u8>,
 }
@@ -191,9 +195,10 @@ impl Document {
                 })
                 .collect();
             Ok(Self {
-                api,
+                api: Rc::new(api),
                 handle,
                 sizes,
+                pages: RefCell::default(),
                 _data: data,
             })
         }
@@ -212,28 +217,24 @@ impl Document {
         let mut rgba = vec![0xFF; region.x.len() * region.y.len() * 4];
         let (w, h) = (region.x.len() as c_int, region.y.len() as c_int);
         let (left, top) = (-(region.x.start as c_int), -(region.y.start as c_int));
-        unsafe {
-            let page = (self.api.load_page)(self.handle, page as c_int);
-            let bitmap =
-                (self.api.create_bitmap)(w, h, FORMAT_BGRA, rgba.as_mut_ptr().cast(), w * 4);
-            if !page.is_null() && !bitmap.is_null() {
-                let flags = DRAW_ANNOTATIONS | REVERSE_BYTE_ORDER;
-                (self.api.render)(
-                    bitmap,
-                    page,
-                    left,
-                    top,
-                    width as c_int,
-                    height as c_int,
-                    0,
-                    flags,
-                );
-            }
-            if !bitmap.is_null() {
-                (self.api.destroy_bitmap)(bitmap);
-            }
-            if !page.is_null() {
-                (self.api.close_page)(page);
+        if let Some(page) = self.page(page) {
+            unsafe {
+                let bitmap =
+                    (self.api.create_bitmap)(w, h, FORMAT_BGRA, rgba.as_mut_ptr().cast(), w * 4);
+                if !bitmap.is_null() {
+                    let flags = DRAW_ANNOTATIONS | REVERSE_BYTE_ORDER;
+                    (self.api.render)(
+                        bitmap,
+                        page.handle,
+                        left,
+                        top,
+                        width as c_int,
+                        height as c_int,
+                        0,
+                        flags,
+                    );
+                    (self.api.destroy_bitmap)(bitmap);
+                }
             }
         }
         Raster {
@@ -243,14 +244,15 @@ impl Document {
     }
 }
 
-/// 開いているページ。使い終わると閉じる。
-struct Page<'a> {
-    api: &'a Api,
+/// 開いているページ。使い終わると閉じる。`Document`より長く使ってはいけない。
+struct Page {
+    api: Rc<Api>,
+    index: usize,
     handle: Handle,
     size: PageSize,
 }
 
-impl Drop for Page<'_> {
+impl Drop for Page {
     fn drop(&mut self) {
         unsafe { (self.api.close_page)(self.handle) }
     }
@@ -268,7 +270,7 @@ impl Drop for Text<'_> {
     }
 }
 
-impl Page<'_> {
+impl Page {
     /// PDFの座標を、左上を原点としたポイントに直す。回転や余白の切り取りも反映する。
     fn point(&self, x: f64, y: f64) -> (f32, f32) {
         // 結果が整数で返るので、細かくしてから戻す。
@@ -302,7 +304,7 @@ impl Page<'_> {
     fn text(&self) -> Option<Text<'_>> {
         let handle = unsafe { (self.api.load_text)(self.handle) };
         (!handle.is_null()).then_some(Text {
-            api: self.api,
+            api: &self.api,
             handle,
         })
     }
@@ -405,14 +407,38 @@ fn characters(codes: &[u32]) -> Vec<(usize, char)> {
 
 /// 文字、リンクの飛び先、参照先の範囲。
 impl Document {
-    fn page(&self, index: usize) -> Option<Page<'_>> {
-        let size = *self.sizes.get(index)?;
-        let handle = unsafe { (self.api.load_page)(self.handle, index as c_int) };
-        (!handle.is_null()).then_some(Page {
-            api: &self.api,
-            handle,
-            size,
-        })
+    /// ページを開く。画像の多いページや複雑な図は開き直すのに時間がかかるので、
+    /// 最後に使った何枚かは開いたままにして使い回す。
+    fn page(&self, index: usize) -> Option<Rc<Page>> {
+        /// 拡大しても、画面に入るのは2ページまで。
+        const KEEP: usize = 2;
+        let mut pages = self.pages.borrow_mut();
+        let page = if let Some(at) = pages.iter().position(|page| page.index == index) {
+            pages.remove(at)
+        } else {
+            let size = *self.sizes.get(index)?;
+            let handle = unsafe { (self.api.load_page)(self.handle, index as c_int) };
+            if handle.is_null() {
+                return None;
+            }
+            if pages.len() >= KEEP {
+                pages.remove(0);
+            }
+            let api = Rc::clone(&self.api);
+            Rc::new(Page {
+                api,
+                index,
+                handle,
+                size,
+            })
+        };
+        pages.push(Rc::clone(&page));
+        Some(page)
+    }
+
+    /// 開いたままのページを閉じて、メモリを返す。
+    pub fn rest(&self) {
+        self.pages.borrow_mut().clear();
     }
 
     /// ページの文字。読めなければ空にする。
@@ -639,6 +665,8 @@ impl Document {
 
 impl Drop for Document {
     fn drop(&mut self) {
+        // 文書より先に閉じる。
+        self.rest();
         unsafe { (self.api.close_document)(self.handle) }
     }
 }
