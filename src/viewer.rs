@@ -1,9 +1,14 @@
 //! タブ1枚分の表示。PDFを1つ、縦に連続して出す。
 
-use std::{collections::VecDeque, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 
 use eframe::egui::{
-    self, Color32, ColorImage, Pos2, Rect, ScrollArea, TextureHandle, TextureOptions, Vec2,
+    self, Color32, ColorImage, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, ScrollArea,
+    Sense, TextureHandle, TextureOptions, Vec2,
 };
 
 use crate::{
@@ -11,7 +16,9 @@ use crate::{
     layout::{Layout, Region, Span, page_height},
     panes::TabId,
     pdfium::PageSize,
-    renderer::{DocId, Job},
+    renderer::{Ask, DocId, Job},
+    target::{Link, Spotlight, Target},
+    web,
 };
 
 /// 描画が間に合わないときに出す、低解像度版の幅。
@@ -37,6 +44,12 @@ const SETTLE_SECONDS: f64 = 0.1;
 const ZOOM_STEP: f32 = 1.2;
 /// GPUへ送る順番を待てるページ数。溜まったら、減るまで新しく描かない。
 const MAX_UPLOADS: usize = 3;
+/// 飛び先を光らせる秒数と、そのうち消えていく分。
+const LIGHT_SECONDS: f64 = 1.2;
+const LIGHT_FADE: f64 = 0.4;
+const LIGHT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x00);
+/// 飛んだ先を、区画の上からどれだけ下に出すか（区画の高さに対する割合）。
+const JUMP_PART: f32 = 0.25;
 
 /// 1ページ分の画像。横帯を上から順に並べたもの。
 #[derive(Clone)]
@@ -100,11 +113,18 @@ pub struct Coverage {
     pub blank: usize,
 }
 
+/// 光らせている飛び先。
+struct Light {
+    spotlight: Spotlight,
+    /// 光り始めた時刻（秒）。ページの画像が出るまでは`None`。
+    since: Option<f64>,
+}
+
 /// 描く依頼と、急ぐ順（小さいほど先）。
 pub type Wanted = Vec<(u8, Job)>;
 
 pub struct Viewer {
-    tab: TabId,
+    pub tab: TabId,
     pub doc: DocId,
     /// 表に出ているか。裏にある間は描かず、画像も減らす。
     shown: bool,
@@ -132,7 +152,7 @@ pub struct Viewer {
     fast: bool,
     /// 次のフレームで動かしたい位置（ポイント）。
     scroll_to: Option<Vec2>,
-    /// 開いたら最初に出す場所。
+    /// 次のフレームで出す場所と倍率。開いたときと、戻るときに使う。
     restore: Option<Spot>,
     /// 今見えている場所。開き終わるまでは、最初に出す場所。
     pub place: Option<Spot>,
@@ -140,6 +160,20 @@ pub struct Viewer {
     pub drawn: f32,
     error: Option<String>,
     pub coverage: Coverage,
+    /// 読み終えたページのリンク。頼んだだけのページは空にしておく。
+    links: HashMap<usize, Vec<Link>>,
+    /// 前のフレームで位置が変わらなかったか。動いている間はリンクを読まない。
+    still: bool,
+    /// 描画スレッドに読んでほしいもの。
+    pub asks: Vec<Ask>,
+    /// クリックされたURL。
+    pub url: Option<String>,
+    /// 次のフレームで飛ぶ先。
+    jump: Option<Spotlight>,
+    light: Option<Light>,
+    /// 飛ぶ前に見ていた場所と、戻る前に見ていた場所。新しいものほど後ろ。
+    back: Vec<Spot>,
+    forward: Vec<Spot>,
 }
 
 impl Viewer {
@@ -168,6 +202,14 @@ impl Viewer {
             drawn: 0.0,
             error: None,
             coverage: Coverage::default(),
+            links: HashMap::new(),
+            still: false,
+            asks: Vec::new(),
+            url: None,
+            jump: None,
+            light: None,
+            back: Vec::new(),
+            forward: Vec::new(),
         }
     }
 
@@ -197,6 +239,14 @@ impl Viewer {
             drawn: 0.0,
             error: self.error.clone(),
             coverage: Coverage::default(),
+            links: HashMap::new(),
+            still: false,
+            asks: Vec::new(),
+            url: None,
+            jump: None,
+            light: None,
+            back: self.back.clone(),
+            forward: self.forward.clone(),
         }
     }
 
@@ -218,6 +268,8 @@ impl Viewer {
                 self.uploads.clear();
                 self.finished.clear();
                 self.sizes = sizes;
+                self.links.clear();
+                self.light = None;
                 self.reloaded = true;
                 self.error = None;
             }
@@ -256,12 +308,153 @@ impl Viewer {
         self.uploads.iter().map(|upload| upload.job)
     }
 
+    pub fn linked(&mut self, page: usize, links: Vec<Link>) {
+        self.links.insert(page, links);
+    }
+
+    /// 飛び先の範囲が分かった。次のフレームで飛ぶ。
+    pub fn found(&mut self, spotlight: Spotlight) {
+        self.jump = Some(spotlight);
+    }
+
+    /// `Alt+←`と`Alt+→`、マウスの戻る・進むボタンで、飛ぶ前と後の場所を行き来する。
+    fn travel(&mut self, ui: &egui::Ui) {
+        // 文字の欄では、`Alt+←`は語の移動に使う。
+        let typing = ui.ctx().text_edit_focused();
+        let pressed = |key, button| {
+            ui.input_mut(|input| {
+                let key = !typing && input.consume_key(Modifiers::ALT, key);
+                key || input.pointer.button_pressed(button)
+            })
+        };
+        let back = pressed(Key::ArrowLeft, PointerButton::Extra1);
+        let forward = pressed(Key::ArrowRight, PointerButton::Extra2);
+        let (from, to) = match (back, forward) {
+            (true, false) => (&mut self.back, &mut self.forward),
+            (false, true) => (&mut self.forward, &mut self.back),
+            _ => return,
+        };
+        if let Some(here) = self.place
+            && let Some(place) = from.pop()
+        {
+            to.push(here);
+            self.light = None;
+            self.scroll_to = None;
+            self.restore(place);
+        }
+    }
+
+    /// 飛び先が見える位置を決めて、元の場所を覚える。
+    fn jump(&mut self, scale: f32) {
+        let Some(spotlight) = self.jump.take() else {
+            return;
+        };
+        // 頼んだ後に読み直して、ページが減っていることがある。
+        let Some(size) = self.sizes.get(spotlight.page) else {
+            return;
+        };
+        let pane = self.pane * scale;
+        let width = self.layout.width as f32;
+        let unit = width / size.width;
+        let area = spotlight.area;
+
+        let page = self.layout.page(spotlight.page);
+        let top = page.start as f32 + area.top * unit;
+        // 大きい図は、下端が切れないように上へ寄せる。
+        let spare = (pane.y * 0.95 - area.height() * unit).max(0.0);
+        let y = top - (pane.y * JUMP_PART).min(spare);
+
+        // 横は、飛び先がはみ出すときだけ動かす。
+        let mut x = self.offset.x * scale;
+        let left = margin(self.layout.width, pane.x) + area.left * unit;
+        let across = area.width() * unit;
+        if !spotlight.band && (left < x || left + across > x + pane.x) {
+            x = left - ((pane.x - across) / 2.0).max(0.0);
+        }
+        let content = Vec2::new(width, self.layout.total_height() as f32);
+        let limit = (content - pane).max(Vec2::ZERO);
+        let target = Vec2::new(x, y).clamp(Vec2::ZERO, limit) / scale;
+        if (target - self.offset).length() >= 1.0
+            && let Some(here) = self.place
+        {
+            self.back.push(here);
+            self.forward.clear();
+        }
+        self.scroll_to = Some(target);
+        self.light = Some(Light {
+            spotlight,
+            since: None,
+        });
+    }
+
+    /// ポインターの下のリンク。`origin`は、1ページ目の左上（物理ピクセル）。
+    fn link_at(&mut self, pointer: Pos2, origin: Pos2, scale: f32) -> Option<&Link> {
+        let at = pointer * scale - origin.to_vec2();
+        let row = at.y.max(0.0) as usize;
+        let index = self.layout.visible(row..row + 1).next()?;
+        if self.still && !self.links.contains_key(&index) {
+            self.links.insert(index, Vec::new());
+            self.asks.push(Ask::Links(index));
+        }
+        let unit = self.layout.width as f32 / self.sizes[index].width;
+        let top = self.layout.page(index).start as f32;
+        let (x, y) = (at.x / unit, (at.y - top) / unit);
+        let usable = |link: &&Link| match &link.target {
+            Target::Place(_) => true,
+            Target::Url(url) => web::is_safe(url),
+        };
+        let mut links = self.links.get(&index)?.iter().filter(usable);
+        links.find(|link| link.area.contains(x, y))
+    }
+
+    /// リンクの上でカーソルを変え、クリックされたら行き先を頼む。
+    fn follow(&mut self, ui: &egui::Ui, origin: Pos2, scale: f32) {
+        let id = egui::Id::unique(("page", self.tab));
+        let response = ui.interact(ui.clip_rect(), id, Sense::click());
+        let pointer = response.hover_pos().or(response.interact_pointer_pos());
+        let Some(link) = pointer.and_then(|pointer| self.link_at(pointer, origin, scale)) else {
+            return;
+        };
+        let target = link.target.clone();
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let clicked = response.clicked();
+        match target {
+            Target::Place(to) if clicked => self.asks.push(Ask::Spotlight(to)),
+            Target::Url(url) if clicked => self.url = Some(url),
+            Target::Url(url) => {
+                response.on_hover_text_at_pointer(url);
+            }
+            Target::Place(_) => {}
+        }
+    }
+
+    /// 飛び先を光らせる色。光り終わったら`None`。
+    fn light_color(&mut self, ui: &egui::Ui) -> Option<Color32> {
+        let light = self.light.as_mut()?;
+        let now = ui.input(|input| input.time);
+        let page = &self.pages[light.spotlight.page];
+        if light.since.is_none() && (page.full.is_some() || page.preview.is_some()) {
+            light.since = Some(now);
+        }
+        let left = LIGHT_SECONDS - light.since.map_or(0.0, |since| now - since);
+        if left <= 0.0 {
+            self.light = None;
+            return None;
+        }
+        if light.since.is_some() {
+            ui.ctx().request_repaint();
+        }
+        let strength = (left / LIGHT_FADE).min(1.0) as f32;
+        Some(LIGHT_COLOR.gamma_multiply(0.4 * strength))
+    }
+
     /// 裏に回ったら、戻ったときにすぐ出す分だけを残して画像を捨てる。
     pub fn hide(&mut self, scale: f32) {
         if !std::mem::replace(&mut self.shown, false) {
             return;
         }
         self.uploads.clear();
+        self.light = None;
         self.coverage = Coverage::default();
         self.scroll_to = Some(self.offset);
         let top = (self.offset.y * scale) as usize;
@@ -333,17 +526,19 @@ impl Viewer {
         let old_pane = std::mem::replace(&mut self.pane, pane);
         let focus = std::mem::take(&mut self.focus) * scale;
         let reloaded = std::mem::take(&mut self.reloaded);
-        if width == self.layout.width && !reloaded {
+        let place = self.restore.take();
+        let resized = width != self.layout.width || reloaded;
+        if !resized && place.is_none() {
             return;
         }
         let layout = Layout::new(&self.sizes, width);
         let old = std::mem::replace(&mut self.layout, layout);
         let left = |width: usize, pane: Vec2| margin(width, pane.x * scale);
-        let (across, anchor) = if old.width == 0 {
-            let Some(place) = self.restore.take() else {
-                return;
-            };
+        let focus = if place.is_some() { Vec2::ZERO } else { focus };
+        let (across, anchor) = if let Some(place) = place {
             (place.left, place.top)
+        } else if old.width == 0 {
+            return;
         } else {
             let offset = self.scroll_to.unwrap_or(self.offset) * scale;
             let across = (offset.x + focus.x - left(old.width, old_pane)) / old.width as f32;
@@ -356,7 +551,9 @@ impl Viewer {
         let content = Vec2::new(width as f32, self.layout.total_height() as f32);
         let limit = (content - pane * scale).max(Vec2::ZERO);
         self.scroll_to = Some(target.clamp(Vec2::ZERO, limit) / scale);
-        self.resized_at = now;
+        if resized {
+            self.resized_at = now;
+        }
     }
 
     /// ホイールの動きを、描く前に反映した位置を返す。
@@ -391,8 +588,12 @@ impl Viewer {
 
         let scale = ui.pixels_per_point();
         self.zoom_input(ui, scale, focused);
+        if focused {
+            self.travel(ui);
+        }
         let now = ui.input(|input| input.time);
         self.relayout(ui.max_rect().size(), scale, now);
+        self.jump(scale);
         self.settled = now - self.resized_at >= SETTLE_SECONDS;
         if !self.settled {
             ui.ctx().request_repaint();
@@ -433,6 +634,7 @@ impl Viewer {
                 y: span(view.min.y, view.max.y),
             };
             self.paint(ui, origin, scale, view);
+            self.follow(ui, origin, scale);
             view
         });
         let mut offset = output.state.clamped_offset();
@@ -443,6 +645,11 @@ impl Viewer {
         }
         if offset.y != self.offset.y {
             self.backward = offset.y < self.offset.y;
+        }
+        self.still = offset == self.offset;
+        if !self.still {
+            // 止まった後に、ポインターの下のリンクを確かめる。
+            ui.ctx().request_repaint();
         }
         self.fast = (offset.y - self.offset.y).abs() > output.inner_rect.height() * 0.5;
         self.offset = offset;
@@ -509,6 +716,7 @@ impl Viewer {
     fn paint(&mut self, ui: &egui::Ui, origin: Pos2, scale: f32, view: Region) {
         let painter = ui.painter();
         let to_points = |rect: Rect| rect / scale;
+        let light = self.light_color(ui);
         let mut coverage = Coverage::default();
         for index in self.layout.visible(view.y.start..view.y.end) {
             let span = self.layout.page(index);
@@ -542,6 +750,19 @@ impl Viewer {
                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                     painter.image(strip.id(), to_points(strip_rect), uv, Color32::WHITE);
                 }
+            }
+            if let (Some(color), Some(light)) = (light, &self.light)
+                && light.spotlight.page == index
+            {
+                let unit = self.layout.width as f32 / self.sizes[index].width;
+                let area = light.spotlight.area;
+                let corner = |x: f32, y: f32| rect.min + Vec2::new(x, y) * unit;
+                let lit = Rect::from_min_max(
+                    corner(area.left, area.top),
+                    corner(area.right, area.bottom),
+                );
+                let lit = to_points(lit.intersect(rect)).expand(3.0);
+                painter.rect_filled(lit, 3.0, color);
             }
         }
         self.coverage = coverage;
@@ -717,6 +938,7 @@ fn nearby(visible: &Range<usize>, count: usize, distance: usize, backward: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::{Area, Destination};
 
     #[test]
     fn 進む方向を先に近い順で並べる() {
@@ -996,6 +1218,208 @@ mod tests {
         let bottom = viewer.layout.total_height() as f32 - 600.0;
         assert_eq!(viewer.layout.width, MIN_WIDTH);
         assert!((viewer.offset.y - bottom).abs() < 1.0);
+    }
+
+    /// 800×600の区画に、1フレームずつ操作を渡す。
+    struct Pane {
+        ctx: egui::Context,
+        viewer: Viewer,
+        time: f64,
+    }
+
+    impl Pane {
+        fn new() -> Self {
+            let size = PageSize {
+                width: 595.0,
+                height: 842.0,
+            };
+            let mut viewer = Viewer::new(1, 2);
+            viewer.opened(Ok(vec![size; 10].into()));
+            let ctx = egui::Context::default();
+            ctx.options_mut(|options| options.zoom_with_keyboard = false);
+            let time = 0.0;
+            let mut pane = Self { ctx, viewer, time };
+            pane.settle();
+            pane
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let viewer = &mut self.viewer;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| viewer.show(ui, true, &mut 0));
+            });
+            output.textures_delta.clear();
+        }
+
+        fn settle(&mut self) {
+            (0..20).for_each(|_| self.frame(Vec::new()));
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(Vec::new());
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+        }
+
+        fn alt(&mut self, key: Key) {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            }]);
+            self.settle();
+        }
+
+        fn jump(&mut self, page: usize, area: Area) {
+            let band = false;
+            self.viewer.found(Spotlight { page, area, band });
+            self.settle();
+        }
+    }
+
+    const FIGURE: Area = Area {
+        left: 100.0,
+        top: 400.0,
+        right: 300.0,
+        bottom: 500.0,
+    };
+
+    #[test]
+    fn リンクをクリックすると行き先を頼む() {
+        let mut pane = Pane::new();
+        // ページは幅800なので、1ポイントは約1.34ピクセル。
+        let unit = 800.0 / 595.0;
+        let inside = Pos2::new(110.0 * unit, 105.0 * unit);
+        pane.click(inside);
+        // リンクは、ポインターが載ったページの分だけ、1回だけ頼む。
+        assert_eq!(pane.viewer.asks, [Ask::Links(0)]);
+        pane.viewer.asks.clear();
+
+        let link = |left: f32, target| Link {
+            area: Area {
+                left,
+                top: 100.0,
+                right: left + 20.0,
+                bottom: 110.0,
+            },
+            target,
+        };
+        let to = Destination {
+            page: 3,
+            x: None,
+            y: Some(400.0),
+        };
+        let links = vec![
+            link(100.0, Target::Place(to)),
+            link(200.0, Target::Url("https://example.com".to_owned())),
+            link(300.0, Target::Url("file:///C:/a.exe".to_owned())),
+        ];
+        pane.viewer.linked(0, links);
+        pane.click(inside);
+        assert_eq!(pane.viewer.asks, [Ask::Spotlight(to)]);
+        pane.viewer.asks.clear();
+
+        pane.click(Pos2::new(210.0 * unit, 105.0 * unit));
+        assert_eq!(pane.viewer.url.take().unwrap(), "https://example.com");
+        // 開かせないURLと、リンクのない所。
+        pane.click(Pos2::new(310.0 * unit, 105.0 * unit));
+        pane.click(Pos2::new(110.0 * unit, 200.0 * unit));
+        assert!(pane.viewer.asks.is_empty() && pane.viewer.url.is_none());
+    }
+
+    #[test]
+    fn 飛んだ先が見えて元の位置と倍率に戻れる() {
+        let mut pane = Pane::new();
+        pane.frame(key(Key::Plus));
+        pane.settle();
+        pane.frame(wheel(-700.0, Modifiers::NONE));
+        pane.settle();
+        let (width, start) = (pane.viewer.layout.width, pane.viewer.offset);
+        assert!(start.y > 0.0);
+
+        pane.jump(5, FIGURE);
+        let unit = width as f32 / 595.0;
+        let top = pane.viewer.layout.page(5).start as f32 + 400.0 * unit;
+        assert!((pane.viewer.offset.y - (top - 150.0)).abs() < 1.0);
+
+        // 飛んだ先で倍率を変えても、戻ると元の倍率になる。
+        pane.frame(key(Key::Num0));
+        pane.settle();
+        let there = pane.viewer.offset;
+        pane.alt(Key::ArrowLeft);
+        assert_eq!(pane.viewer.layout.width, width);
+        assert!((pane.viewer.offset - start).length() < 0.5);
+        // それより前はない。
+        pane.alt(Key::ArrowLeft);
+        assert!((pane.viewer.offset - start).length() < 0.5);
+        pane.alt(Key::ArrowRight);
+        assert_eq!(pane.viewer.layout.width, 800);
+        assert!((pane.viewer.offset - there).length() < 0.5);
+
+        // 戻ってから別の所へ飛ぶと、進む先は消える。
+        pane.alt(Key::ArrowLeft);
+        pane.jump(7, FIGURE);
+        let other = pane.viewer.offset;
+        pane.alt(Key::ArrowRight);
+        assert_eq!(pane.viewer.offset, other);
+    }
+
+    #[test]
+    fn 大きい図は全体が見えるように飛ぶ() {
+        let mut pane = Pane::new();
+        let tall = Area {
+            top: 200.0,
+            bottom: 600.0,
+            ..FIGURE
+        };
+        pane.jump(2, tall);
+        let unit = 800.0 / 595.0;
+        let start = pane.viewer.layout.page(2).start as f32;
+        let (top, bottom) = (start + 200.0 * unit, start + 600.0 * unit);
+        let view = pane.viewer.offset.y..=pane.viewer.offset.y + 600.0;
+        assert!(view.contains(&top) && view.contains(&bottom), "{view:?}");
+    }
+
+    #[test]
+    fn 拡大していて横にはみ出す飛び先は見える所まで動かす() {
+        let mut pane = Pane::new();
+        (0..6).for_each(|_| pane.frame(key(Key::Plus)));
+        pane.settle();
+        let right = Area {
+            left: 450.0,
+            right: 550.0,
+            ..FIGURE
+        };
+        pane.jump(1, right);
+        let unit = pane.viewer.layout.width as f32 / 595.0;
+        let view = pane.viewer.offset.x..=pane.viewer.offset.x + 800.0;
+        assert!(view.contains(&(450.0 * unit)) && view.contains(&(550.0 * unit)));
+    }
+
+    #[test]
+    fn 読み直してなくなったページには飛ばない() {
+        let mut pane = Pane::new();
+        pane.jump(500, FIGURE);
+        assert_eq!(pane.viewer.offset, Vec2::ZERO);
+        assert!(pane.viewer.back.is_empty());
     }
 
     #[test]

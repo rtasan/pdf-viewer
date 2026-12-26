@@ -18,6 +18,7 @@ use crate::{
     renderer::{DocId, Event, Job, Renderer},
     sidebar::{FILTER_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
+    web,
 };
 
 const TAB_HEIGHT: f32 = 30.0;
@@ -393,6 +394,16 @@ impl Workspace {
                         viewer.rendered(job, strips);
                     }
                 }
+                Event::Links { tab, page, links } => {
+                    if let Some(viewer) = self.viewers.get_mut(&tab) {
+                        viewer.linked(page, links);
+                    }
+                }
+                Event::Found { tab, spotlight } => {
+                    if let Some(viewer) = self.viewers.get_mut(&tab) {
+                        viewer.found(spotlight);
+                    }
+                }
             }
         }
     }
@@ -588,6 +599,12 @@ impl Workspace {
             match active.and_then(|tab| self.viewers.get_mut(&tab)) {
                 Some(viewer) => {
                     wanted.extend(viewer.show(&mut ui, place.group == focused, &mut budget));
+                    for ask in viewer.asks.drain(..) {
+                        self.renderer.ask(viewer.doc, viewer.tab, ask);
+                    }
+                    if let Some(url) = viewer.url.take() {
+                        web::open(&url);
+                    }
                 }
                 None => {
                     ui.painter().text(

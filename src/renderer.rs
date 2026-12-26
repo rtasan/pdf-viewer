@@ -18,6 +18,7 @@ use crate::{
     layout::{Region, Span, page_height},
     panes::TabId,
     pdfium::{Document, PageSize, Raster},
+    target::{Destination, Link, Spotlight},
     watch::{self, Watch},
 };
 
@@ -55,11 +56,32 @@ pub enum Event {
         job: Job,
         strips: Vec<ColorImage>,
     },
+    /// ページにあるリンク。
+    Links {
+        tab: TabId,
+        page: usize,
+        links: Vec<Link>,
+    },
+    /// 飛び先の範囲。
+    Found {
+        tab: TabId,
+        spotlight: Spotlight,
+    },
+}
+
+/// ページを描くこと以外で、PDFから読んでほしいもの。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ask {
+    /// ページにあるリンク。
+    Links(usize),
+    /// 飛び先で光らせる範囲。
+    Spotlight(Destination),
 }
 
 enum Command {
     Open(DocId, PathBuf),
     Close(DocId),
+    Ask(DocId, TabId, Ask),
 }
 
 /// 描画スレッドへの頼みごと。
@@ -109,6 +131,11 @@ impl Renderer {
 
     pub fn close(&self, doc: DocId) {
         self.tell(|inbox| inbox.commands.push_back(Command::Close(doc)));
+    }
+
+    /// 操作への返事を待たせないように、ページを描くより先に読む。
+    pub fn ask(&self, doc: DocId, tab: TabId, ask: Ask) {
+        self.tell(|inbox| inbox.commands.push_back(Command::Ask(doc, tab, ask)));
     }
 
     /// 一覧を丸ごと置き換える。通り過ぎたページの依頼は、これで消える。
@@ -238,6 +265,13 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                 entries.remove(&doc);
                 continue;
             }
+            (Some(Command::Ask(doc, tab, ask)), _) => {
+                let document = entries.get(&doc).and_then(|e| e.document.as_ref());
+                match document.and_then(|document| answer(document, tab, ask)) {
+                    Some(event) => event,
+                    None => continue,
+                }
+            }
             (None, Some(job)) => {
                 let document = entries.get(&job.doc).and_then(|e| e.document.as_ref());
                 // 読み直してページが減ると、なくなったページの依頼が残っていることがある。
@@ -253,6 +287,19 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
         };
         if !send(event) {
             return;
+        }
+    }
+}
+
+fn answer(document: &Document, tab: TabId, ask: Ask) -> Option<Event> {
+    match ask {
+        Ask::Links(page) => {
+            let links = document.links(page);
+            Some(Event::Links { tab, page, links })
+        }
+        Ask::Spotlight(to) => {
+            let spotlight = document.spotlight(to)?;
+            Some(Event::Found { tab, spotlight })
         }
     }
 }

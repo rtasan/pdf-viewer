@@ -12,8 +12,10 @@ mod presence;
 mod renderer;
 mod sidebar;
 mod single;
+mod target;
 mod viewer;
 mod watch;
+mod web;
 mod wheel;
 mod workspace;
 
