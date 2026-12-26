@@ -19,6 +19,7 @@ use crate::{
     panes::TabId,
     pdfium::{Document, PageSize, Raster},
     target::{Destination, Link, Spotlight},
+    text::PageText,
     watch::{self, Watch},
 };
 
@@ -62,6 +63,12 @@ pub enum Event {
         page: usize,
         links: Vec<Link>,
     },
+    /// ページの文字。
+    Text {
+        tab: TabId,
+        page: usize,
+        text: PageText,
+    },
     /// 飛び先の範囲。
     Found {
         tab: TabId,
@@ -74,6 +81,8 @@ pub enum Event {
 pub enum Ask {
     /// ページにあるリンク。
     Links(usize),
+    /// ページの文字。
+    Text(usize),
     /// 飛び先で光らせる範囲。
     Spotlight(Destination),
 }
@@ -296,6 +305,10 @@ fn answer(document: &Document, tab: TabId, ask: Ask) -> Option<Event> {
         Ask::Links(page) => {
             let links = document.links(page);
             Some(Event::Links { tab, page, links })
+        }
+        Ask::Text(page) => {
+            let text = document.text(page);
+            Some(Event::Text { tab, page, text })
         }
         Ask::Spotlight(to) => {
             let spotlight = document.spotlight(to)?;

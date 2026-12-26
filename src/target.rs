@@ -24,7 +24,7 @@ impl Area {
         (self.left..=self.right).contains(&x) && (self.top..=self.bottom).contains(&y)
     }
 
-    fn union(self, other: Self) -> Self {
+    pub fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
             top: self.top.min(other.top),
@@ -34,12 +34,12 @@ impl Area {
     }
 
     /// 横に重なっている長さ。離れていれば負。
-    fn beside(self, other: Self) -> f32 {
+    pub fn beside(self, other: Self) -> f32 {
         self.right.min(other.right) - self.left.max(other.left)
     }
 
     /// 縦に重なっている長さ。離れていれば負。
-    fn overlap(self, other: Self) -> f32 {
+    pub fn overlap(self, other: Self) -> f32 {
         self.bottom.min(other.bottom) - self.top.max(other.top)
     }
 }

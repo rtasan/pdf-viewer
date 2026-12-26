@@ -451,6 +451,11 @@ impl Workspace {
                         viewer.linked(page, links);
                     }
                 }
+                Event::Text { tab, page, text } => {
+                    if let Some(viewer) = self.viewers.get_mut(&tab) {
+                        viewer.read(page, text);
+                    }
+                }
                 Event::Found { tab, spotlight } => {
                     if let Some(viewer) = self.viewers.get_mut(&tab) {
                         viewer.found(spotlight);
@@ -679,6 +684,9 @@ impl Workspace {
                     }
                     if let Some(to) = viewer.aside.take() {
                         aside = Some((viewer.tab, to));
+                    }
+                    if let Some(text) = viewer.copied.take() {
+                        ui.ctx().copy_text(text);
                     }
                     if let Some(url) = viewer.url.take() {
                         web::open(&url);

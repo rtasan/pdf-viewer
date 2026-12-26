@@ -13,6 +13,7 @@ use libloading::Library;
 use crate::{
     layout::Region,
     target::{Area, Destination, Link, Spotlight, Target, estimate},
+    text::{Glyph, PageText},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +67,10 @@ struct Api {
     ) -> c_int,
     load_text: unsafe extern "C" fn(Handle) -> Handle,
     close_text: unsafe extern "C" fn(Handle),
+    count_chars: unsafe extern "C" fn(Handle) -> c_int,
+    get_char: unsafe extern "C" fn(Handle, c_int) -> u32,
+    char_box: unsafe extern "C" fn(Handle, c_int, *mut RectF) -> c_int,
+    is_generated: unsafe extern "C" fn(Handle, c_int) -> c_int,
     count_rects: unsafe extern "C" fn(Handle, c_int, c_int) -> c_int,
     get_rect: unsafe extern "C" fn(Handle, c_int, *mut f64, *mut f64, *mut f64, *mut f64) -> c_int,
     bounded_text: unsafe extern "C" fn(Handle, f64, f64, f64, f64, *mut u16, c_int) -> c_int,
@@ -133,6 +138,10 @@ impl Document {
                 to_device: symbol!(b"FPDF_PageToDevice\0"),
                 load_text: symbol!(b"FPDFText_LoadPage\0"),
                 close_text: symbol!(b"FPDFText_ClosePage\0"),
+                count_chars: symbol!(b"FPDFText_CountChars\0"),
+                get_char: symbol!(b"FPDFText_GetUnicode\0"),
+                char_box: symbol!(b"FPDFText_GetLooseCharBox\0"),
+                is_generated: symbol!(b"FPDFText_IsGenerated\0"),
                 count_rects: symbol!(b"FPDFText_CountRects\0"),
                 get_rect: symbol!(b"FPDFText_GetRect\0"),
                 bounded_text: symbol!(b"FPDFText_GetBoundedText\0"),
@@ -309,6 +318,28 @@ impl Text<'_> {
         (0..count).filter_map(rect).collect()
     }
 
+    /// 文字を、PDFに書かれた順に読む。
+    fn glyphs(&self, page: &Page) -> Vec<Glyph> {
+        let count = unsafe { (self.api.count_chars)(self.handle) }.max(0);
+        let codes: Vec<_> = (0..count)
+            .map(|index| unsafe { (self.api.get_char)(self.handle, index) })
+            .collect();
+        let glyph = |(index, char)| {
+            let mut rect = RectF::default();
+            let generated = unsafe {
+                (self.api.char_box)(self.handle, index as c_int, &mut rect);
+                (self.api.is_generated)(self.handle, index as c_int) == 1
+            };
+            let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom].map(f64::from);
+            Glyph {
+                char,
+                area: page.area(l, t, r, b),
+                generated,
+            }
+        };
+        characters(&codes).into_iter().map(glyph).collect()
+    }
+
     fn read(&self, [l, t, r, b]: [f64; 4]) -> String {
         const LIMIT: usize = 64;
         // 端の文字が落ちないように、少し広げる。
@@ -325,7 +356,24 @@ impl Text<'_> {
     }
 }
 
-/// リンクの飛び先と、参照先の範囲。
+/// 2つに分かれた文字（サロゲートペア）を1つにし、元の番号と一緒に返す。
+fn characters(codes: &[u32]) -> Vec<(usize, char)> {
+    let mut found = Vec::new();
+    let mut high = None;
+    for (index, code) in codes.iter().copied().enumerate() {
+        match (high.take(), code) {
+            (_, 0xD800..=0xDBFF) => high = Some(code),
+            (Some(high), 0xDC00..=0xDFFF) => {
+                let code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00);
+                found.extend(char::from_u32(code).map(|char| (index, char)));
+            }
+            _ => found.extend(char::from_u32(code).map(|char| (index, char))),
+        }
+    }
+    found
+}
+
+/// 文字、リンクの飛び先、参照先の範囲。
 impl Document {
     fn page(&self, index: usize) -> Option<Page<'_>> {
         let size = *self.sizes.get(index)?;
@@ -335,6 +383,15 @@ impl Document {
             handle,
             size,
         })
+    }
+
+    /// ページの文字。読めなければ空にする。
+    pub fn text(&self, page: usize) -> PageText {
+        let Some(page) = self.page(page) else {
+            return PageText::default();
+        };
+        let glyphs = page.text().map(|text| text.glyphs(&page));
+        PageText::new(glyphs.unwrap_or_default())
     }
 
     /// ページにあるリンク。
@@ -471,5 +528,16 @@ impl Document {
 impl Drop for Document {
     fn drop(&mut self) {
         unsafe { (self.api.close_document)(self.handle) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 二つに分かれた文字を一つにまとめる() {
+        let codes = [0x91CE, 0xD842, 0xDFB7, 0xDFB7, 0x41];
+        assert_eq!(characters(&codes), [(0, '野'), (2, '𠮷'), (4, 'A')]);
     }
 }

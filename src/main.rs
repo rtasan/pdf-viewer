@@ -2,6 +2,7 @@
 
 mod bench;
 mod bench_wheel;
+mod clipboard;
 mod fonts;
 mod history;
 mod layout;
@@ -13,6 +14,7 @@ mod renderer;
 mod sidebar;
 mod single;
 mod target;
+mod text;
 mod viewer;
 mod watch;
 mod web;
@@ -79,6 +81,7 @@ impl eframe::App for App {
                 }
                 self.workspace.show(ui);
             });
+        clipboard::copy(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -86,6 +89,7 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        clipboard::paste(&mut input.events);
         if self.wheel.apply(input, WHEEL_STEP) {
             ctx.request_repaint();
         }
@@ -164,6 +168,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
             repaint.attach(cc.egui_ctx.clone());
+            clipboard::prepare(&cc.egui_ctx);
             cc.egui_ctx.options_mut(|options| {
                 options.input_options.line_scroll_speed = WHEEL_STEP;
                 options.input_options.scroll_zoom_speed = WHEEL_ZOOM.ln() / WHEEL_STEP;
