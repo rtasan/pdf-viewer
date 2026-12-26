@@ -17,6 +17,7 @@ use crate::{
     layout::{Anchor, Layout, Region, Span, page_height},
     panes::TabId,
     pdfium::PageSize,
+    peek::Peek,
     renderer::{Ask, DocId, Job},
     search::{self, CURRENT_COLOR, FOUND_COLOR, Search},
     target::{Area, Destination, Link, Spotlight, Target},
@@ -239,6 +240,9 @@ pub struct Viewer {
     pub url: Option<String>,
     /// `Ctrl`を押しながらクリックされた参照先。横の参照用区画に出す。
     pub aside: Option<Destination>,
+    /// リンクに触れたら、参照先を小窓に出すか。
+    pub peeks: bool,
+    peek: Option<Peek>,
     /// 次のフレームで飛ぶ先。
     jump: Option<Spotlight>,
     light: Option<Light>,
@@ -288,6 +292,8 @@ impl Viewer {
             asks: Vec::new(),
             url: None,
             aside: None,
+            peeks: false,
+            peek: None,
             jump: None,
             light: None,
             back: Vec::new(),
@@ -336,6 +342,8 @@ impl Viewer {
             asks: Vec::new(),
             url: None,
             aside: None,
+            peeks: false,
+            peek: None,
             jump: None,
             light: None,
             back: self.back.clone(),
@@ -362,6 +370,7 @@ impl Viewer {
                 self.finished.clear();
                 self.sizes = sizes;
                 self.links.clear();
+                self.peek = None;
                 self.texts.clear();
                 self.selection = None;
                 self.selecting = false;
@@ -423,6 +432,19 @@ impl Viewer {
 
     pub fn read(&mut self, page: usize, text: PageText) {
         self.texts.insert(page, Some(text));
+    }
+
+    /// 小窓に出す画像が描けた。
+    pub fn peeked(
+        &mut self,
+        ctx: &egui::Context,
+        to: Destination,
+        image: ColorImage,
+        target: Option<Rect>,
+    ) {
+        if let Some(peek) = self.peek.as_mut().filter(|peek| peek.to == to) {
+            peek.drawn(ctx, image, target);
+        }
     }
 
     /// 飛び先の範囲が分かった。次のフレームで飛ぶ。
@@ -808,6 +830,7 @@ impl Viewer {
 
     /// リンクと文字の上でカーソルを変え、リンクがクリックされたら行き先を頼む。
     fn follow(&mut self, ui: &egui::Ui, origin: Pos2, scale: f32) {
+        let old = self.peek.take();
         let id = egui::Id::unique(("page", self.tab));
         let response = ui.interact(ui.clip_rect(), id, Sense::click_and_drag());
         if self.select(ui, &response, origin, scale) {
@@ -830,7 +853,7 @@ impl Viewer {
             }
             return;
         };
-        let target = link.target.clone();
+        let (area, target) = (link.area, link.target.clone());
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         let clicked = response.clicked();
         let aside = ui.input(|input| input.modifiers.command);
@@ -841,8 +864,32 @@ impl Viewer {
             Target::Url(url) => {
                 response.on_hover_text_at_pointer(url);
             }
+            Target::Place(to) if self.peeks && self.still => {
+                let same = |old: &Peek| (old.page, old.area, old.to) == (at.page, area, to);
+                let now = ui.input(|input| input.time);
+                let new = || Peek::new(at.page, area, to, now);
+                self.peek = Some(old.filter(same).unwrap_or_else(new));
+            }
             Target::Place(_) => {}
         }
+    }
+
+    /// 触れているリンクの参照先を、小窓に出す。
+    fn show_peek(&mut self, ui: &egui::Ui, origin: Pos2, scale: f32) {
+        let Some(peek) = &mut self.peek else {
+            return;
+        };
+        let unit = self.layout.width as f32 / self.sizes[peek.page].width;
+        if let Some(limit) = peek.wants(ui.ctx(), unit / scale) {
+            self.asks.push(Ask::Peek(peek.to, limit));
+        }
+        let corner = origin + Vec2::new(0.0, self.layout.page(peek.page).start as f32);
+        let area = peek.area;
+        let link = Rect::from_min_max(
+            corner + Vec2::new(area.left, area.top) * unit,
+            corner + Vec2::new(area.right, area.bottom) * unit,
+        );
+        peek.show(ui, link / scale, LIGHT_COLOR.gamma_multiply(0.3));
     }
 
     /// 飛び先を光らせる色。光り終わったら`None`。
@@ -872,6 +919,7 @@ impl Viewer {
         }
         self.uploads.clear();
         self.light = None;
+        self.peek = None;
         self.coverage = Coverage::default();
         self.scroll_to = Some(self.offset);
         let top = (self.offset.y * scale) as usize;
@@ -1055,6 +1103,7 @@ impl Viewer {
             self.follow(ui, origin, scale);
             self.copy(ui, focused);
             self.paint(ui, origin, scale, view);
+            self.show_peek(ui, origin, scale);
             view
         });
         let mut offset = output.state.clamped_offset();
@@ -2166,6 +2215,53 @@ mod tests {
         pane.drag(on_page(121.0, 105.0), on_page(159.0, 105.0));
         assert_eq!(pane.viewer.asks, []);
         assert_eq!(pane.copy().unwrap(), "cdef");
+    }
+
+    #[test]
+    fn リンクに触れ続けたときだけ小窓を1回頼む() {
+        let mut pane = Pane::new();
+        let to = Destination {
+            page: 3,
+            x: None,
+            y: Some(400.0),
+        };
+        let area = Area {
+            left: 100.0,
+            top: 100.0,
+            right: 120.0,
+            bottom: 110.0,
+        };
+        let target = Target::Place(to);
+        pane.viewer.linked(0, vec![Link { area, target }]);
+        let peeks = |pane: &mut Pane, frames: usize| {
+            (0..frames).for_each(|_| pane.frame(Vec::new()));
+            let asks = std::mem::take(&mut pane.viewer.asks).into_iter();
+            asks.filter(|ask| matches!(ask, Ask::Peek(..))).count()
+        };
+        let inside = vec![egui::Event::PointerMoved(on_page(110.0, 105.0))];
+        pane.frame(inside.clone());
+        // 初めはオフ。
+        assert_eq!(peeks(&mut pane, 60), 0);
+        pane.viewer.peeks = true;
+        assert_eq!(peeks(&mut pane, 10), 0);
+        assert_eq!(peeks(&mut pane, 60), 1);
+        let image = || ColorImage::filled([4, 4], Color32::WHITE);
+        let ctx = pane.ctx.clone();
+        pane.viewer.peeked(&ctx, to, image(), None);
+        assert_eq!(peeks(&mut pane, 60), 0);
+        assert!(pane.viewer.peek.as_ref().is_some_and(Peek::is_drawn));
+
+        // 離れると消え、遅れて届いた画像は使わない。
+        pane.frame(vec![egui::Event::PointerMoved(on_page(300.0, 300.0))]);
+        pane.viewer.peeked(&ctx, to, image(), None);
+        assert!(pane.viewer.peek.is_none());
+        // スクロールしても消える。
+        pane.frame(inside);
+        assert_eq!(peeks(&mut pane, 60), 1);
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, 5.0));
+        pane.frame(Vec::new());
+        pane.frame(Vec::new());
+        assert!(pane.viewer.peek.is_none());
     }
 
     #[test]

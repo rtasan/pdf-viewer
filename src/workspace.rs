@@ -352,7 +352,7 @@ impl Workspace {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        self.receive();
+        self.receive(ui.ctx());
         for file in ui.input(|input| input.raw.dropped_files.clone()) {
             self.open(file.path());
         }
@@ -455,13 +455,13 @@ impl Workspace {
         self.history.finish();
     }
 
-    fn receive(&mut self) {
+    fn receive(&mut self, ctx: &egui::Context) {
         while let Some(event) = self.renderer.try_next() {
-            self.handle(event);
+            self.handle(ctx, event);
         }
     }
 
-    fn handle(&mut self, event: Event) {
+    fn handle(&mut self, ctx: &egui::Context, event: Event) {
         match event {
             Event::Opened { doc, sizes } => {
                 let sizes = sizes.map(Arc::from);
@@ -502,6 +502,16 @@ impl Workspace {
                         Some(outline) => outline.replace(headings),
                         outline => *outline = Some(Outline::new(headings)),
                     }
+                }
+            }
+            Event::Peeked {
+                tab,
+                to,
+                image,
+                target,
+            } => {
+                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                    viewer.peeked(ctx, to, image, target);
                 }
             }
             Event::Found { tab, spotlight } => {
@@ -737,6 +747,7 @@ impl Workspace {
             let active = self.panes.group(place.group).active();
             match active.and_then(|tab| self.viewers.get_mut(&tab)) {
                 Some(viewer) => {
+                    viewer.peeks = self.history.peeks();
                     wanted.extend(viewer.show(&mut ui, place.group == focused, &mut budget));
                     for ask in viewer.asks.drain(..) {
                         self.renderer.ask(viewer.doc, viewer.tab, ask);
@@ -1309,6 +1320,20 @@ mod tests {
     }
 
     #[test]
+    fn 小窓の設定は開いている区画にすぐ効く() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let peeks = |screen: &mut Screen| {
+            screen.frame(Vec::new(), Modifiers::NONE);
+            screen.workspace.viewers.values().all(|viewer| viewer.peeks)
+        };
+        assert!(!peeks(&mut screen));
+        screen.workspace.history.set_peeks(true);
+        assert!(peeks(&mut screen));
+        screen.workspace.history.set_peeks(false);
+        assert!(!peeks(&mut screen));
+    }
+
+    #[test]
     fn 復元したうえで指定したpdfを表に出す() {
         let mut screen = Screen::new(&["a.pdf", "b.pdf"]).restart();
         screen.workspace.open(Path::new("c.pdf"));
@@ -1615,7 +1640,9 @@ mod tests {
         let headings = headings.collect();
         let tab = screen.workspace.active().unwrap();
         let doc = screen.workspace.viewers[&tab].doc;
-        screen.workspace.handle(Event::Outline { doc, headings });
+        screen
+            .workspace
+            .handle(&screen.ctx, Event::Outline { doc, headings });
     }
 
     /// 目次の`row`行目。
@@ -1669,7 +1696,9 @@ mod tests {
         // 読み直しても、新しい目次が届くまでは前のものを出しておく。
         let doc = screen.workspace.viewers[&screen.id("b.pdf")].doc;
         let sizes = Ok(vec![A4; 10]);
-        screen.workspace.handle(Event::Opened { doc, sizes });
+        screen
+            .workspace
+            .handle(&screen.ctx, Event::Opened { doc, sizes });
         screen.frame(Vec::new(), Modifiers::NONE);
         assert_eq!(titles(&screen), ["aの見出し", "bの見出し"]);
         answer_outline(&mut screen, &["bの新しい見出し"]);

@@ -10,6 +10,7 @@ mod outline;
 mod pacing;
 mod panes;
 mod pdfium;
+mod peek;
 mod presence;
 mod renderer;
 mod search;

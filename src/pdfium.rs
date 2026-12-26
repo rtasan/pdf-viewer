@@ -13,7 +13,7 @@ use libloading::Library;
 use crate::{
     layout::Region,
     outline::Heading,
-    target::{Area, Destination, Link, Spotlight, Target, estimate},
+    target::{Area, Destination, Link, Spotlight, Target, column, estimate},
     text::{Glyph, PageText},
 };
 
@@ -293,6 +293,12 @@ impl Page<'_> {
             right: a.0.max(b.0),
             bottom: a.1.max(b.1),
         }
+    }
+
+    /// PDFiumの四角形を、左上が原点の範囲に直す。
+    fn areas(&self, rects: &[[f64; 4]]) -> Vec<Area> {
+        let area = |[left, top, right, bottom]: &[f64; 4]| self.area(*left, *top, *right, *bottom);
+        rects.iter().map(area).collect()
     }
 
     fn text(&self) -> Option<Text<'_>> {
@@ -587,10 +593,7 @@ impl Document {
         let found = to.y.and_then(|y| {
             let text = page.text()?;
             let rects = text.rects();
-            let areas: Vec<_> = rects
-                .iter()
-                .map(|[l, t, r, b]| page.area(*l, *t, *r, *b))
-                .collect();
+            let areas = page.areas(&rects);
             // 推定では行にまとめた範囲を渡されるので、その中で最初のかたまりから読む。
             let read = |line: Area| {
                 let inside = rects.iter().zip(&areas).filter(|(_, area)| {
@@ -615,6 +618,14 @@ impl Document {
             area: found.unwrap_or(band),
             band: found.is_none(),
         })
+    }
+
+    /// 参照先の範囲を、同じ段の文章の左右の端まで広げる。`down`は、上端から調べる高さ。
+    pub fn column(&self, spotlight: Spotlight, down: f32) -> Area {
+        let texts = self
+            .page(spotlight.page)
+            .and_then(|page| Some(page.areas(&page.text()?.rects())));
+        column(spotlight.area, down, &texts.unwrap_or_default())
     }
 }
 
