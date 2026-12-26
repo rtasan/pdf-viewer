@@ -1,4 +1,4 @@
-//! 開いたことのあるPDFの一覧。フォルダごとに、新しい順で並べる。
+//! 開いたことのあるPDFの一覧と、目次。一覧は、フォルダごとに新しい順で並べる。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,19 +7,23 @@ use std::{
 
 use eframe::egui::{self, FontId, Pos2, Rect, ScrollArea, Sense, UiBuilder, Vec2, text::LayoutJob};
 
-use crate::{history::History, presence::Presence};
+use crate::{history::History, outline::Outline, presence::Presence};
 
-const ROW_HEIGHT: f32 = 24.0;
-const FONT: f32 = 13.0;
+pub const ROW_HEIGHT: f32 = 24.0;
+pub const FONT: f32 = 13.0;
 const FOLDER_FONT: f32 = 12.0;
-const PADDING: f32 = 10.0;
-/// 上の絞り込みの欄と、下の設定の高さ。
-pub const FILTER_HEIGHT: f32 = 38.0;
+pub const PADDING: f32 = 10.0;
+/// 一番上の、履歴と目次の切り替えの高さ。タブの帯とそろえる。
+pub const SWITCH_HEIGHT: f32 = 30.0;
+/// 絞り込みの欄と、下の設定の高さ。
+const FILTER_HEIGHT: f32 = 36.0;
 const SETTING_HEIGHT: f32 = 32.0;
+/// 一覧が始まる高さ。
+pub const LIST_TOP: f32 = SWITCH_HEIGHT + FILTER_HEIGHT;
 /// 左上に置く、サイドバーを開閉するボタンの幅。
 pub const TOGGLE_WIDTH: f32 = 34.0;
 /// 見出しの三角の幅と、フォルダの下のファイル名をさらに右へ寄せる幅。
-const ARROW: f32 = 14.0;
+pub const ARROW: f32 = 14.0;
 const INDENT: f32 = 10.0;
 /// ピン留めをたたんだことを、フォルダと同じ所に記録するための名前。フォルダ名には使えない文字にする。
 const PINS: &str = "*pins";
@@ -34,6 +38,24 @@ enum Row {
     Folder(String, bool),
     /// PDFの場所。
     File(String),
+}
+
+/// 今見ているPDF。
+pub struct Open<'a> {
+    pub path: &'a Path,
+    /// 読み終わるまでは`None`。
+    pub outline: Option<&'a mut Outline>,
+    /// 今読んでいるページと、その中の高さ。
+    pub place: (usize, f32),
+}
+
+/// サイドバーで選ばれたもの。
+#[derive(Debug, PartialEq)]
+pub enum Chosen {
+    /// PDFの場所。
+    File(String),
+    /// 目次の見出しの番号と、横の参照用区画に出すか。
+    Heading(usize, bool),
 }
 
 pub struct Sidebar {
@@ -57,25 +79,30 @@ impl Sidebar {
         }
     }
 
-    /// 表示して、選ばれたPDFの場所を返す。`open`は、今見ているPDF。
+    /// 表示して、選ばれたものを返す。`open`は、今見ているPDF。
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
         history: &mut History,
-        open: Option<&Path>,
-    ) -> Option<String> {
+        open: Option<Open>,
+    ) -> Option<Chosen> {
         self.presence.receive();
         ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
         let mut ui = ui.new_child(UiBuilder::new().id_salt("sidebar").max_rect(rect));
         ui.shrink_clip_rect(rect);
         let ui = &mut ui;
-        let list = Rect::from_min_max(
-            rect.min + Vec2::new(0.0, FILTER_HEIGHT),
-            rect.max - Vec2::new(0.0, SETTING_HEIGHT),
-        );
-        let (typed, entered) = self.show_filter(ui, rect.with_max_y(list.min.y));
-        show_setting(ui, rect.with_min_y(list.max.y), history);
+        let (split, setting) = (rect.min.y + SWITCH_HEIGHT, rect.max.y - SETTING_HEIGHT);
+        show_switch(ui, rect.with_max_y(split), history);
+        show_setting(ui, rect.with_min_y(setting), history);
+        let top = rect.min.y + LIST_TOP;
+        let filter = Rect::from_x_y_ranges(rect.x_range(), split..=top);
+        let list = Rect::from_x_y_ranges(rect.x_range(), top..=setting);
+        if history.sidebar().outline {
+            return show_outline(ui, filter, list, open);
+        }
+        let open = open.map(|open| open.path);
+        let (typed, entered) = show_filter(ui, filter, "sidebar filter", &mut self.filter);
 
         let changed = self.revision != Some(history.revision());
         if changed || typed {
@@ -89,19 +116,18 @@ impl Sidebar {
         }
         self.focused = focused;
 
-        let mut ui = ui.new_child(UiBuilder::new().id_salt("list").max_rect(list));
-        ui.shrink_clip_rect(list);
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
         if self.rows.is_empty() {
             let text = if self.filter.is_empty() {
                 "開いたPDFがここに並びます"
             } else {
                 "当てはまるPDFはありません"
             };
-            let text = egui::RichText::new(text).size(FONT).weak();
-            ui.centered_and_justified(|ui| ui.label(text));
+            show_empty(ui, list, text);
             return None;
         }
+        let mut ui = ui.new_child(UiBuilder::new().id_salt("list").max_rect(list));
+        ui.shrink_clip_rect(list);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
         let first = self.rows.iter().find_map(|row| match row {
             Row::Pin(path) | Row::File(path) => Some(path),
             Row::Pins(_) | Row::Folder(..) => None,
@@ -142,31 +168,92 @@ impl Sidebar {
                 response.context_menu(|ui| show_menu(ui, history, path, pinned));
             }
         });
-        chosen
+        chosen.map(Chosen::File)
     }
+}
 
-    /// 絞り込みの欄を出す。文字が変わったかと、`Enter`が押されたかを返す。
-    fn show_filter(&mut self, ui: &mut egui::Ui, rect: Rect) -> (bool, bool) {
-        let edit = egui::TextEdit::singleline(&mut self.filter)
-            .id(egui::Id::unique("sidebar filter"))
-            .hint_text("絞り込み")
-            .font(FontId::proportional(FONT))
-            .align(egui::Align2::LEFT_CENTER);
-        let rect = rect.with_min_x(rect.min.x + TOGGLE_WIDTH);
-        let rect = rect.with_max_x(rect.max.x - PADDING);
-        let response = ui.put(rect.shrink2(Vec2::new(0.0, 6.0)), edit);
-        let (enter, escape) = ui.input(|input| {
-            let pressed = |key| input.key_pressed(key);
-            (pressed(egui::Key::Enter), pressed(egui::Key::Escape))
-        });
-        let left = response.lost_focus();
-        let cleared = left && escape && !self.filter.is_empty();
-        if cleared {
-            self.filter.clear();
+/// 履歴と目次を切り替える。
+fn show_switch(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
+    let mut state = history.sidebar();
+    let visuals = ui.visuals().clone();
+    let mut left = rect.min.x + TOGGLE_WIDTH;
+    for (text, outline) in [("履歴", false), ("目次", true)] {
+        let active = state.outline == outline;
+        let color = if active {
+            visuals.strong_text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+        let font = FontId::proportional(FONT);
+        let text = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+        let width = text.size().x + PADDING * 2.0;
+        let button = Rect::from_x_y_ranges(left..=left + width, rect.y_range());
+        left += width;
+        let id = egui::Id::unique(("sidebar switch", outline));
+        let response = ui.interact(button, id, Sense::click());
+        if active {
+            let line = button.shrink2(Vec2::new(PADDING, 0.0));
+            let line = line.with_min_y(line.max.y - 2.0);
+            let accent = visuals.selection.bg_fill;
+            ui.painter().rect_filled(line, 0.0, accent);
+        } else if response.hovered() {
+            let fill = visuals.widgets.noninteractive.bg_stroke.color;
+            ui.painter()
+                .rect_filled(button.shrink2(Vec2::new(2.0, 4.0)), 4.0, fill);
         }
-        let entered = left && enter && !self.filter.trim().is_empty();
-        (response.changed() || cleared, entered)
+        let corner = button.center() - text.size() / 2.0;
+        ui.painter().galley(corner, text, color);
+        if response.clicked() && !active {
+            state.outline = outline;
+            history.set_sidebar(state);
+            ui.ctx().request_repaint();
+        }
     }
+}
+
+fn show_outline(ui: &mut egui::Ui, filter: Rect, list: Rect, open: Option<Open>) -> Option<Chosen> {
+    let Some(open) = open else {
+        show_empty(ui, list, "開いているPDFはありません");
+        return None;
+    };
+    // 読んでいる間は、何も出さずに待つ。
+    let outline = open.outline?;
+    let (typed, entered) = show_filter(ui, filter, "outline filter", outline.filter());
+    if typed {
+        outline.filtered();
+    }
+    let first = outline.first().filter(|_| entered);
+    ui.push_id(open.path, |ui| outline.show(ui, list, open.place))
+        .inner
+        .or(first)
+}
+
+/// 絞り込みの欄を出す。文字が変わったかと、`Enter`が押されたかを返す。
+fn show_filter(ui: &mut egui::Ui, rect: Rect, id: &str, filter: &mut String) -> (bool, bool) {
+    let edit = egui::TextEdit::singleline(filter)
+        .id(egui::Id::unique(id))
+        .hint_text("絞り込み")
+        .font(FontId::proportional(FONT))
+        .align(egui::Align2::LEFT_CENTER);
+    let response = ui.put(rect.shrink2(Vec2::new(PADDING, 5.0)), edit);
+    let (enter, escape) = ui.input(|input| {
+        let pressed = |key| input.key_pressed(key);
+        (pressed(egui::Key::Enter), pressed(egui::Key::Escape))
+    });
+    let left = response.lost_focus();
+    let cleared = left && escape && !filter.is_empty();
+    if cleared {
+        filter.clear();
+    }
+    let entered = left && enter && !filter.trim().is_empty();
+    (response.changed() || cleared, entered)
+}
+
+/// 一覧の代わりに出す説明。
+pub fn show_empty(ui: &mut egui::Ui, rect: Rect, text: &str) {
+    let mut ui = ui.new_child(UiBuilder::new().id_salt("empty").max_rect(rect));
+    let text = egui::RichText::new(text).size(FONT).weak();
+    ui.centered_and_justified(|ui| ui.label(text));
 }
 
 /// ピン留めを上に、残りをフォルダごとにまとめる。フォルダは、中のPDFを最後に開いた順に並べる。
@@ -223,8 +310,13 @@ fn name(path: &str) -> &str {
     name.and_then(|name| name.to_str()).unwrap_or(path)
 }
 
-/// 1行分の場所を取り、入りきらない文字は末尾を省いて出す。
-fn show_row(ui: &mut egui::Ui, left: f32, sense: Sense, job: LayoutJob) -> egui::Response {
+/// 1行分の場所を取り、入りきらない文字は末尾を省いて出す。省いたかも返す。
+pub fn show_row(
+    ui: &mut egui::Ui,
+    left: f32,
+    sense: Sense,
+    job: LayoutJob,
+) -> (egui::Response, bool) {
     let size = Vec2::new(ui.available_width(), ROW_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let mut job = job;
@@ -234,9 +326,21 @@ fn show_row(ui: &mut egui::Ui, left: f32, sense: Sense, job: LayoutJob) -> egui:
     let text = ui.painter().layout_job(job);
     let top = rect.center().y - text.size().y / 2.0;
     let color = ui.visuals().text_color();
+    let elided = text.elided;
     ui.painter()
         .galley(Pos2::new(rect.min.x + left, top), text, color);
-    response
+    (response, elided)
+}
+
+/// 右向きの山形。広げているときは下に向ける。
+pub fn show_arrow(ui: &egui::Ui, center: Pos2, collapsed: bool) {
+    let arrow = [(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)];
+    let arrow = arrow.map(|(x, y)| {
+        let (x, y) = if collapsed { (x, y) } else { (y, x) };
+        center + Vec2::new(x, y)
+    });
+    let stroke = egui::Stroke::new(1.0, ui.visuals().text_color());
+    ui.painter().line(arrow.to_vec(), stroke);
 }
 
 /// 見出し。`note`は横に薄く出す。`out`のような同じ名前のフォルダが並んでも見分けるため。
@@ -256,21 +360,14 @@ fn show_heading(
         job.append(note, 8.0, weak);
     }
     let background = ui.painter().add(egui::Shape::Noop);
-    let response = show_row(ui, PADDING + ARROW, Sense::click(), job);
+    let (response, _) = show_row(ui, PADDING + ARROW, Sense::click(), job);
     if response.hovered() {
         let fill = visuals.widgets.noninteractive.bg_stroke.color;
         let shape = egui::Shape::rect_filled(response.rect, 0.0, fill);
         ui.painter().set(background, shape);
     }
     let center = response.rect.left_center() + Vec2::new(PADDING + 3.0, 0.0);
-    // 右向きの山形。広げているときは下に向ける。
-    let arrow = [(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)];
-    let arrow = arrow.map(|(x, y)| {
-        let (x, y) = if collapsed { (x, y) } else { (y, x) };
-        center + Vec2::new(x, y)
-    });
-    let stroke = egui::Stroke::new(1.0, visuals.text_color());
-    ui.painter().line(arrow.to_vec(), stroke);
+    show_arrow(ui, center, collapsed);
     response
 }
 
@@ -329,7 +426,7 @@ fn show_file(
         let weak = egui::TextFormat::simple(font, visuals.weak_text_color());
         job.append(name(folder), 8.0, weak);
     }
-    let response = show_row(ui, PADDING + ARROW + INDENT, Sense::click(), job);
+    let (response, _) = show_row(ui, PADDING + ARROW + INDENT, Sense::click(), job);
     let fill = if selected {
         Some(visuals.widgets.inactive.bg_fill)
     } else if response.hovered() || response.context_menu_opened() {
@@ -385,7 +482,7 @@ fn show_setting(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
 }
 
 /// 触れている行の説明。下の行を隠さないように、右側に出す。
-fn show_note(response: &egui::Response, text: &str) {
+pub fn show_note(response: &egui::Response, text: &str) {
     let mut tooltip = egui::Tooltip::for_enabled(response);
     tooltip.popup = tooltip.popup.align(egui::RectAlign::RIGHT);
     tooltip.show(|ui| ui.label(text));
