@@ -91,8 +91,9 @@ struct Window {
     viewer: Box<Viewer>,
     size: Vec2,
     mark: Option<Area>,
-    /// 最後に出した所。
+    /// 最後に出した所と、そのときのリンクの場所。
     rect: Rect,
+    link: Rect,
 }
 
 impl Peek {
@@ -108,8 +109,9 @@ impl Peek {
         }
     }
 
-    /// 次のフレームでも出しておくか。`touched`は、今リンクに触れているか。
-    pub fn stays(&mut self, ctx: &egui::Context, touched: bool) -> bool {
+    /// 次のフレームでも出しておくか。`touched`は、今このリンクに触れているか。
+    /// `other`は、ほかのリンクに触れているか。
+    pub fn stays(&mut self, ctx: &egui::Context, touched: bool, other: bool) -> bool {
         let Some(window) = &self.window else {
             return touched;
         };
@@ -118,7 +120,8 @@ impl Peek {
             // つかんで動かしている間は、外に出ても離れたとみなさない。
             let held = pointer.primary_down().then(|| pointer.press_origin());
             let at = held.flatten().or(pointer.latest_pos());
-            let inside = at.is_some_and(|at| window.rect.contains(at));
+            let near = |at| !other && between(window.link, window.rect).contains(at);
+            let inside = at.is_some_and(|at| window.rect.contains(at) || near(at));
             (input.time, inside, pointer.any_pressed())
         });
         if touched || inside {
@@ -155,6 +158,7 @@ impl Peek {
             size,
             mark,
             rect: Rect::NOTHING,
+            link: Rect::NOTHING,
         });
     }
 
@@ -181,6 +185,7 @@ impl Peek {
         let scale = ui.pixels_per_point();
         let rect = beside(link, window.size, ui.ctx().content_rect(), scale);
         window.rect = rect;
+        window.link = link;
         // 重ねた面にすると、小窓の上での操作が下の本文に届かない。
         let area = egui::Area::new(egui::Id::unique(("peek", window.viewer.tab)))
             .order(egui::Order::Foreground)
@@ -207,6 +212,18 @@ impl Peek {
         });
         shown.inner
     }
+}
+
+/// リンクから小窓へ移るときに通る所。ここにいる間は、ゆっくり動かしても消さない。
+fn between(link: Rect, window: Rect) -> Rect {
+    let across = link.x_range();
+    let across = window.x_range().min.min(across.min)..=window.x_range().max.max(across.max);
+    let down = if window.min.y >= link.max.y {
+        link.center().y..=window.min.y
+    } else {
+        window.max.y..=link.center().y
+    };
+    Rect::from_x_y_ranges(across, down)
 }
 
 /// `link`を隠さずに、下か上に置く。

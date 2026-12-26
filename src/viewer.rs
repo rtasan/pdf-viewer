@@ -988,7 +988,7 @@ impl Viewer {
         let mut old = self.peek.take().filter(|_| self.peeks && self.still);
         if let Some(peek) = &mut old {
             let same = touched == Some((peek.page, peek.area, peek.to));
-            if peek.stays(ui.ctx(), same) {
+            if peek.stays(ui.ctx(), same, touched.is_some() && !same) {
                 self.peek = old;
                 return;
             }
@@ -2771,6 +2771,18 @@ mod tests {
         assert!(pane.viewer.inset().is_some());
         (0..10).for_each(|_| pane.frame(Vec::new()));
         assert!(pane.viewer.peek.is_none());
+    }
+
+    #[test]
+    fn 小窓へゆっくり移っても途中で消えない() {
+        let (mut pane, inside) = peeking();
+        // 途中のどこで止まってもよい。
+        for step in 0..=20 {
+            let start = on_page(110.0, 105.0);
+            pane.point(start + (inside - start) * (step as f32 / 20.0) * 0.3);
+            (0..40).for_each(|_| pane.frame(Vec::new()));
+            assert!(pane.viewer.inset().is_some(), "{step}");
+        }
     }
 
     #[test]
