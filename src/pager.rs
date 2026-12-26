@@ -50,30 +50,29 @@ impl Pager {
     }
 
     /// 見えているページ`pages`の番号を出す。番号で移るなら、そのページを返す。
+    ///
+    /// `labels`は、印刷された番号が先頭から数えた番号と違うときの、各ページの番号。
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         id: Id,
         pages: Range<usize>,
         count: usize,
+        labels: &[String],
     ) -> Option<usize> {
         let opening = std::mem::take(&mut self.opening);
         if opening {
-            self.typed = Some((pages.start + 1).to_string());
+            let label = labels.get(pages.start).filter(|label| !label.is_empty());
+            let number = || (pages.start + 1).to_string();
+            self.typed = Some(label.cloned().unwrap_or_else(number));
         }
         let corner = ui.max_rect().max - Vec2::splat(MARGIN + SCROLL_BAR);
         let font = FontId::proportional(FONT);
         let Some(typed) = &mut self.typed else {
             let alpha = self.alpha(ui);
             if alpha > 0.0 {
-                let (first, last) = (pages.start + 1, pages.end);
-                let own = if first < last {
-                    format!("{first}–{last}")
-                } else {
-                    first.to_string()
-                };
                 let white = Color32::WHITE.gamma_multiply(alpha);
-                let text = format!("{own} / {count}");
+                let text = caption(&pages, count, labels);
                 let text = ui.painter().layout_no_wrap(text, font, white);
                 let rect = Align2::RIGHT_BOTTOM
                     .anchor_size(corner, text.size() + 2.0 * Vec2::new(MARGIN, 4.0));
@@ -118,7 +117,8 @@ impl Pager {
         if response.has_focus() {
             return None;
         }
-        let page = page(typed, count).filter(|_| ui.input(|input| input.key_pressed(Key::Enter)));
+        let page =
+            page(typed, count, labels).filter(|_| ui.input(|input| input.key_pressed(Key::Enter)));
         self.typed = None;
         ui.ctx().request_repaint();
         page
@@ -135,10 +135,38 @@ impl Pager {
     }
 }
 
-/// 入力した番号のページ。最後のページより大きければ、最後のページにする。
-fn page(typed: &str, count: usize) -> Option<usize> {
-    let number: usize = fold(typed.chars().map(|c| (0, c))).text.parse().ok()?;
-    Some(number.clamp(1, count.max(1)) - 1)
+/// 見えているページの番号。印刷された番号が違えば、先に書く。
+fn caption(pages: &Range<usize>, count: usize, labels: &[String]) -> String {
+    let (first, last) = (pages.start, pages.end.max(pages.start + 1) - 1);
+    let span = |first: String, last: String| {
+        if first == last {
+            first
+        } else {
+            format!("{first}–{last}")
+        }
+    };
+    let own = span((first + 1).to_string(), (last + 1).to_string());
+    let label = |page| labels.get(page).cloned().unwrap_or_default();
+    let printed = span(label(first), label(last));
+    if printed.is_empty() || printed == own {
+        format!("{own} / {count}")
+    } else {
+        format!("{printed}（{own} / {count}）")
+    }
+}
+
+/// 入力した番号のページ。印刷された番号を優先し、なければ先頭から数える。最後のページより
+/// 大きければ、最後のページにする。
+fn page(typed: &str, count: usize, labels: &[String]) -> Option<usize> {
+    // 全角と半角、大文字と小文字の違いを気にしない。
+    let plain = |text: &str| fold(text.chars().map(|c| (0, c))).text;
+    let typed = plain(typed);
+    if typed.is_empty() {
+        return None;
+    }
+    let printed = labels.iter().position(|label| plain(label) == typed);
+    let counted = || Some(typed.parse::<usize>().ok()?.clamp(1, count.max(1)) - 1);
+    printed.or_else(counted)
 }
 
 #[cfg(test)]
@@ -147,12 +175,36 @@ mod tests {
 
     #[test]
     fn 番号をページに直す() {
-        assert_eq!(page("12", 21), Some(11));
-        assert_eq!(page(" １２ ", 21), Some(11));
-        assert_eq!(page("0", 21), Some(0));
-        assert_eq!(page("99", 21), Some(20));
+        assert_eq!(page("12", 21, &[]), Some(11));
+        assert_eq!(page(" １２ ", 21, &[]), Some(11));
+        assert_eq!(page("0", 21, &[]), Some(0));
+        assert_eq!(page("99", 21, &[]), Some(20));
         for typed in ["", "a", "-1", "1.5"] {
-            assert_eq!(page(typed, 21), None, "{typed}");
+            assert_eq!(page(typed, 21, &[]), None, "{typed}");
         }
+    }
+
+    #[test]
+    fn 印刷された番号を優先してページに直す() {
+        // 番号のない表紙の後に、i、ii、1、2、3と続く。
+        let labels = ["", "i", "ii", "1", "2", "3"].map(str::to_owned);
+        assert_eq!(page("ii", 6, &labels), Some(2));
+        assert_eq!(page(" ＩＩ", 6, &labels), Some(2));
+        assert_eq!(page("2", 6, &labels), Some(4));
+        // 印刷された番号にないものは、先頭から数える。
+        assert_eq!(page("5", 6, &labels), Some(4));
+        assert_eq!(page("99", 6, &labels), Some(5));
+        assert_eq!(page("", 6, &labels), None);
+        assert_eq!(page("iv", 6, &labels), None);
+    }
+
+    #[test]
+    fn 印刷された番号が違うときだけ両方を出す() {
+        let labels = ["", "i", "ii", "1", "2", "3"].map(str::to_owned);
+        assert_eq!(caption(&(4..5), 21, &[]), "5 / 21");
+        assert_eq!(caption(&(4..6), 21, &[]), "5–6 / 21");
+        assert_eq!(caption(&(0..1), 6, &labels), "1 / 6");
+        assert_eq!(caption(&(2..3), 6, &labels), "ii（3 / 6）");
+        assert_eq!(caption(&(2..4), 6, &labels), "ii–1（3–4 / 6）");
     }
 }

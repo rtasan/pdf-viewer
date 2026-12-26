@@ -598,6 +598,11 @@ impl Workspace {
                     viewer.read(page, text);
                 }
             }
+            Event::Labels { tab, labels } => {
+                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                    viewer.labels = labels;
+                }
+            }
             Event::Read { tab, page, text } => {
                 if let Some(viewer) = self.viewers.get_mut(&tab) {
                     viewer.read_plain(page, text);

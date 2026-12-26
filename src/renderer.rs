@@ -73,6 +73,11 @@ pub enum Event {
         page: usize,
         text: PageText,
     },
+    /// 各ページに印刷された番号。先頭から数えた番号と同じなら空。
+    Labels {
+        tab: TabId,
+        labels: Vec<String>,
+    },
     /// 検索で比べる形に直した、ページの文章。
     Read {
         tab: TabId,
@@ -105,6 +110,8 @@ pub enum Ask {
     Links(usize),
     /// ページの文字。
     Text(usize),
+    /// 各ページに印刷された番号。
+    Labels,
     /// 飛び先で光らせる範囲。
     Spotlight(Destination),
     /// 目次。
@@ -386,6 +393,10 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
         Ask::Text(page) => {
             let text = document.text(page);
             Some(Event::Text { tab, page, text })
+        }
+        Ask::Labels => {
+            let labels = document.labels();
+            Some(Event::Labels { tab, labels })
         }
         Ask::Spotlight(to) => {
             let spotlight = document.spotlight(to)?;
