@@ -8,17 +8,36 @@ use crate::viewer::{Coverage, Viewer};
 
 /// 端から端まで動く時間。
 const SWEEP: Duration = Duration::from_secs(3);
+/// 倍率を変える測定で、幅に合わせた大きさの何倍まで拡大するか。
+const ZOOM: f32 = 4.0;
 /// 60 Hzで1フレームを落としたとみなす間隔（ミリ秒）。
 const DROPPED: f64 = 25.0;
 
+#[derive(Clone, Copy)]
+enum Motion {
+    Down,
+    Up,
+    ZoomIn,
+    ZoomOut,
+}
+
 enum Step {
     FirstPage,
-    Sweep { start: Instant, down: bool },
-    Settle { start: Instant, down: bool },
+    Sweep {
+        start: Instant,
+        motion: Motion,
+    },
+    /// 止まってから鮮明になるのを待ち、`next`へ進む。
+    Settle {
+        start: Instant,
+        next: Option<Motion>,
+    },
     Done,
 }
 
 pub struct Bench {
+    /// 測る前に拡大しておく倍率。
+    zoom: f32,
     step: Step,
     last_frame: Option<Instant>,
     intervals: Vec<f64>,
@@ -29,8 +48,9 @@ pub struct Bench {
 }
 
 impl Bench {
-    pub fn new() -> Self {
+    pub fn new(zoom: f32) -> Self {
         Self {
+            zoom,
             step: Step::FirstPage,
             last_frame: None,
             intervals: Vec::new(),
@@ -48,13 +68,14 @@ impl Bench {
         match self.step {
             Step::FirstPage if sharp => {
                 println!("起動から1ページ目の表示まで: {:.0} ms", process_age_ms());
-                self.step = Step::Sweep {
+                viewer.set_zoom(self.zoom);
+                self.step = Step::Settle {
                     start: now,
-                    down: true,
+                    next: Some(Motion::Down),
                 };
             }
             Step::FirstPage => {}
-            Step::Sweep { start, down } => {
+            Step::Sweep { start, motion } => {
                 if let Some(last) = self.last_frame {
                     self.intervals.push((now - last).as_secs_f64() * 1e3);
                     let total = f64::from(frame.info().cpu_usage.unwrap_or(0.0)) * 1e3;
@@ -65,26 +86,37 @@ impl Bench {
                 }
                 let progress = (now - start).as_secs_f32() / SWEEP.as_secs_f32();
                 let progress = progress.min(1.0);
-                let position = if down { progress } else { 1.0 - progress };
-                viewer.scroll_to = Some(position * viewer.max_offset(ui));
+                let scale = ui.pixels_per_point();
+                match motion {
+                    Motion::Down => viewer.scroll_to_part(progress, scale),
+                    Motion::Up => viewer.scroll_to_part(1.0 - progress, scale),
+                    Motion::ZoomIn => viewer.set_zoom(ZOOM.powf(progress)),
+                    Motion::ZoomOut => viewer.set_zoom(ZOOM.powf(1.0 - progress)),
+                }
                 self.last_frame = Some(now);
                 if progress == 1.0 {
-                    self.report(if down { "下へ" } else { "上へ" });
+                    let (name, next) = match motion {
+                        Motion::Down => ("下へ", Some(Motion::Up)),
+                        Motion::Up if self.zoom == 1.0 => ("上へ", Some(Motion::ZoomIn)),
+                        Motion::Up => ("上へ", None),
+                        Motion::ZoomIn => ("拡大", Some(Motion::ZoomOut)),
+                        Motion::ZoomOut => ("縮小", None),
+                    };
+                    self.report(name);
                     self.last_frame = None;
-                    self.step = Step::Settle { start: now, down };
+                    self.step = Step::Settle { start: now, next };
                 }
             }
-            Step::Settle { start, down } if sharp => {
+            // 倍率を変えた直後の1フレームは、まだ前の倍率の結果が入っている。
+            Step::Settle { start, next } if sharp && now > start => {
                 println!(
                     "  止まってから鮮明になるまで: {:.0} ms",
                     (now - start).as_secs_f64() * 1e3
                 );
-                if down {
-                    self.step = Step::Sweep {
-                        start: now,
-                        down: false,
-                    };
+                if let Some(motion) = next {
+                    self.step = Step::Sweep { start: now, motion };
                 } else {
+                    println!("使ったメモリの最大: {} MB", peak_memory_mb());
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     self.step = Step::Done;
                 }
@@ -100,11 +132,7 @@ impl Bench {
         let seen = std::mem::take(&mut self.seen);
         let dropped = intervals.iter().filter(|ms| **ms > DROPPED).count();
         let area = (seen.full + seen.preview + seen.blank).max(1) as f64 / 100.0;
-        println!(
-            "{name}{}秒で端まで: {}フレーム",
-            SWEEP.as_secs(),
-            intervals.len()
-        );
+        println!("{name}{}秒: {}フレーム", SWEEP.as_secs(), intervals.len());
         println!(
             "  フレーム間隔: {}、{DROPPED} ms超え {dropped}回",
             summary(intervals)
@@ -125,6 +153,20 @@ fn summary(mut values: Vec<f64>) -> String {
         (Some(median), Some(worst)) => format!("中央値 {median:.1} ms、最悪値 {worst:.1} ms"),
         _ => "記録なし".to_owned(),
     }
+}
+
+/// このプロセスだけが使ったメモリの最大値。
+fn peak_memory_mb() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, out: *mut [usize; 9], size: u32) -> i32;
+    }
+    // PROCESS_MEMORY_COUNTERS。先頭は32ビットの値が2つで、最後がPeakPagefileUsage。
+    let mut counters = [0; 9];
+    let size = size_of_val(&counters) as u32;
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    counters[8] / 1_000_000
 }
 
 /// プロセスが作られてからの時間。`main`に入る前の時間も含む。

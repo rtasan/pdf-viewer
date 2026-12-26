@@ -6,6 +6,58 @@ use crate::pdfium::PageSize;
 
 pub const GAP: usize = 12;
 
+/// 大きさを変えても動かない、文書の中の場所。`part`はページの上端が0、下端が1。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub page: usize,
+    pub part: f32,
+}
+
+/// ページの中の四角い範囲。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub x: Span,
+    pub y: Span,
+}
+
+/// `Copy`できる範囲。`start`を含み、`end`を含まない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn len(self) -> usize {
+        self.end - self.start
+    }
+
+    fn grow(self, by: usize, limit: usize) -> Self {
+        Self {
+            start: self.start.saturating_sub(by),
+            end: (self.end + by).min(limit),
+        }
+    }
+
+    fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+}
+
+impl Region {
+    /// 上下左右に`by`ずつ広げる。ページの外には出ない。
+    pub fn grow(self, by: usize, width: usize, height: usize) -> Self {
+        Self {
+            x: self.x.grow(by, width),
+            y: self.y.grow(by, height),
+        }
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        self.x.contains(other.x) && self.y.contains(other.y)
+    }
+}
+
 #[derive(Default)]
 pub struct Layout {
     pub width: usize,
@@ -39,6 +91,23 @@ impl Layout {
 
     pub fn total_height(&self) -> usize {
         self.pages.last().map_or(0, |(top, height)| top + height)
+    }
+
+    /// 縦の位置`y`が、どのページのどのあたりか。
+    pub fn anchor(&self, y: f32) -> Anchor {
+        let next = self.pages.partition_point(|(top, _)| *top as f32 <= y);
+        let page = next.saturating_sub(1);
+        let (top, height) = self.pages.get(page).copied().unwrap_or((0, 1));
+        Anchor {
+            page,
+            part: ((y - top as f32) / height as f32).clamp(0.0, 1.0),
+        }
+    }
+
+    /// `anchor`の逆。幅を変えた後の並びで、同じ場所の縦の位置を返す。
+    pub fn position(&self, anchor: Anchor) -> f32 {
+        let (top, height) = self.pages.get(anchor.page).copied().unwrap_or((0, 0));
+        top as f32 + anchor.part * height as f32
     }
 
     /// 縦の範囲`view`に少しでも入るページ。
@@ -76,6 +145,34 @@ mod tests {
         assert_eq!(layout.visible(0..200), 0..1);
         assert_eq!(layout.visible(199..213), 0..2);
         assert_eq!(layout.visible(0..1000), 0..3);
+    }
+
+    #[test]
+    fn 幅を変えても同じ場所に戻れる() {
+        let size = |width, height| PageSize { width, height };
+        let wide = Layout::new(&[size(1.0, 2.0), size(2.0, 1.0), size(1.0, 2.0)], 200);
+        // 2ページ目の真ん中。隙間は拡大されないので、単純な掛け算ではずれる。
+        let anchor = layout().anchor(237.0);
+        assert_eq!(anchor, Anchor { page: 1, part: 0.5 });
+        assert_eq!(wide.position(anchor), 462.0);
+    }
+
+    #[test]
+    fn 範囲はページの外に広がらない() {
+        let range = |start, end| Span { start, end };
+        let region = Region {
+            x: range(10, 90),
+            y: range(50, 60),
+        };
+        let grown = region.grow(20, 100, 200);
+        assert_eq!(
+            grown,
+            Region {
+                x: range(0, 100),
+                y: range(30, 80)
+            }
+        );
+        assert!(grown.contains(region) && !region.contains(grown));
     }
 
     #[test]
