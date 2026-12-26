@@ -1,0 +1,13 @@
+[package]
+name = "enginebench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "PDFiumとMuPDFの描画速度を比べる"
+
+[dependencies]
+libloading = "0.9.1"
+mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
+rayon = "1.12.0"
+
+[workspace]
