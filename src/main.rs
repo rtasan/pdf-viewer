@@ -1,29 +1,35 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bench;
+mod bench_wheel;
 mod fonts;
 mod layout;
+mod pacing;
 mod panes;
 mod pdfium;
 mod renderer;
 mod single;
 mod viewer;
 mod watch;
+mod wheel;
 mod workspace;
 
 use std::{
     env,
     path::PathBuf,
     sync::mpsc::{self, Receiver},
-    time::Instant,
 };
 
 use bench::Bench;
+use bench_wheel::WheelBench;
 use eframe::{
     egui::{self, Frame, ViewportBuilder},
     egui_glow::GlowConfiguration,
 };
+use pacing::Paced;
 use renderer::{Renderer, Repaint};
+use wheel::Wheel;
+use winit::event_loop::EventLoop;
 use workspace::Workspace;
 
 /// ホイール1目盛りで動く量（ポイント）。
@@ -35,7 +41,9 @@ struct App {
     workspace: Workspace,
     /// 後から起動した方が渡してくるPDF。
     incoming: Receiver<Vec<PathBuf>>,
+    wheel: Wheel,
     bench: Option<Bench>,
+    wheel_bench: Option<WheelBench>,
 }
 
 impl eframe::App for App {
@@ -59,48 +67,47 @@ impl eframe::App for App {
                 if let Some(bench) = &mut self.bench {
                     bench.drive(ui, frame, &mut self.workspace);
                 }
+                if let Some(bench) = &mut self.wheel_bench {
+                    bench.drive(ui, frame, &mut self.workspace);
+                }
                 self.workspace.show(ui);
             });
-        let start = Instant::now();
-        wait_for_compositor();
-        if let Some(bench) = &mut self.bench {
-            bench.waited = start.elapsed().as_secs_f64() * 1e3;
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.wheel.apply(input, WHEEL_STEP) {
+            ctx.request_repaint();
         }
     }
 }
 
-/// Windowsの次の画面合成まで待つ。
-///
-/// OpenGLの垂直同期に任せると、Intel Arc 140Tでは1フレームに2〜3回分（約46 ms）待たされた。
-fn wait_for_compositor() {
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmFlush() -> i32;
-    }
-    unsafe { DwmFlush() };
-}
-
 fn main() -> eframe::Result {
     let mut bench = None;
+    let mut wheel_bench = None;
     let mut paths = Vec::new();
     for arg in env::args_os().skip(1) {
         if arg == "--bench" {
             bench = Some(Bench::new(1.0, false));
         } else if arg == "--bench-zoomed" {
             bench = Some(Bench::new(4.0, false));
+        } else if arg == "--bench-wheel" {
+            wheel_bench = Some(WheelBench::default());
         } else if arg == "--bench-split" {
             bench = Some(Bench::new(1.0, true));
         } else {
             paths.push(PathBuf::from(arg));
         }
     }
-    if bench.is_some() && paths.is_empty() {
-        eprintln!("使い方: pdf-viewer [--bench | --bench-zoomed | --bench-split] PDF...");
+    let measuring = bench.is_some() || wheel_bench.is_some();
+    if measuring && paths.is_empty() {
+        eprintln!(
+            "使い方: pdf-viewer [--bench | --bench-zoomed | --bench-split | --bench-wheel] PDF..."
+        );
         std::process::exit(2);
     }
 
     let repaint = Repaint::default();
-    let incoming = if bench.is_some() {
+    let incoming = if measuring {
         // 測定は、開いているウィンドウに渡さず、いつも自分で行う。
         mpsc::channel().1
     } else {
@@ -114,7 +121,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default().with_maximized(true),
-        // 垂直同期は`wait_for_compositor`で行う。
+        // 垂直同期は`Paced`で行う。
         glow_options: GlowConfiguration {
             vsync: false,
             ..Default::default()
@@ -127,7 +134,8 @@ fn main() -> eframe::Result {
     for path in &paths {
         workspace.open(path);
     }
-    eframe::run_native(
+    let event_loop = EventLoop::with_user_event().build()?;
+    let app = eframe::create_native(
         "pdf-viewer",
         options,
         Box::new(move |cc| {
@@ -145,8 +153,12 @@ fn main() -> eframe::Result {
             Ok(Box::new(App {
                 workspace,
                 incoming,
+                wheel: Wheel::default(),
                 bench,
+                wheel_bench,
             }))
         }),
-    )
+        &event_loop,
+    );
+    Ok(event_loop.run_app(&mut Paced(app))?)
 }
