@@ -23,6 +23,7 @@ use crate::{
     target::{Area, Destination, Link, Spotlight, Target},
     text::PageText,
     web,
+    wheel::Motion,
 };
 
 /// 描画が間に合わないときに出す、低解像度版の幅。
@@ -234,6 +235,8 @@ pub struct Viewer {
     /// 読み終えたページの文字。頼んだだけのページは`None`。
     texts: HashMap<usize, Option<PageText>>,
     selection: Option<Selection>,
+    /// キーで動いている途中の、残りの動き。
+    motion: Motion,
     /// ボタンを押したまま選んでいる途中か。
     selecting: bool,
     press: Option<Press>,
@@ -297,6 +300,7 @@ impl Viewer {
             links: HashMap::new(),
             texts: HashMap::new(),
             selection: None,
+            motion: Motion::default(),
             selecting: false,
             press: None,
             copying: None,
@@ -348,6 +352,7 @@ impl Viewer {
             links: HashMap::new(),
             texts: HashMap::new(),
             selection: None,
+            motion: Motion::default(),
             selecting: false,
             press: None,
             copying: None,
@@ -815,8 +820,7 @@ impl Viewer {
         let pane = ui.clip_rect().shrink(EDGE);
         let speed = (pointer - pane.clamp(pointer)) * EDGE_SPEED;
         let speed = speed.clamp(Vec2::splat(-EDGE_MAX), Vec2::splat(EDGE_MAX));
-        let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
-        let limit = (content / scale - self.pane).max(Vec2::ZERO);
+        let limit = self.limit(scale);
         let time = ui.input(|input| input.stable_dt).min(0.05);
         let target = (self.offset + speed * time).clamp(Vec2::ZERO, limit);
         if target != self.offset {
@@ -1081,18 +1085,85 @@ impl Viewer {
     /// ホイールの動きを、描く前に反映した位置を返す。
     ///
     /// `ScrollArea`に任せると、中身を描いた後に反映するので、見えるのが1フレーム遅れる。
-    fn roll(&self, ui: &egui::Ui, scale: f32) -> Option<Vec2> {
+    fn roll(&mut self, ui: &egui::Ui, now: f64, scale: f32) -> Option<Vec2> {
         // 位置を指定し直している間は、次のフレームに任せる。
-        if self.scroll_to.is_some() || !ui.rect_contains_pointer(ui.max_rect()) {
+        if self.scroll_to.is_some() {
             return None;
         }
-        let delta = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
-        if delta == Vec2::ZERO {
-            return None;
+        let mut delta = Vec2::ZERO;
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            delta -= ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
         }
+        if delta != Vec2::ZERO {
+            self.motion.stop();
+        }
+        delta += self.motion.step(now);
+        if self.motion.is_moving() {
+            ui.ctx().request_repaint();
+        }
+        let moves = delta != Vec2::ZERO;
+        moves.then(|| (self.offset + delta).clamp(Vec2::ZERO, self.limit(scale)))
+    }
+
+    /// 一番右下まで動かしたときの位置。
+    fn limit(&self, scale: f32) -> Vec2 {
         let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
-        let limit = (content / scale - self.pane).max(Vec2::ZERO);
-        Some((self.offset - delta).clamp(Vec2::ZERO, limit))
+        (content / scale - self.pane).max(Vec2::ZERO)
+    }
+
+    /// キーで動かす。文字を入力している間は何もしない。
+    fn press_keys(&mut self, ui: &egui::Ui, now: f64, scale: f32) {
+        /// 矢印キーの1回で動く長さ。Chromiumと同じ。
+        const LINE: f32 = 40.0;
+        /// 画面1枚分を送ったときに、前の画面を残す長さ。
+        const OVERLAP: f32 = 40.0;
+        if ui.ctx().text_edit_focused() {
+            return;
+        }
+        let count = |modifiers, key| {
+            ui.input_mut(|input| input.count_and_consume_key(modifiers, key)) as f32
+        };
+        // `Shift+Space`は、先に調べないと`Space`とみなされる。
+        let back = count(Modifiers::SHIFT, Key::Space) + count(Modifiers::NONE, Key::PageUp);
+        let next = count(Modifiers::NONE, Key::Space) + count(Modifiers::NONE, Key::PageDown);
+        let down = count(Modifiers::NONE, Key::ArrowDown) - count(Modifiers::NONE, Key::ArrowUp);
+        let aside =
+            count(Modifiers::NONE, Key::ArrowRight) - count(Modifiers::NONE, Key::ArrowLeft);
+        let either = |key| count(Modifiers::NONE, key) + count(Modifiers::COMMAND, key) > 0.0;
+        let (home, end) = (either(Key::Home), either(Key::End));
+
+        let limit = self.limit(scale);
+        if home != end {
+            let to = Vec2::new(self.offset.x, if home { 0.0 } else { limit.y });
+            if (to - self.offset).length() >= 1.0 {
+                self.leave();
+            }
+            self.scroll_to = Some(to);
+            return;
+        }
+        let from = self.offset + self.motion.left();
+        let page = (self.pane.y - OVERLAP).max(self.pane.y * 0.875);
+        let mut to = from + Vec2::new(0.0, down * LINE + (next - back) * page);
+        if limit.x >= 1.0 {
+            to.x += aside * LINE;
+        } else if aside != 0.0 {
+            to.y = self.beside(from.y * scale, aside > 0.0) / scale;
+        }
+        let more = to.clamp(Vec2::ZERO, limit) - from;
+        if more != Vec2::ZERO {
+            self.motion.add(now, more);
+        }
+    }
+
+    /// 縦の位置`y`（物理ピクセル）から見て、次か前のページの上端。
+    fn beside(&self, y: f32, ahead: bool) -> f32 {
+        let mut tops = (0..self.layout.len()).map(|page| self.layout.page(page).start as f32);
+        let found = if ahead {
+            tops.find(|top| *top > y + 1.0)
+        } else {
+            tops.take_while(|top| *top < y - 1.0).last()
+        };
+        found.unwrap_or(y)
     }
 
     /// 表示して、描いてほしいページを返す。`budget`は、このフレームでGPUに送れる残り。
@@ -1128,8 +1199,14 @@ impl Viewer {
             .id_salt(self.tab)
             .auto_shrink(false)
             .content_margin(egui::Margin::ZERO);
-        let rolled = self.roll(ui, scale);
+        if focused {
+            self.press_keys(ui, now, scale);
+        }
+        let rolled = self.roll(ui, now, scale);
         let asked = self.scroll_to.take();
+        if asked.is_some() {
+            self.motion.stop();
+        }
         if let Some(offset) = asked.or(rolled) {
             area = area.scroll_offset(offset);
         }
@@ -2217,6 +2294,66 @@ mod tests {
         pane.frame(back);
         pane.write("word");
         assert_eq!(pane.page(), 7);
+    }
+
+    impl Pane {
+        /// キーを`times`回続けて押し、止まるのを待って、縦の位置を返す。
+        fn scroll(&mut self, modifiers: Modifiers, key: Key, times: usize) -> f32 {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            (0..times).for_each(|_| self.frame(vec![event.clone()]));
+            self.settle();
+            self.viewer.offset.y.round()
+        }
+    }
+
+    #[test]
+    fn キーでスクロールできる() {
+        let mut pane = Pane::new();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        assert_eq!(pane.scroll(none, Key::ArrowDown, 3), 120.0);
+        assert_eq!(pane.scroll(none, Key::ArrowUp, 2), 40.0);
+        // 区画の高さは600。続けて押しても、押した分だけ進む。
+        assert_eq!(pane.scroll(none, Key::PageDown, 2), 1160.0);
+        assert_eq!(pane.scroll(shift, Key::Space, 1), 600.0);
+        assert_eq!(pane.scroll(none, Key::Space, 1), 1160.0);
+        assert_eq!(pane.scroll(none, Key::PageUp, 9), 0.0);
+
+        // 横にはみ出していなければ、ページごとに動く。
+        let next = pane.viewer.layout.page(1).start as f32;
+        assert_eq!(pane.scroll(none, Key::ArrowRight, 1), next);
+        assert_eq!(pane.scroll(none, Key::ArrowDown, 1), next + 40.0);
+        assert_eq!(pane.scroll(none, Key::ArrowLeft, 1), next);
+        assert_eq!(pane.scroll(none, Key::ArrowLeft, 1), 0.0);
+
+        let last = pane.viewer.limit(1.0).y.round();
+        assert_eq!(pane.scroll(none, Key::End, 1), last);
+        assert_eq!(pane.scroll(none, Key::PageDown, 1), last);
+        assert_eq!(pane.scroll(Modifiers::ALT, Key::ArrowLeft, 1), 0.0);
+        assert_eq!(pane.scroll(none, Key::End, 1), last);
+        assert_eq!(pane.scroll(Modifiers::COMMAND, Key::Home, 1), 0.0);
+
+        // 拡大してはみ出しているときは、横に動く。
+        let bigger = Modifiers::COMMAND;
+        pane.scroll(bigger, Key::Plus, 4);
+        let before = pane.viewer.offset;
+        pane.scroll(none, Key::ArrowRight, 1);
+        assert_eq!(pane.viewer.offset, before + Vec2::new(40.0, 0.0));
+    }
+
+    #[test]
+    fn 文字を入力している間はキーで動かさない() {
+        let mut pane = Pane::new();
+        pane.viewer.open_search();
+        pane.settle();
+        for key in [Key::ArrowDown, Key::PageDown, Key::Space, Key::End] {
+            assert_eq!(pane.scroll(Modifiers::NONE, key, 1), 0.0);
+        }
     }
 
     #[test]
