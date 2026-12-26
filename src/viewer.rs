@@ -1964,8 +1964,12 @@ mod tests {
         }
 
         fn jump(&mut self, page: usize, area: Area) {
-            let band = false;
-            self.viewer.found(Spotlight { page, area, band });
+            self.viewer.found(Spotlight {
+                page,
+                area,
+                band: false,
+                gap: area.top,
+            });
             self.settle();
         }
     }

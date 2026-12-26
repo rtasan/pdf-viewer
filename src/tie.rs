@@ -31,8 +31,8 @@ impl End {
 
 /// リンクの下から行の間を進み、区画の境目で曲がって、参照先の横に着く道。
 ///
-/// 両方が画面の外にあるときや、区画が左右に並んでいないときは`None`。
-fn route(link: End, target: End) -> Option<Vec<Pos2>> {
+/// `at`は参照先に着く高さ。両方が画面の外にあるときや、区画が左右に並んでいないときは`None`。
+fn route(link: End, target: End, at: f32) -> Option<Vec<Pos2>> {
     if !link.is_visible() && !target.is_visible() {
         return None;
     }
@@ -59,7 +59,7 @@ fn route(link: End, target: End) -> Option<Vec<Pos2>> {
     let shown = (within(top, target.pane), within(bottom, target.pane));
     let end = Pos2::new(
         sides(target.mark).0.clamp(target_pane.0, target_pane.1),
-        ((top + bottom) / 2.0).clamp(shown.0, shown.1),
+        at.clamp(shown.0, shown.1),
     );
 
     let from = Pos2::new(start.x.max(link_pane.1 - BEND), start.y);
@@ -92,8 +92,8 @@ fn within(y: f32, pane: Rect) -> f32 {
     y.clamp((pane.min.y + EDGE).min(bottom), bottom)
 }
 
-/// 線と、両端を囲む枠を描く。`framed`が偽なら、参照先は囲まない。
-pub fn show(painter: &Painter, link: End, target: End, framed: bool) {
+/// 線と、両端を囲む枠を描く。`at`は参照先に着く高さ。`framed`が偽なら、参照先は囲まない。
+pub fn show(painter: &Painter, link: End, target: End, at: f32, framed: bool) {
     let outside = |end: End, around: f32| End {
         mark: end.mark.expand(around),
         ..end
@@ -109,7 +109,7 @@ pub fn show(painter: &Painter, link: End, target: End, framed: bool) {
             painter.rect_stroke(end.mark, 2.0, stroke, StrokeKind::Middle);
         }
     }
-    if let Some(points) = route(link, target) {
+    if let Some(points) = route(link, target, at) {
         painter.line(points, stroke);
     }
 }
@@ -145,13 +145,28 @@ mod tests {
         (link, target)
     }
 
+    /// 参照先の真ん中に着ける。
+    fn meet(link: End, target: End) -> Option<Vec<Pos2>> {
+        route(link, target, target.mark.center().y)
+    }
+
+    #[test]
+    fn 決めた高さで参照先に着く() {
+        let link = rect(100.0, 300.0, 10.0, 12.0);
+        let (a, b) = ends(link, rect(800.0, 500.0, 300.0, 200.0));
+        let end = |at| *route(a, b, at).unwrap().last().unwrap();
+        assert_eq!(end(520.0), Pos2::new(800.0, 520.0));
+        // 参照先から外れる高さなら、端に着ける。
+        assert_eq!(end(490.0), Pos2::new(800.0, 500.0));
+    }
+
     #[test]
     fn 行の下を進み境目で曲がって参照先に着く() {
         let (link, target) = ends(
             rect(100.0, 300.0, 10.0, 12.0),
             rect(800.0, 500.0, 300.0, 200.0),
         );
-        let points = route(link, target).unwrap();
+        let points = meet(link, target).unwrap();
         assert_eq!(points[0], Pos2::new(110.0, 312.0));
         assert_eq!(points[points.len() - 1], Pos2::new(800.0, 600.0));
         // 戻らずに進み、曲がるのは境目の近くだけ。
@@ -167,27 +182,27 @@ mod tests {
         let link = rect(100.0, 300.0, 10.0, 12.0);
         // 参照先が下に出た。
         let (a, b) = ends(link, rect(800.0, 900.0, 300.0, 200.0));
-        let points = route(a, b).unwrap();
+        let points = meet(a, b).unwrap();
         assert_eq!(points[points.len() - 1], Pos2::new(800.0, 828.0));
         // 一部が見えていれば、見えている所につなぐ。
         let (a, b) = ends(link, rect(800.0, 760.0, 300.0, 200.0));
-        let points = route(a, b).unwrap();
+        let points = meet(a, b).unwrap();
         assert_eq!(points[points.len() - 1], Pos2::new(800.0, 828.0));
         let (a, b) = ends(link, rect(800.0, 700.0, 300.0, 200.0));
-        let points = route(a, b).unwrap();
+        let points = meet(a, b).unwrap();
         assert_eq!(points[points.len() - 1], Pos2::new(800.0, 800.0));
         // リンクが上に出た。
         let (a, b) = ends(
             rect(100.0, -50.0, 10.0, 12.0),
             rect(800.0, 500.0, 300.0, 200.0),
         );
-        assert_eq!(route(a, b).unwrap()[0], Pos2::new(110.0, 32.0));
+        assert_eq!(meet(a, b).unwrap()[0], Pos2::new(110.0, 32.0));
         // 両方が外なら出さない。
         let (a, b) = ends(
             rect(100.0, -50.0, 10.0, 12.0),
             rect(800.0, 900.0, 300.0, 200.0),
         );
-        assert_eq!(route(a, b), None);
+        assert_eq!(meet(a, b), None);
     }
 
     #[test]
@@ -201,7 +216,7 @@ mod tests {
             pane: left,
             mark: rect(100.0, 500.0, 300.0, 200.0),
         };
-        let points = route(link, target).unwrap();
+        let points = meet(link, target).unwrap();
         assert_eq!(points[0], Pos2::new(900.0, 312.0));
         assert_eq!(points[points.len() - 1], Pos2::new(400.0, 600.0));
         assert!(points.windows(2).all(|pair| pair[0].x > pair[1].x));
@@ -210,6 +225,6 @@ mod tests {
             pane: rect(702.0, 832.0, 700.0, 300.0),
             mark: rect(800.0, 900.0, 300.0, 100.0),
         };
-        assert_eq!(route(link, below), None);
+        assert_eq!(meet(link, below), None);
     }
 }

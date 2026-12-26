@@ -82,6 +82,36 @@ pub struct Spotlight {
     pub area: Area,
     /// 範囲を推定できず、横帯で代わりにしたか。
     pub band: bool,
+    /// リンクとつなぐ線を着ける高さ。
+    pub gap: f32,
+}
+
+/// `area`に線を着ける高さ。横に並ぶ段の文字に重ならない所のうち、真ん中に近い所を選ぶ。
+pub fn gap(area: Area, texts: &[Area]) -> f32 {
+    /// `area`を囲む枠の分は、上下にはみ出してもよい。
+    const AROUND: f32 = 3.0;
+    /// 文字との間。
+    const CLEAR: f32 = 2.0;
+    let middle = area.top.midpoint(area.bottom);
+    let aside = texts.iter().filter(|text| area.beside(**text) <= 0.0);
+    let mut rows: Vec<_> = aside.map(|text| (text.top, text.bottom)).collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // 上から順に、文字と文字の間を調べる。最後の行より下も、間とみなす。
+    let mut above = f32::NEG_INFINITY;
+    let mut best: Option<f32> = None;
+    for (top, bottom) in rows.into_iter().chain([(f32::INFINITY, f32::INFINITY)]) {
+        if top > above {
+            let clear = CLEAR.min((top - above) / 2.0);
+            let y = middle.max(above + clear).min(top - clear);
+            let inside = (area.top - AROUND..=area.bottom + AROUND).contains(&y);
+            let nearer = best.is_none_or(|best| (y - middle).abs() < (best - middle).abs());
+            if inside && nearer {
+                best = Some(y);
+            }
+        }
+        above = above.max(bottom);
+    }
+    best.unwrap_or(middle)
 }
 
 /// 飛び先から文字までが、これより離れていたら推定しない。章の見出しの上は、広く空いている。
@@ -1292,6 +1322,31 @@ mod tests {
         ];
         let found = estimate(Some(306.8), 577.0, &texts, &[], plain);
         assert_eq!(found, Some(area(308.0, 584.2, 518.0, 626.0)));
+    }
+
+    #[test]
+    fn 線は隣の段の行の間に着ける() {
+        // 左の段に、12ポイントごとに高さ9の行がある。
+        let left: Vec<_> = (0..20)
+            .map(|row| 100.0 + row as f32 * 12.0)
+            .map(|top| area(50.0, top, 290.0, top + 9.0))
+            .collect();
+        let clear = |y: f32| {
+            !left
+                .iter()
+                .any(|line| (line.top..=line.bottom).contains(&y))
+        };
+        // 真ん中が行に重なるなら、近い間に着ける。
+        let entry = area(310.0, 148.0, 550.0, 181.0);
+        let y = gap(entry, &left);
+        assert!(clear(y) && (y - 164.5).abs() < 7.0, "{y}");
+        // 1行だけの式なら、すぐ上か下の間に着ける。
+        let formula = area(310.0, 149.0, 550.0, 156.0);
+        let y = gap(formula, &left);
+        assert!(clear(y) && (146.0..159.0).contains(&y), "{y}");
+        // 横に何もなければ真ん中。横がすべて文字のときも真ん中。
+        assert_eq!(gap(entry, &[]), 164.5);
+        assert_eq!(gap(entry, &[area(50.0, 0.0, 290.0, 700.0)]), 164.5);
     }
 
     #[test]

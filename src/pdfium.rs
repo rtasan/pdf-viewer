@@ -16,7 +16,7 @@ use libloading::Library;
 use crate::{
     layout::Region,
     outline::Heading,
-    target::{Area, Destination, Link, Spotlight, Target, column, estimate},
+    target::{Area, Destination, Link, Spotlight, Target, column, estimate, gap},
     text::{Glyph, PageText, kanji},
 };
 
@@ -867,11 +867,11 @@ impl Document {
         let point = page.point(to.x.unwrap_or(0.0).into(), to.y.unwrap_or(0.0).into());
         let x = to.x.map(|_| point.0.clamp(0.0, page.size.width));
         let y = to.y.map(|_| point.1.clamp(0.0, page.size.height));
+        let text = page.text();
+        let rects = text.as_ref().map(|text| text.rects()).unwrap_or_default();
+        let areas = page.areas(&rects);
         let found = y.and_then(|y| {
-            let text = page.text()?;
-            let rects = text.rects();
-            let areas = page.areas(&rects);
-            let boxes = text.boxes();
+            let boxes = text.as_ref()?.boxes();
             // 推定では行にまとめた範囲を渡されるので、その中のかたまりを左から順に読む。
             let read = |line: Area| {
                 let inside = rects.iter().zip(&areas).filter(|(_, area)| {
@@ -895,10 +895,12 @@ impl Document {
             right: page.size.width,
             bottom: (y + BAND.1).min(page.size.height),
         };
+        let area = found.unwrap_or(band);
         Some(Spotlight {
             page: to.page,
-            area: found.unwrap_or(band),
+            area,
             band: found.is_none(),
+            gap: gap(area, &areas),
         })
     }
 
