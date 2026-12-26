@@ -8,6 +8,7 @@ mod pdfium;
 mod renderer;
 mod single;
 mod viewer;
+mod watch;
 mod workspace;
 
 use std::{

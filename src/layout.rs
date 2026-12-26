@@ -11,6 +11,8 @@ pub const GAP: usize = 12;
 pub struct Anchor {
     pub page: usize,
     pub part: f32,
+    /// ページの下端からはみ出したピクセル数。隙間は拡大しないので、割合に含めない。
+    pub gap: f32,
 }
 
 /// ページの中の四角い範囲。
@@ -98,16 +100,21 @@ impl Layout {
         let next = self.pages.partition_point(|(top, _)| *top as f32 <= y);
         let page = next.saturating_sub(1);
         let (top, height) = self.pages.get(page).copied().unwrap_or((0, 1));
+        let below = y - top as f32;
         Anchor {
             page,
-            part: ((y - top as f32) / height as f32).clamp(0.0, 1.0),
+            part: (below / height as f32).clamp(0.0, 1.0),
+            gap: (below - height as f32).max(0.0),
         }
     }
 
     /// `anchor`の逆。幅を変えた後の並びで、同じ場所の縦の位置を返す。
     pub fn position(&self, anchor: Anchor) -> f32 {
-        let (top, height) = self.pages.get(anchor.page).copied().unwrap_or((0, 0));
-        top as f32 + anchor.part * height as f32
+        // ページが減ってなくなった場所は、末尾にする。
+        let Some((top, height)) = self.pages.get(anchor.page) else {
+            return self.total_height() as f32;
+        };
+        *top as f32 + anchor.part * *height as f32 + anchor.gap
     }
 
     /// 縦の範囲`view`に少しでも入るページ。
@@ -153,7 +160,14 @@ mod tests {
         let wide = Layout::new(&[size(1.0, 2.0), size(2.0, 1.0), size(1.0, 2.0)], 200);
         // 2ページ目の真ん中。隙間は拡大されないので、単純な掛け算ではずれる。
         let anchor = layout().anchor(237.0);
-        assert_eq!(anchor, Anchor { page: 1, part: 0.5 });
+        let expected = Anchor {
+            page: 1,
+            part: 0.5,
+            gap: 0.0,
+        };
+        assert_eq!(anchor, expected);
+        // 隙間の中の位置も戻せる。
+        assert_eq!(layout().position(layout().anchor(205.0)), 205.0);
         assert_eq!(wide.position(anchor), 462.0);
     }
 

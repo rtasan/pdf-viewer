@@ -44,6 +44,8 @@ pub struct Picture {
     width: usize,
     /// ページの一部だけの画像なら、その範囲。
     region: Option<Region>,
+    /// 書き換えられる前のPDFの画像か。描き直すまでのつなぎに出す。
+    stale: bool,
     strips: Vec<TextureHandle>,
 }
 
@@ -56,9 +58,14 @@ struct Page {
 }
 
 impl Page {
+    fn pictures_mut(&mut self) -> impl Iterator<Item = &mut Picture> {
+        let pictures = [&mut self.preview, &mut self.full, &mut self.detail];
+        pictures.into_iter().flatten()
+    }
+
     /// 今の幅で、`region`をにじまずに出せるか。
     fn sharp(&self, width: usize, region: Region) -> bool {
-        let whole = self.full.as_ref().is_some_and(|full| full.width == width);
+        let whole = self.full.as_ref().is_some_and(|full| full.is_fresh(width));
         whole
             || self
                 .detail
@@ -68,8 +75,12 @@ impl Page {
 }
 
 impl Picture {
+    fn is_fresh(&self, width: usize) -> bool {
+        self.width == width && !self.stale
+    }
+
     fn covers(&self, width: usize, region: Region) -> bool {
-        self.width == width && self.region.is_some_and(|own| own.contains(region))
+        self.is_fresh(width) && self.region.is_some_and(|own| own.contains(region))
     }
 }
 
@@ -113,6 +124,8 @@ pub struct Viewer {
     /// 最後に大きさが変わった時刻（秒）。
     resized_at: f64,
     settled: bool,
+    /// 読み直したので、同じ幅でも並べ直す。
+    reloaded: bool,
     backward: bool,
     /// ページをめくるより速く動いている。本来の解像度は間に合わないので後回しにする。
     fast: bool,
@@ -139,6 +152,7 @@ impl Viewer {
             focus: Vec2::ZERO,
             resized_at: f64::NEG_INFINITY,
             settled: true,
+            reloaded: false,
             backward: false,
             fast: false,
             scroll_to: None,
@@ -164,6 +178,7 @@ impl Viewer {
             focus: Vec2::ZERO,
             resized_at: f64::NEG_INFINITY,
             settled: true,
+            reloaded: false,
             backward: false,
             fast: false,
             scroll_to: Some(self.offset),
@@ -172,11 +187,19 @@ impl Viewer {
         }
     }
 
+    /// 開いたか、読み直した。読み直しなら、位置と倍率はそのままにする。
     pub fn opened(&mut self, sizes: Result<Arc<[PageSize]>, String>) {
         match sizes {
             Ok(sizes) => {
-                self.pages = vec![Page::default(); sizes.len()];
+                // 描き直すまで前の画像を出し続け、白くちらつかないようにする。
+                let pictures = self.pages.iter_mut().flat_map(Page::pictures_mut);
+                pictures.for_each(|picture| picture.stale = true);
+                self.pages.resize(sizes.len(), Page::default());
+                self.uploads.clear();
+                self.finished.clear();
                 self.sizes = sizes;
+                self.reloaded = true;
+                self.error = None;
             }
             Err(error) => self.error = Some(error),
         }
@@ -208,7 +231,7 @@ impl Viewer {
             return;
         };
         if picture.width == PREVIEW_WIDTH {
-            page.preview.get_or_insert_with(|| picture.clone());
+            page.preview = Some(picture.clone());
         } else if picture.width == full_width(self.sizes[index], self.layout.width) {
             page.full = Some(picture.clone());
         }
@@ -295,7 +318,8 @@ impl Viewer {
         let width = ((width + 0.1).floor() as usize).clamp(MIN_WIDTH, MAX_WIDTH);
         let old_pane = std::mem::replace(&mut self.pane, pane);
         let focus = std::mem::take(&mut self.focus) * scale;
-        if width == self.layout.width {
+        let reloaded = std::mem::take(&mut self.reloaded);
+        if width == self.layout.width && !reloaded {
             return;
         }
         let layout = Layout::new(&self.sizes, width);
@@ -418,6 +442,7 @@ impl Viewer {
                 let picture = Picture {
                     width: upload.job.width,
                     region: upload.job.region,
+                    stale: false,
                     strips: upload.done,
                 };
                 if upload.job.region.is_some() {
@@ -539,7 +564,9 @@ impl Viewer {
         let uploading = |job: &Job| self.uploads.iter().any(|upload| upload.job == *job);
         let previews = |pages: Vec<usize>| {
             pages.into_iter().filter_map(|page| {
-                let missing = self.pages[page].preview.is_none() && self.pages[page].full.is_none();
+                let page_state = &self.pages[page];
+                let pictures = page_state.preview.iter().chain(&page_state.full);
+                let missing = pictures.filter(|picture| !picture.stale).count() == 0;
                 missing.then(|| self.job(page, PREVIEW_WIDTH, None))
             })
         };
@@ -547,7 +574,8 @@ impl Viewer {
             pages.into_iter().filter_map(|page| {
                 let width = full_width(self.sizes[page], self.layout.width);
                 let full = self.pages[page].full.as_ref();
-                (full.is_none_or(|full| full.width != width)).then(|| self.job(page, width, None))
+                (!full.is_some_and(|full| full.is_fresh(width)))
+                    .then(|| self.job(page, width, None))
             })
         };
         let count = self.layout.len();
@@ -766,6 +794,52 @@ mod tests {
         assert_eq!(zoom(&[Semicolon]), 960);
         assert_eq!(zoom(&[Minus]), 666);
         assert_eq!(zoom(&[Plus, Plus, Num0]), 800);
+    }
+
+    #[test]
+    fn 読み直しても位置と倍率が変わらない() {
+        let size = |height| PageSize {
+            width: 595.0,
+            height,
+        };
+        let start = || {
+            let zoom = vec![key(egui::Key::Plus)];
+            let scroll = vec![wheel(-2500.0, egui::Modifiers::NONE)];
+            operate([vec![Vec::new()], zoom, scroll].concat()).0
+        };
+        let run = |viewer: &mut Viewer| {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    viewer.show(ui, true, &mut 0);
+                });
+                output.textures_delta.clear();
+            }
+        };
+
+        // 前にページが増えない限り、同じ場所のまま。
+        let mut viewer = start();
+        let (width, offset) = (viewer.layout.width, viewer.offset);
+        assert!(offset.y > 0.0 && width == 960);
+        viewer.opened(Ok(vec![size(842.0); 14].into()));
+        run(&mut viewer);
+        assert_eq!(viewer.layout.width, width);
+        assert_eq!(viewer.layout.len(), 14);
+        assert!(
+            (viewer.offset - offset).length() < 1.0,
+            "{:?}",
+            viewer.offset
+        );
+
+        // ページが減ったら末尾に収まる。
+        viewer.opened(Ok(vec![size(842.0); 1].into()));
+        run(&mut viewer);
+        let bottom = viewer.layout.total_height() as f32 - 600.0;
+        assert!((viewer.offset.y - bottom).abs() < 1.0);
     }
 
     #[test]

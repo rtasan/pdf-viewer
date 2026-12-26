@@ -3,12 +3,13 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{ColorImage, Context};
@@ -17,6 +18,7 @@ use crate::{
     layout::{Region, Span, page_height},
     panes::TabId,
     pdfium::{Document, PageSize, Raster},
+    watch::{self, Watch},
 };
 
 /// 1フレームで送る量を小さくするため、ページをこの高さの横帯に切る。
@@ -44,6 +46,7 @@ impl Job {
 }
 
 pub enum Event {
+    /// 開いた。書き換えられて読み直したときも、もう一度届く。
     Opened {
         doc: DocId,
         sizes: Result<Vec<PageSize>, String>,
@@ -149,49 +152,103 @@ impl Repaint {
     }
 }
 
-fn read(path: &Path) -> Result<Document, String> {
-    // Windowsの`fs::read`は、ほかのアプリの書き込みと削除を許す共有モードで開き、すぐ閉じる。
-    fs::read(path)
-        .map_err(|e| format!("{}を読めない: {e}", path.display()))
-        .and_then(Document::open)
+/// 描画スレッドが持つ、開いているPDF。
+struct Entry {
+    path: PathBuf,
+    /// 一度も開けていなければ`None`。
+    document: Option<Document>,
+    watch: Watch,
+}
+
+impl Entry {
+    /// 読み込む。`stable`は、ファイルの変化が止まってからの時間。初めて開くときは`None`。
+    ///
+    /// 失敗したら、前に開いたものをそのまま残す。
+    fn load(&mut self, stable: Option<Duration>) -> Result<Vec<PageSize>, String> {
+        let stamp = watch::stamp(&self.path);
+        // Windowsの`fs::read`は、ほかのアプリの書き込みと削除を許す共有モードで開き、すぐ閉じる。
+        let data =
+            fs::read(&self.path).map_err(|e| format!("{}を読めない: {e}", self.path.display()))?;
+        if stable.is_some_and(|stable| !watch::is_complete(&data, stable)) {
+            return Err("書きかけ".to_owned());
+        }
+        let document = Document::open(data)?;
+        let sizes = document.sizes().to_vec();
+        self.document = Some(document);
+        self.watch.loaded(stamp);
+        Ok(sizes)
+    }
+}
+
+/// 書き換えられたPDFを読み直し、読めたものだけを知らせる。
+fn reload(entries: &mut HashMap<DocId, Entry>) -> Vec<Event> {
+    let mut events = Vec::new();
+    for (doc, entry) in entries {
+        let stamp = watch::stamp(&entry.path);
+        if let Some(stable) = entry.watch.poll(stamp, Instant::now())
+            && let Ok(sizes) = entry.load(Some(stable))
+        {
+            events.push(Event::Opened {
+                doc: *doc,
+                sizes: Ok(sizes),
+            });
+        }
+    }
+    events
 }
 
 fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
     let (inbox, changed) = &**inbox;
-    let mut documents = HashMap::new();
+    let mut entries: HashMap<DocId, Entry> = HashMap::new();
+    let mut checked = Instant::now();
     loop {
+        if checked.elapsed() >= watch::INTERVAL {
+            for event in reload(&mut entries) {
+                if !send(event) {
+                    return;
+                }
+            }
+            checked = Instant::now();
+        }
         let (command, job) = {
             let inbox = inbox.lock().expect("画面側が異常終了した");
-            let mut inbox = changed
-                .wait_while(inbox, |inbox| {
+            let (mut inbox, _) = changed
+                .wait_timeout_while(inbox, watch::INTERVAL, |inbox| {
                     inbox.commands.is_empty() && inbox.jobs.is_empty()
                 })
                 .expect("画面側が異常終了した");
             match inbox.commands.pop_front() {
                 Some(command) => (Some(command), None),
+                None if inbox.jobs.is_empty() => continue,
                 None => (None, Some(inbox.jobs.remove(0))),
             }
         };
         let event = match (command, job) {
             (Some(Command::Open(doc, path)), _) => {
-                let sizes = read(&path).map(|document| {
-                    let sizes = document.sizes().to_vec();
-                    documents.insert(doc, document);
-                    sizes
-                });
+                let mut entry = Entry {
+                    path,
+                    document: None,
+                    watch: Watch::default(),
+                };
+                let sizes = entry.load(None);
+                entries.insert(doc, entry);
                 Event::Opened { doc, sizes }
             }
             (Some(Command::Close(doc)), _) => {
-                documents.remove(&doc);
+                entries.remove(&doc);
                 continue;
             }
-            (None, Some(job)) => match documents.get(&job.doc) {
-                Some(document) => Event::Rendered {
-                    job,
-                    strips: draw(document, job),
-                },
-                None => continue,
-            },
+            (None, Some(job)) => {
+                let document = entries.get(&job.doc).and_then(|e| e.document.as_ref());
+                // 読み直してページが減ると、なくなったページの依頼が残っていることがある。
+                match document.filter(|document| job.page < document.sizes().len()) {
+                    Some(document) => Event::Rendered {
+                        job,
+                        strips: draw(document, job),
+                    },
+                    None => continue,
+                }
+            }
             (None, None) => continue,
         };
         if !send(event) {
