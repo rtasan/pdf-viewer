@@ -52,6 +52,9 @@ pub enum Target {
 }
 
 /// PDFに書かれている飛び先。`x`と`y`は書かれていないこともある。
+///
+/// 位置は、左下を原点としたPDFの座標のまま持つ。直すにはページを開く必要があり、リンクが
+/// 何百もあるページで時間がかかるので、飛ぶときに直す。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Destination {
     pub page: usize,

@@ -544,15 +544,9 @@ impl Document {
 
     unsafe fn destination(&self, dest: Handle) -> Option<Destination> {
         unsafe {
-            let index = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
-            let page = self.page(index)?;
+            let page = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
             let (x, y) = self.point(dest);
-            let point = page.point(x.unwrap_or(0.0).into(), y.unwrap_or(0.0).into());
-            Some(Destination {
-                page: index,
-                x: x.map(|_| point.0.clamp(0.0, page.size.width)),
-                y: y.map(|_| point.1.clamp(0.0, page.size.height)),
-            })
+            (page < self.sizes.len()).then_some(Destination { page, x, y })
         }
     }
 
@@ -589,8 +583,10 @@ impl Document {
         /// 横帯の、飛び先より上と下の高さ（ポイント）。
         const BAND: (f32, f32) = (2.0, 16.0);
         let page = self.page(to.page)?;
-        let y = to.y.unwrap_or(0.0);
-        let found = to.y.and_then(|y| {
+        let point = page.point(to.x.unwrap_or(0.0).into(), to.y.unwrap_or(0.0).into());
+        let x = to.x.map(|_| point.0.clamp(0.0, page.size.width));
+        let y = to.y.map(|_| point.1.clamp(0.0, page.size.height));
+        let found = y.and_then(|y| {
             let text = page.text()?;
             let rects = text.rects();
             let areas = page.areas(&rects);
@@ -605,8 +601,9 @@ impl Document {
                 let first = inside.min_by(|a, b| a.1.left.total_cmp(&b.1.left));
                 first.map_or_else(String::new, |(rect, _)| text.read(*rect))
             };
-            estimate(to.x, y, &areas, &page.shapes(), read)
+            estimate(x, y, &areas, &page.shapes(), read)
         });
+        let y = y.unwrap_or(0.0);
         let band = Area {
             left: 0.0,
             top: (y - BAND.0).max(0.0),
