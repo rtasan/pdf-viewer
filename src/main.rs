@@ -19,6 +19,8 @@ use viewer::Viewer;
 
 /// ホイール1目盛りで動く量（ポイント）。
 const WHEEL_STEP: f32 = 100.0;
+/// `Ctrl`を押しながらホイールを1目盛り動かしたときの倍率。
+const WHEEL_ZOOM: f32 = 1.2;
 
 struct App {
     viewer: Viewer,
@@ -60,13 +62,15 @@ fn main() -> eframe::Result {
     let mut path = None;
     for arg in env::args_os().skip(1) {
         if arg == "--bench" {
-            bench = Some(Bench::new());
+            bench = Some(Bench::new(1.0));
+        } else if arg == "--bench-zoomed" {
+            bench = Some(Bench::new(4.0));
         } else {
             path = Some(PathBuf::from(arg));
         }
     }
     let Some(path) = path else {
-        eprintln!("使い方: pdf-viewer [--bench] PDF");
+        eprintln!("使い方: pdf-viewer [--bench | --bench-zoomed] PDF");
         std::process::exit(2);
     };
 
@@ -94,8 +98,12 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
             repaint.attach(cc.egui_ctx.clone());
-            cc.egui_ctx
-                .options_mut(|options| options.input_options.line_scroll_speed = WHEEL_STEP);
+            cc.egui_ctx.options_mut(|options| {
+                options.input_options.line_scroll_speed = WHEEL_STEP;
+                options.input_options.scroll_zoom_speed = WHEEL_ZOOM.ln() / WHEEL_STEP;
+                // `Ctrl++`などは、画面の部品ではなくページの拡大に使う。
+                options.zoom_with_keyboard = false;
+            });
             // 上下の端に付く影は、資料の色を変えてしまうので消す。
             cc.egui_ctx
                 .all_styles_mut(|style| style.spacing.scroll.fade.strength = 0.0);

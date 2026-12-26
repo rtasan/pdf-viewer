@@ -10,6 +10,8 @@ use std::{
 
 use libloading::Library;
 
+use crate::layout::Region;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSize {
     pub width: f32,
@@ -109,20 +111,31 @@ impl Document {
         &self.sizes
     }
 
-    /// 白地にページ全体を描く。描けないページは白いまま返す。
-    pub fn render(&self, page: usize, width: usize, height: usize) -> Raster {
+    /// ページを`width`×`height`にしたときの、`region`の部分だけを白地に描く。
+    /// 描けないページは白いまま返す。
+    pub fn render(&self, page: usize, width: usize, height: usize, region: Region) -> Raster {
         const FORMAT_BGRA: c_int = 4;
         const DRAW_ANNOTATIONS: c_int = 0x01;
         const REVERSE_BYTE_ORDER: c_int = 0x10;
-        let mut rgba = vec![0xFF; width * height * 4];
-        let (w, h) = (width as c_int, height as c_int);
+        let mut rgba = vec![0xFF; region.x.len() * region.y.len() * 4];
+        let (w, h) = (region.x.len() as c_int, region.y.len() as c_int);
+        let (left, top) = (-(region.x.start as c_int), -(region.y.start as c_int));
         unsafe {
             let page = (self.api.load_page)(self.handle, page as c_int);
             let bitmap =
                 (self.api.create_bitmap)(w, h, FORMAT_BGRA, rgba.as_mut_ptr().cast(), w * 4);
             if !page.is_null() && !bitmap.is_null() {
                 let flags = DRAW_ANNOTATIONS | REVERSE_BYTE_ORDER;
-                (self.api.render)(bitmap, page, 0, 0, w, h, 0, flags);
+                (self.api.render)(
+                    bitmap,
+                    page,
+                    left,
+                    top,
+                    width as c_int,
+                    height as c_int,
+                    0,
+                    flags,
+                );
             }
             if !bitmap.is_null() {
                 (self.api.destroy_bitmap)(bitmap);
@@ -131,7 +144,10 @@ impl Document {
                 (self.api.close_page)(page);
             }
         }
-        Raster { width, rgba }
+        Raster {
+            width: region.x.len(),
+            rgba,
+        }
     }
 }
 

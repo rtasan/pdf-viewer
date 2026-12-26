@@ -13,7 +13,7 @@ use std::{
 use eframe::egui::{ColorImage, Context};
 
 use crate::{
-    layout::page_height,
+    layout::{Region, Span, page_height},
     pdfium::{Document, PageSize, Raster},
 };
 
@@ -23,7 +23,10 @@ const STRIP_HEIGHT: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job {
     pub page: usize,
+    /// ページ全体の幅。
     pub width: usize,
+    /// 描く部分。なければページ全体。
+    pub region: Option<Region>,
 }
 
 pub enum Event {
@@ -53,6 +56,20 @@ impl Renderer {
             work(path, &worker_jobs, send);
         });
         Self { jobs, events }
+    }
+
+    /// 描かずに、大きさだけを知らせる。画面側のテストに使う。
+    #[cfg(test)]
+    pub fn fake(sizes: Vec<PageSize>) -> Self {
+        let (sender, events) = mpsc::channel();
+        sender.send(Event::Opened(Ok(sizes))).unwrap();
+        let jobs = Jobs::default();
+        Self { jobs, events }
+    }
+
+    #[cfg(test)]
+    pub fn requested(&self) -> Vec<Job> {
+        self.jobs.0.lock().unwrap().clone()
     }
 
     /// 一覧を丸ごと置き換える。通り過ぎたページの依頼は、これで消える。
@@ -113,7 +130,18 @@ fn work(path: PathBuf, jobs: &Jobs, send: impl Fn(Event) -> bool) {
             jobs.remove(0)
         };
         let height = page_height(document.sizes()[job.page], job.width);
-        let strips = cut(&document.render(job.page, job.width, height));
+        let whole = Region {
+            x: Span {
+                start: 0,
+                end: job.width,
+            },
+            y: Span {
+                start: 0,
+                end: height,
+            },
+        };
+        let region = job.region.unwrap_or(whole);
+        let strips = cut(&document.render(job.page, job.width, height, region));
         if !send(Event::Rendered { job, strips }) {
             return;
         }
