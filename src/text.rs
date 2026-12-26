@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use crate::target::Area;
+use crate::target::{Area, gap};
 
 /// PDFiumが、行末で語を分けたハイフンの代わりに返す文字。
 const HYPHEN: char = '\u{2}';
@@ -228,6 +228,28 @@ impl PageText {
             let end = line.glyphs.end.min(range.end);
             (start < end).then_some((index, start..end))
         })
+    }
+
+    /// `link`の下から右へ進む線が、隣の段に入る所。段の左端と、その段の行の間の高さ。
+    pub fn lane(&self, link: Area) -> Option<(f32, f32)> {
+        /// 線を上下にずらしてよい幅。
+        const SHIFT: f32 = 4.0;
+        let center = (
+            link.left.midpoint(link.right),
+            link.top.midpoint(link.bottom),
+        );
+        let mut lines = self.lines.iter().map(|line| line.area);
+        let own = lines.find(|line| line.contains(center.0, center.1))?;
+        let near = Area {
+            top: link.bottom - SHIFT,
+            bottom: link.bottom + SHIFT,
+            ..own
+        };
+        let aside = self.lines.iter().map(|line| line.area);
+        let aside = aside.filter(|line| line.left >= own.right && near.overlap(*line) > -SHIFT);
+        let aside: Vec<_> = aside.collect();
+        let left = aside.iter().map(|line| line.left).min_by(f32::total_cmp)?;
+        Some((left, gap(near, &aside)))
     }
 
     /// `range`を塗る範囲。1行に1つ。
@@ -643,6 +665,31 @@ mod tests {
         glyphs.extend(column(10.0, 0.0, rows));
         let text = PageText::new(glyphs);
         assert_eq!(text.copy(0..usize::MAX), whole(rows));
+    }
+
+    #[test]
+    fn 線は隣の段の行の間を通る() {
+        // 右の段は、左の段より5ポイント下にずれている。
+        let left = column(0.0, 0.0, "left one [2]\nleft two\nleft three");
+        let right = column(100.0, 5.0, "right one\nright two\nright three");
+        let text = PageText::new([left, right].concat());
+        let link = |left: f32, top: f32| Area {
+            left,
+            top,
+            right: left + 5.0,
+            bottom: top + 9.0,
+        };
+        // 1行目と2行目の下。右の段の行は、5から14、17から26、29から38にある。
+        let (x, y) = text.lane(link(50.0, 0.0)).unwrap();
+        assert_eq!(x, 100.0);
+        assert!(y <= 5.0 || (14.0..=17.0).contains(&y), "{y}");
+        let (_, y) = text.lane(link(10.0, 12.0)).unwrap();
+        assert!(
+            (14.0..=17.0).contains(&y) || (26.0..=29.0).contains(&y),
+            "{y}"
+        );
+        // 右に段がなければ、ずらさない。
+        assert_eq!(text.lane(link(110.0, 5.0)), None);
     }
 
     #[test]
