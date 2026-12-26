@@ -130,9 +130,10 @@ impl Panes {
         groups.find_map(|(id, group)| group.tabs.contains(&tab).then_some(*id))
     }
 
-    /// 表に出ているタブ。
+    /// 表に出ているタブ。最近使った区画から順に並べる。
     pub fn shown(&self) -> impl Iterator<Item = TabId> {
-        self.groups.values().filter_map(Group::active)
+        let groups = self.recent.iter().map(|id| &self.groups[id]);
+        groups.filter_map(Group::active)
     }
 
     pub fn activate(&mut self, tab: TabId) {

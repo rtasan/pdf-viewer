@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    history::Spot,
     layout::{Layout, Region, Span, page_height},
     panes::TabId,
     pdfium::PageSize,
@@ -131,6 +132,10 @@ pub struct Viewer {
     fast: bool,
     /// 次のフレームで動かしたい位置（ポイント）。
     scroll_to: Option<Vec2>,
+    /// 開いたら最初に出す場所。
+    restore: Option<Spot>,
+    /// 今見えている場所。開き終わるまでは`None`。
+    pub place: Option<Spot>,
     /// 最後に描いた位置の上端（ポイント）。
     pub drawn: f32,
     error: Option<String>,
@@ -158,6 +163,8 @@ impl Viewer {
             backward: false,
             fast: false,
             scroll_to: None,
+            restore: None,
+            place: None,
             drawn: 0.0,
             error: None,
             coverage: Coverage::default(),
@@ -185,10 +192,18 @@ impl Viewer {
             backward: false,
             fast: false,
             scroll_to: Some(self.offset),
+            restore: self.restore,
+            place: self.place,
             drawn: 0.0,
             error: self.error.clone(),
             coverage: Coverage::default(),
         }
+    }
+
+    /// 前に見ていた場所と倍率で始める。
+    pub fn restore(&mut self, place: Spot) {
+        self.page_width = place.width;
+        self.restore = Some(place);
     }
 
     /// 開いたか、読み直した。読み直しなら、位置と倍率はそのままにする。
@@ -217,12 +232,6 @@ impl Viewer {
                 done: Vec::new(),
             });
         }
-    }
-
-    /// 左上に見えている場所。
-    #[cfg(test)]
-    pub fn place(&self) -> crate::layout::Anchor {
-        self.layout.anchor(self.offset.y)
     }
 
     pub fn take_finished(&mut self) -> Vec<(usize, Picture)> {
@@ -328,13 +337,17 @@ impl Viewer {
         }
         let layout = Layout::new(&self.sizes, width);
         let old = std::mem::replace(&mut self.layout, layout);
-        if old.width == 0 {
-            return;
-        }
-        let offset = self.scroll_to.unwrap_or(self.offset) * scale;
         let left = |width: usize, pane: Vec2| margin(width, pane.x * scale);
-        let across = (offset.x + focus.x - left(old.width, old_pane)) / old.width as f32;
-        let anchor = old.anchor(offset.y + focus.y);
+        let (across, anchor) = if old.width == 0 {
+            let Some(place) = self.restore.take() else {
+                return;
+            };
+            (place.left, place.top)
+        } else {
+            let offset = self.scroll_to.unwrap_or(self.offset) * scale;
+            let across = (offset.x + focus.x - left(old.width, old_pane)) / old.width as f32;
+            (across, old.anchor(offset.y + focus.y))
+        };
         let target = Vec2::new(
             across * width as f32 + left(width, pane) - focus.x,
             self.layout.position(anchor) - focus.y,
@@ -432,6 +445,12 @@ impl Viewer {
         }
         self.fast = (offset.y - self.offset.y).abs() > output.inner_rect.height() * 0.5;
         self.offset = offset;
+        let left = margin(self.layout.width, self.pane.x * scale);
+        self.place = Some(Spot {
+            top: self.layout.anchor(offset.y * scale),
+            left: (offset.x * scale - left) / self.layout.width as f32,
+            width: self.page_width,
+        });
 
         let view = output.inner;
         let visible = self.layout.visible(view.y.start..view.y.end);
@@ -901,6 +920,80 @@ mod tests {
         viewer.opened(Ok(vec![size(842.0); 1].into()));
         run(&mut viewer);
         let bottom = viewer.layout.total_height() as f32 - 600.0;
+        assert!((viewer.offset.y - bottom).abs() < 1.0);
+    }
+
+    /// 800×600の区画に、落ち着くまで表示する。
+    fn settle(viewer: &mut Viewer) {
+        let ctx = egui::Context::default();
+        for index in 0..20 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                time: Some(f64::from(index) / 60.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| viewer.show(ui, true, &mut 0));
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn 開き直すと同じ位置と倍率になる() {
+        use egui::Key::{Minus, Plus};
+        let size = PageSize {
+            width: 595.0,
+            height: 842.0,
+        };
+        // 幅に合わせたまま、縮小、拡大、文書の末尾。
+        let cases: [(&[egui::Key], f32); 4] = [
+            (&[], 2500.0),
+            (&[Minus], 2500.0),
+            (&[Plus, Plus, Plus], 2500.0),
+            (&[Plus], 100_000.0),
+        ];
+        for (keys, distance) in cases {
+            let keys: Vec<_> = keys.iter().map(|k| key(*k)).collect();
+            let scroll = vec![wheel(-distance, egui::Modifiers::NONE)];
+            let before = operate([vec![Vec::new()], keys, scroll].concat()).0;
+            assert!(before.offset.y > 0.0);
+
+            let mut after = Viewer::new(3, 4);
+            after.restore(before.place.unwrap());
+            assert_eq!(after.place, None);
+            after.opened(Ok(vec![size; 10].into()));
+            settle(&mut after);
+            assert_eq!(after.layout.width, before.layout.width);
+            assert_eq!(after.page_width, before.page_width);
+            let moved = (after.offset - before.offset).length();
+            assert!(moved < 0.5, "{:?} {:?}", before.offset, after.offset);
+        }
+    }
+
+    #[test]
+    fn 短くなったpdfや壊れた値でも末尾までに収まる() {
+        let size = PageSize {
+            width: 595.0,
+            height: 842.0,
+        };
+        let top = crate::layout::Anchor {
+            page: 500,
+            part: 1e30,
+            gap: -5.0,
+        };
+        let mut viewer = Viewer::new(1, 2);
+        viewer.restore(Spot {
+            top,
+            left: 1e30,
+            width: Some(-3.0),
+        });
+        viewer.opened(Ok(vec![size; 3].into()));
+        settle(&mut viewer);
+        let bottom = viewer.layout.total_height() as f32 - 600.0;
+        assert_eq!(viewer.layout.width, MIN_WIDTH);
         assert!((viewer.offset.y - bottom).abs() < 1.0);
     }
 

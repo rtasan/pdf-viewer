@@ -2,12 +2,14 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::pdfium::PageSize;
 
 pub const GAP: usize = 12;
 
 /// 大きさを変えても動かない、文書の中の場所。`part`はページの上端が0、下端が1。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Anchor {
     pub page: usize,
     pub part: f32,

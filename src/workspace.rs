@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    history::{History, Spot},
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::PageSize,
     renderer::{DocId, Event, Job, Renderer},
@@ -33,6 +34,8 @@ struct Document {
     path: PathBuf,
     /// 読み終わるまでは`None`。
     sizes: Option<Result<Arc<[PageSize]>, String>>,
+    /// 最後に記録した場所。
+    place: Option<Spot>,
 }
 
 enum Action {
@@ -63,6 +66,7 @@ struct Place {
 
 pub struct Workspace {
     renderer: Renderer,
+    history: History,
     panes: Panes,
     documents: HashMap<DocId, Document>,
     viewers: HashMap<TabId, Viewer>,
@@ -73,9 +77,10 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(renderer: Renderer) -> Self {
+    pub fn new(renderer: Renderer, history: History) -> Self {
         Self {
             renderer,
+            history,
             panes: Panes::new(),
             documents: HashMap::new(),
             viewers: HashMap::new(),
@@ -90,12 +95,22 @@ impl Workspace {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         let same = |document: &Document| document.path.as_os_str().eq_ignore_ascii_case(&path);
         let known = self.documents.iter().find(|(_, document)| same(document));
-        let doc = if let Some((doc, _)) = known {
+        let doc = if let Some((doc, document)) = known {
+            if matches!(document.sizes, Some(Ok(_))) {
+                self.history.opened(&document.path);
+            }
             *doc
         } else {
             let doc = self.panes.new_id();
             self.renderer.open(doc, path.clone());
-            self.documents.insert(doc, Document { path, sizes: None });
+            self.documents.insert(
+                doc,
+                Document {
+                    path,
+                    sizes: None,
+                    place: None,
+                },
+            );
             doc
         };
         let group = self.panes.focused();
@@ -106,7 +121,11 @@ impl Workspace {
         }
         let tab = self.panes.new_id();
         let mut viewer = Viewer::new(tab, doc);
-        if let Some(sizes) = &self.documents[&doc].sizes {
+        let document = &self.documents[&doc];
+        if let Some(place) = self.history.place(&document.path) {
+            viewer.restore(place);
+        }
+        if let Some(sizes) = &document.sizes {
             viewer.opened(sizes.clone());
         }
         self.viewers.insert(tab, viewer);
@@ -234,6 +253,34 @@ impl Workspace {
         }
         self.drag(ui, &places);
         self.update_title(ui.ctx());
+        self.remember();
+        if let Some(left) = self.history.save_if_due() {
+            ui.ctx().request_repaint_after(left);
+        }
+    }
+
+    /// 見ている場所を記録する。同じPDFを並べていたら、最後に使った区画の方を残す。
+    fn remember(&mut self) {
+        let mut seen = Vec::new();
+        for tab in self.panes.shown() {
+            let viewer = &self.viewers[&tab];
+            if seen.contains(&viewer.doc) {
+                continue;
+            }
+            seen.push(viewer.doc);
+            let Some(document) = self.documents.get_mut(&viewer.doc) else {
+                continue;
+            };
+            if let Some(place) = viewer.place.filter(|_| viewer.place != document.place) {
+                document.place = Some(place);
+                self.history.set_place(&document.path, place);
+            }
+        }
+    }
+
+    /// 終わる前に、記録を書き終える。
+    pub fn finish(&mut self) {
+        self.history.finish();
     }
 
     fn receive(&mut self) {
@@ -245,6 +292,10 @@ impl Workspace {
                         viewer.opened(sizes.clone());
                     }
                     if let Some(document) = self.documents.get_mut(&doc) {
+                        // 読み直しは数えない。
+                        if sizes.is_ok() && !matches!(document.sizes, Some(Ok(_))) {
+                            self.history.opened(&document.path);
+                        }
                         document.sizes = Some(sizes);
                     }
                 }
@@ -635,7 +686,7 @@ mod tests {
 
     impl Screen {
         fn new(files: &[&str]) -> Self {
-            let mut workspace = Workspace::new(Renderer::fake());
+            let mut workspace = Workspace::new(Renderer::fake(), History::default());
             for file in files {
                 workspace.open(Path::new(file));
             }
@@ -787,7 +838,11 @@ mod tests {
         screen.key(Key::Backslash);
         assert_eq!(screen.names(), ["*a.pdf", "*a.pdf"]);
         assert_eq!(screen.workspace.documents.len(), 1);
-        let places: Vec<_> = screen.workspace.shown().map(|v| v.place()).collect();
+        let places: Vec<_> = screen
+            .workspace
+            .shown()
+            .map(|v| v.place.unwrap().top)
+            .collect();
         assert_eq!(places[0].page, places[1].page);
         assert!(places[0].page > 0);
         assert!((places[0].part - places[1].part).abs() < 0.01, "{places:?}");
@@ -800,9 +855,48 @@ mod tests {
             .unwrap()
             .scroll_to_part(0.0, 1.0);
         screen.frame(Vec::new(), Modifiers::NONE);
-        let mut pages: Vec<_> = screen.workspace.shown().map(|v| v.place().page).collect();
+        let mut pages: Vec<_> = screen
+            .workspace
+            .shown()
+            .map(|v| v.place.unwrap().top.page)
+            .collect();
         pages.sort_unstable();
         assert_eq!(pages, [0, places[0].page]);
+    }
+
+    #[test]
+    fn 閉じたpdfを開き直すと最後に使った区画の場所から始まる() {
+        let size = PageSize {
+            width: 595.0,
+            height: 842.0,
+        };
+        let sizes: Arc<[PageSize]> = vec![size; 10].into();
+        let mut screen = Screen::new(&["a.pdf"]);
+        let path = screen.workspace.documents.values().next().unwrap();
+        let path = path.path.clone();
+        screen.workspace.history.opened(&path);
+        // 左右に並べ、左は先頭のまま、使っている右だけを動かす。
+        screen.key(Key::Backslash);
+        let right = screen.workspace.active().unwrap();
+        let viewer = screen.workspace.viewers.get_mut(&right).unwrap();
+        viewer.scroll_to_part(0.5, 1.0);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let place = screen.workspace.viewers[&right].place.unwrap();
+        assert!(place.top.page > 0);
+        assert_eq!(screen.workspace.history.place(&path), Some(place));
+
+        screen.workspace.panes.focus(0);
+        screen.key(Key::W);
+        screen.key(Key::W);
+        assert!(screen.workspace.documents.is_empty());
+        screen.workspace.open(&path);
+        let tab = screen.workspace.active().unwrap();
+        let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
+        viewer.opened(Ok(sizes));
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let again = screen.workspace.viewers[&tab].place.unwrap();
+        assert!(again.top.page > 0, "{again:?}");
     }
 
     #[test]
