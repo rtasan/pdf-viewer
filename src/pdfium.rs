@@ -16,7 +16,7 @@ use crate::{
     layout::Region,
     outline::Heading,
     target::{Area, Destination, Link, Spotlight, Target, column, estimate},
-    text::{Glyph, PageText},
+    text::{Glyph, PageText, kanji},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -388,7 +388,7 @@ fn read(boxes: &[(char, [f64; 4])], rect: [f64; 4]) -> String {
     chars.take(LIMIT).collect()
 }
 
-/// 2つに分かれた文字（サロゲートペア）を1つにし、元の番号と一緒に返す。
+/// 2つに分かれた文字（サロゲートペア）を1つにし、部首の記号を漢字に直す。元の番号と一緒に返す。
 fn characters(codes: &[u32]) -> Vec<(usize, char)> {
     let mut found = Vec::new();
     let mut high = None;
@@ -397,9 +397,9 @@ fn characters(codes: &[u32]) -> Vec<(usize, char)> {
             (_, 0xD800..=0xDBFF) => high = Some(code),
             (Some(high), 0xDC00..=0xDFFF) => {
                 let code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00);
-                found.extend(char::from_u32(code).map(|char| (index, char)));
+                found.extend(char::from_u32(code).map(|char| (index, kanji(char))));
             }
-            _ => found.extend(char::from_u32(code).map(|char| (index, char))),
+            _ => found.extend(char::from_u32(code).map(|char| (index, kanji(char)))),
         }
     }
     found
@@ -689,6 +689,14 @@ mod tests {
         assert_eq!(read(&boxes, [0.0, 107.0, 40.0, 100.0]), "Fig.");
         assert_eq!(read(&boxes, [30.0, 101.0, 40.0, 100.0]), ".");
         assert_eq!(read(&boxes, [0.0, 95.0, 20.0, 86.0]), "本文");
+    }
+
+    #[test]
+    fn 部首の記号は同じ形の漢字として読む() {
+        // 順に「⽂字、⼾、⿊、⻑」。
+        let codes = [0x2F42, 0x5B57, 0x2F3E, 0x2FCA, 0x2ED1];
+        let text: String = characters(&codes).iter().map(|(_, char)| char).collect();
+        assert_eq!(text, "文字戸黒長");
     }
 
     #[test]

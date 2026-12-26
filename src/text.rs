@@ -389,6 +389,44 @@ pub fn fold(flow: impl IntoIterator<Item = (usize, char)>) -> Plain {
     plain
 }
 
+/// 部首の記号（U+2F00から順に）と、同じ形の漢字。
+const RADICALS: &str = "\
+    一丨丶丿乙亅二亠人儿入八冂冖冫几凵刀力勹匕匚匸十卜卩厂厶又口囗土士夂夊夕\
+    大女子宀寸小尢尸屮山巛工己巾干幺广廴廾弋弓彐彡彳心戈戸手支攴文斗斤方无日\
+    曰月木欠止歹殳毋比毛氏气水火爪父爻爿片牙牛犬玄玉瓜瓦甘生用田疋疒癶白皮皿\
+    目矛矢石示禸禾穴立竹米糸缶网羊羽老而耒耳聿肉臣自至臼舌舛舟艮色艸虍虫血行\
+    衣襾見角言谷豆豕豸貝赤走足身車辛辰辵邑酉釆里金長門阜隶隹雨靑非面革韋韭音\
+    頁風飛食首香馬骨高髟鬥鬯鬲鬼魚鳥鹵鹿麥麻黃黍黒黹黽鼎鼓鼠鼻齊齒龍龜龠";
+
+/// 部首の記号を、同じ形の漢字に直す。
+///
+/// フォントによっては、「文」が部首の「⽂」（U+2F42）としてPDFに入っていて、別の字とみなされる。
+/// 対応は、Windowsの日本語フォントで同じ字形を使うものに合わせた。Unicodeの標準の対応とは、
+/// 「戸」と「黒」だけが違う（旧字体の「戶」と「黑」になっている）。
+pub fn kanji(c: char) -> char {
+    match c {
+        '\u{2F00}'..='\u{2FD5}' => {
+            let index = c as usize - 0x2F00;
+            RADICALS.chars().nth(index).unwrap_or(c)
+        }
+        '\u{2E92}' => '巳',
+        '\u{2E9F}' => '母',
+        '\u{2EA0}' => '民',
+        '\u{2EC1}' => '虎',
+        '\u{2EC4}' => '西',
+        '\u{2ED1}' => '長',
+        '\u{2ED8}' => '青',
+        '\u{2EE4}' => '鬼',
+        '\u{2EE8}' => '麦',
+        '\u{2EE9}' => '黄',
+        '\u{2EEB}' => '斉',
+        '\u{2EED}' => '歯',
+        '\u{2EEF}' => '竜',
+        '\u{2EF2}' => '亀',
+        _ => c,
+    }
+}
+
 /// 全角の英数字と記号を半角に、いろいろなハイフンと引用符を1つの形にそろえる。
 fn unify(c: char) -> char {
     match c {
@@ -396,6 +434,7 @@ fn unify(c: char) -> char {
         '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
         '\u{2018}' | '\u{2019}' => '\'',
         '\u{201C}' | '\u{201D}' => '"',
+        '\u{2E80}'..='\u{2FD5}' => kanji(c),
         _ => c,
     }
 }
@@ -621,6 +660,25 @@ mod tests {
         assert_eq!(find("then umber", "number"), [""; 0]);
         assert_eq!(find("a  b", " a b "), ["a  b"]);
         assert_eq!(find("aaaa", "aa").len(), 2);
+    }
+
+    #[test]
+    fn 部首の記号は番号の順に漢字と対応する() {
+        assert_eq!(RADICALS.chars().count(), 0x2FD6 - 0x2F00);
+        assert!(RADICALS.chars().all(|c| Kind::of(c) == Kind::Kanji));
+        let pairs = [
+            (0x2F00, '一'),
+            (0x2F64, '用'),
+            (0x2FD5, '龠'),
+            (0x2EA0, '民'),
+        ];
+        assert!(
+            pairs
+                .iter()
+                .all(|(code, to)| kanji(char::from_u32(*code).unwrap()) == *to)
+        );
+        // 部首の記号を貼って探しても見つかる。
+        assert_eq!(find("文字を使う", "\u{2F42}字"), ["文字"]);
     }
 
     #[test]
