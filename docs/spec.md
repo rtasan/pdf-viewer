@@ -55,7 +55,7 @@
 ## 技術
 
 - 画面: Rust + egui + egui_tiles（試作で確認してから確定）
-- PDFエンジン: PDFiumとMuPDFを試作で比べて決める。後から差し替えられるように、画面側と分離する
+- PDFエンジン: PDFium（[理由](decisions/0001-pdf-engine.md)）。後から差し替えられるように、画面側と分離する
 
 ## 作る順番
 
