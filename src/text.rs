@@ -241,41 +241,68 @@ impl PageText {
 
     /// `range`の文章。段落の途中の改行は、日本語ならつなぎ、英語なら空白にする。
     pub fn copy(&self, range: Range<usize>) -> String {
-        let mut copied = String::new();
+        self.flow(range).into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// ページ全体を、検索で比べる形に直したもの。
+    pub fn plain(&self) -> Plain {
+        fold(self.flow(0..self.glyphs.len()))
+    }
+
+    /// `query`（`fold`で直したもの）が見つかった所の、文字の番号の範囲。
+    pub fn find(&self, query: &str) -> Vec<Range<usize>> {
+        let plain = self.plain();
+        let starts = &plain.starts;
+        let found = plain.text.match_indices(query).map(|(start, found)| {
+            let first = starts.partition_point(|at| at.0 <= start) - 1;
+            let last = starts.partition_point(|at| at.0 < start + found.len()) - 1;
+            starts[first].1..starts[last].1 + 1
+        });
+        found.collect()
+    }
+
+    /// `range`の文章の、文字の番号と文字。行はつないである。
+    fn flow(&self, range: Range<usize>) -> Vec<(usize, char)> {
+        let mut flow: Vec<(usize, char)> = Vec::new();
         let mut last = None;
         for (index, part) in self.parts(range) {
-            let glyphs = self.glyphs[part].iter().map(|glyph| glyph.char);
+            let glyphs = part.map(|at| (at, self.glyphs[at].char));
             // 文字に直せなかったものを除く。
-            let line: String = glyphs.filter(|c| *c == HYPHEN || !c.is_control()).collect();
+            let line = glyphs.filter(|(_, c)| *c == HYPHEN || !c.is_control());
             if let Some(last) = last {
-                copied.truncate(copied.trim_end_matches(' ').len());
-                self.join(&mut copied, last, index, line.trim_start_matches(' '));
+                while flow.last().is_some_and(|(_, c)| *c == ' ') {
+                    flow.pop();
+                }
+                let mut line = line.skip_while(|(_, c)| *c == ' ').peekable();
+                self.join(&mut flow, last, index, line.peek().map(|(_, c)| *c));
+                flow.extend(line);
             } else {
-                copied += &line;
+                flow.extend(line);
             }
             last = Some(index);
         }
-        copied.replace(HYPHEN, "-")
+        let hyphens = flow.iter_mut().filter(|(_, c)| *c == HYPHEN);
+        hyphens.for_each(|(_, c)| *c = '-');
+        flow
     }
 
-    /// `last`行までの文章に、次の行`line`をつなぐ。
-    fn join(&self, copied: &mut String, last: usize, index: usize, line: &str) {
-        if self.breaks(last, index) {
-            copied.push('\n');
-        } else if copied.ends_with(HYPHEN) {
-            let word = copied.split([' ', '\n']).next_back().unwrap_or("");
+    /// `last`行までの文章に、`first`で始まる次の行をつなぐ準備をする。
+    fn join(&self, flow: &mut Vec<(usize, char)>, last: usize, next: usize, first: Option<char>) {
+        let Some(&(at, end)) = flow.last() else {
+            return;
+        };
+        if self.breaks(last, next) {
+            flow.push((at, '\n'));
+        } else if end == HYPHEN {
+            let word = flow.iter().rev().map(|(_, c)| *c);
+            let mut word = word.take_while(|c| !c.is_whitespace());
             // `state-of-the-art`のような語なら、元からあったハイフンとみなす。
-            let split = !word.contains('-') && line.starts_with(char::is_lowercase);
-            if split {
-                copied.pop();
+            if !word.any(|c| c == '-') && first.is_some_and(char::is_lowercase) {
+                flow.pop();
             }
-        } else {
-            let dense = |c: Option<char>| c.is_none_or(is_dense);
-            if !dense(copied.chars().next_back()) && !dense(line.chars().next()) {
-                copied.push(' ');
-            }
+        } else if !is_dense(end) && first.is_some_and(|first| !is_dense(first)) {
+            flow.push((at, ' '));
         }
-        *copied += line;
     }
 
     /// `last`行と`next`行の間で、段落などが変わるか。
@@ -324,6 +351,52 @@ impl PageText {
         let marked = !glyphs[0].char.is_alphabetic();
         let aligned = |glyph: &Glyph| (glyph.area.left - left).abs() < 1.0;
         marked && glyphs.iter().any(aligned)
+    }
+}
+
+/// 検索で比べる形に直した文章。
+#[derive(Debug, Default)]
+pub struct Plain {
+    pub text: String,
+    /// `text`の各文字の、先頭のバイトの位置と、元の文字の番号。
+    starts: Vec<(usize, usize)>,
+}
+
+/// 大文字と小文字、全角と半角、記号の形、空白の数の違いをなくす。
+///
+/// 日本語の隣の空白は除く。和文と英文の間の空白は、PDFによって有無が違うため。
+pub fn fold(flow: impl IntoIterator<Item = (usize, char)>) -> Plain {
+    let mut plain = Plain::default();
+    let mut last = None;
+    let mut spaced = false;
+    for (at, c) in flow {
+        if c.is_whitespace() {
+            spaced = true;
+            continue;
+        }
+        let c = unify(c);
+        let apart = std::mem::take(&mut spaced) && !is_dense(c);
+        if apart && last.is_some_and(|last| !is_dense(last)) {
+            plain.starts.push((plain.text.len(), at));
+            plain.text.push(' ');
+        }
+        for c in c.to_lowercase() {
+            plain.starts.push((plain.text.len(), at));
+            plain.text.push(c);
+        }
+        last = Some(c);
+    }
+    plain
+}
+
+/// 全角の英数字と記号を半角に、いろいろなハイフンと引用符を1つの形にそろえる。
+fn unify(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201C}' | '\u{201D}' => '"',
+        _ => c,
     }
 }
 
@@ -516,10 +589,45 @@ mod tests {
         assert_eq!(text.copy(text.line(500.0, 5.0)), "the word, 漢字とカナ");
     }
 
+    /// `lines`の中で`query`が見つかった所の文章。
+    fn find(lines: &str, query: &str) -> Vec<String> {
+        let text = PageText::new(column(0.0, 0.0, lines));
+        let query = fold(query.chars().map(|c| (0, c))).text;
+        let found = text.find(&query).into_iter();
+        found.map(|range| text.copy(range)).collect()
+    }
+
+    #[test]
+    fn 行をまたぐ言葉が見つかる() {
+        assert_eq!(find("ここで改\n行される", "改行"), ["改行"]);
+        assert_eq!(find("some long\nword here", "long word"), ["long word"]);
+        let split = "a repre\u{2}\nsentation";
+        assert_eq!(find(split, "representation"), ["representation"]);
+        // 塗る範囲は、行ごとに分かれる。
+        let text = PageText::new(column(0.0, 0.0, "ここで改\n行される"));
+        let range = text.find("改行").remove(0);
+        let sides: Vec<_> = text.areas(range).map(|a| (a.left, a.top)).collect();
+        assert_eq!(sides, [(15.0, 0.0), (0.0, 12.0)]);
+    }
+
+    #[test]
+    fn 大文字と全角と空白の違いを気にせずに見つける() {
+        assert_eq!(find("The THE the", "the"), ["The", "THE", "the"]);
+        assert_eq!(find("ＡＢＣと１２", "abcと12"), ["ＡＢＣと１２"]);
+        assert_eq!(find("図 7 を見る", "図7を"), ["図 7 を"]);
+        assert_eq!(find("図7を見る", "図 7"), ["図7"]);
+        assert_eq!(find("don\u{2019}t stop", "don't"), ["don\u{2019}t"]);
+        // 英語の空白は区別する。
+        assert_eq!(find("then umber", "number"), [""; 0]);
+        assert_eq!(find("a  b", " a b "), ["a  b"]);
+        assert_eq!(find("aaaa", "aa").len(), 2);
+    }
+
     #[test]
     fn 文字のないページでも落ちない() {
         let text = PageText::new([]);
         assert_eq!(text.caret(10.0, 10.0), 0);
+        assert!(text.plain().text.is_empty() && text.find("a").is_empty());
         assert!(text.word(10.0, 10.0).is_empty() && text.line(10.0, 10.0).is_empty());
         assert_eq!(text.copy(0..usize::MAX), "");
     }

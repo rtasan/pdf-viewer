@@ -69,6 +69,12 @@ pub enum Event {
         page: usize,
         text: PageText,
     },
+    /// 検索で比べる形に直した、ページの文章。
+    Read {
+        tab: TabId,
+        page: usize,
+        text: String,
+    },
     /// 飛び先の範囲。
     Found {
         tab: TabId,
@@ -87,6 +93,7 @@ pub enum Ask {
     Spotlight(Destination),
 }
 
+#[derive(Debug)]
 enum Command {
     Open(DocId, PathBuf),
     Close(DocId),
@@ -99,6 +106,30 @@ struct Inbox {
     commands: VecDeque<Command>,
     /// 描いてほしいページ。先頭ほど急ぐ。
     jobs: Vec<Job>,
+    /// 検索のために文章を読むページ。描くものがないときに進める。
+    reads: VecDeque<(DocId, TabId, usize)>,
+}
+
+/// 次にすること。
+#[derive(Debug)]
+enum Work {
+    Command(Command),
+    Draw(Job),
+    Read(DocId, TabId, usize),
+}
+
+impl Inbox {
+    /// 操作への返事、見える画像、検索の準備の順に取り出す。
+    fn take(&mut self) -> Option<Work> {
+        if let Some(command) = self.commands.pop_front() {
+            return Some(Work::Command(command));
+        }
+        if !self.jobs.is_empty() {
+            return Some(Work::Draw(self.jobs.remove(0)));
+        }
+        let (doc, tab, page) = self.reads.pop_front()?;
+        Some(Work::Read(doc, tab, page))
+    }
 }
 
 type Shared = Arc<(Mutex<Inbox>, Condvar)>;
@@ -152,6 +183,15 @@ impl Renderer {
     /// 描いている最中のページがもう一度入ることがあるが、無駄な描画が1回増えるだけなので許す。
     pub fn request(&self, wanted: Vec<Job>) {
         self.tell(|inbox| inbox.jobs = wanted);
+    }
+
+    /// ページの文章を、この順に読む。そのタブが前に頼んだ分は取り消す。
+    pub fn read(&self, doc: DocId, tab: TabId, pages: Vec<usize>) {
+        self.tell(|inbox| {
+            inbox.reads.retain(|read| read.1 != tab);
+            let reads = pages.into_iter().map(|page| (doc, tab, page));
+            inbox.reads.extend(reads);
+        });
     }
 
     fn tell(&self, change: impl FnOnce(&mut Inbox)) {
@@ -246,21 +286,18 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
             }
             checked = Instant::now();
         }
-        let (command, job) = {
+        let work = {
             let inbox = inbox.lock().expect("画面側が異常終了した");
             let (mut inbox, _) = changed
                 .wait_timeout_while(inbox, watch::INTERVAL, |inbox| {
-                    inbox.commands.is_empty() && inbox.jobs.is_empty()
+                    inbox.commands.is_empty() && inbox.jobs.is_empty() && inbox.reads.is_empty()
                 })
                 .expect("画面側が異常終了した");
-            match inbox.commands.pop_front() {
-                Some(command) => (Some(command), None),
-                None if inbox.jobs.is_empty() => continue,
-                None => (None, Some(inbox.jobs.remove(0))),
-            }
+            inbox.take()
         };
-        let event = match (command, job) {
-            (Some(Command::Open(doc, path)), _) => {
+        let open = |doc| entries.get(&doc).and_then(|e| e.document.as_ref());
+        let event = match work {
+            Some(Work::Command(Command::Open(doc, path))) => {
                 let mut entry = Entry {
                     path,
                     document: None,
@@ -268,31 +305,31 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                 };
                 let sizes = entry.load(None);
                 entries.insert(doc, entry);
-                Event::Opened { doc, sizes }
+                Some(Event::Opened { doc, sizes })
             }
-            (Some(Command::Close(doc)), _) => {
+            Some(Work::Command(Command::Close(doc))) => {
                 entries.remove(&doc);
-                continue;
+                None
             }
-            (Some(Command::Ask(doc, tab, ask)), _) => {
-                let document = entries.get(&doc).and_then(|e| e.document.as_ref());
-                match document.and_then(|document| answer(document, tab, ask)) {
-                    Some(event) => event,
-                    None => continue,
-                }
+            Some(Work::Command(Command::Ask(doc, tab, ask))) => {
+                open(doc).and_then(|document| answer(document, tab, ask))
             }
-            (None, Some(job)) => {
-                let document = entries.get(&job.doc).and_then(|e| e.document.as_ref());
-                // 読み直してページが減ると、なくなったページの依頼が残っていることがある。
-                match document.filter(|document| job.page < document.sizes().len()) {
-                    Some(document) => Event::Rendered {
-                        job,
-                        strips: draw(document, job),
-                    },
-                    None => continue,
-                }
-            }
-            (None, None) => continue,
+            // 読み直してページが減ると、なくなったページの依頼が残っていることがある。
+            Some(Work::Draw(job)) => open(job.doc)
+                .filter(|document| job.page < document.sizes().len())
+                .map(|document| Event::Rendered {
+                    job,
+                    strips: draw(document, job),
+                }),
+            Some(Work::Read(doc, tab, page)) => open(doc).map(|document| Event::Read {
+                tab,
+                page,
+                text: document.text(page).plain().text,
+            }),
+            None => None,
+        };
+        let Some(event) = event else {
+            continue;
         };
         if !send(event) {
             return;
@@ -359,6 +396,30 @@ mod tests {
         let sizes: Vec<_> = strips.iter().map(|strip| strip.resolution()).collect();
         assert_eq!(sizes, [[3, STRIP_HEIGHT], [3, 10]]);
         assert_eq!(strips[1].pixels()[0].r(), (STRIP_HEIGHT % 251) as u8);
+    }
+
+    #[test]
+    fn 検索の準備は描画の後に回し同じタブの分は入れ替える() {
+        let renderer = Renderer::fake();
+        let job = Job {
+            doc: 1,
+            tab: 2,
+            page: 0,
+            width: 100,
+            region: None,
+        };
+        renderer.read(1, 2, vec![5, 6]);
+        renderer.read(1, 3, vec![7]);
+        renderer.read(1, 2, vec![8]);
+        renderer.request(vec![job]);
+        renderer.ask(1, 2, Ask::Text(4));
+        let mut inbox = renderer.inbox.0.lock().unwrap();
+        let mut take = || format!("{:?}", inbox.take());
+        assert_eq!(take(), "Some(Command(Ask(1, 2, Text(4))))");
+        assert!(take().starts_with("Some(Draw("));
+        assert_eq!(take(), "Some(Read(1, 3, 7))");
+        assert_eq!(take(), "Some(Read(1, 2, 8))");
+        assert_eq!(take(), "None");
     }
 
     #[test]
