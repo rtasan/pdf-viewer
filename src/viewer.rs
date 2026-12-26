@@ -248,6 +248,8 @@ pub struct Viewer {
     /// 最後に検索した言葉。次に欄を出したときに入れておく。
     last_query: String,
     pager: Pager,
+    /// 各ページに印刷された番号。先頭から数えた番号と同じなら空。
+    pub labels: Vec<String>,
     /// 検索のために、描画スレッドに文章を読んでほしいページ。空なら、前に頼んだ分を取り消す。
     pub reads: Option<Vec<usize>>,
     /// 今読んでいる場所。
@@ -310,6 +312,7 @@ impl Viewer {
             search: None,
             last_query: String::new(),
             pager: Pager::default(),
+            labels: Vec::new(),
             reads: None,
             reading: None,
             still: false,
@@ -363,6 +366,7 @@ impl Viewer {
             search: None,
             last_query: String::new(),
             pager: Pager::default(),
+            labels: self.labels.clone(),
             reads: None,
             reading: None,
             still: false,
@@ -400,6 +404,7 @@ impl Viewer {
                 self.links.clear();
                 self.peek = None;
                 self.texts.clear();
+                self.asks.push(Ask::Labels);
                 self.selection = None;
                 self.selecting = false;
                 self.copying = None;
@@ -713,7 +718,8 @@ impl Viewer {
     fn show_pager(&mut self, ui: &mut egui::Ui, view: Span, scale: f32) {
         let pages = self.layout.main(view.start..view.end);
         let id = egui::Id::unique(("pager", self.tab));
-        if let Some(page) = self.pager.show(ui, id, pages, self.layout.len()) {
+        let count = self.layout.len();
+        if let Some(page) = self.pager.show(ui, id, pages, count, &self.labels) {
             let top = self.layout.page(page).start as f32 / scale;
             self.go_to(Vec2::new(self.offset.x, top.min(self.limit(scale).y)));
         }
@@ -2001,7 +2007,7 @@ mod tests {
         let inside = Pos2::new(110.0 * unit, 105.0 * unit);
         pane.click(inside);
         // 文字とリンクは、ポインターが載ったページの分だけ、1回だけ頼む。
-        assert_eq!(pane.viewer.asks, [Ask::Text(0), Ask::Links(0)]);
+        assert_eq!(pane.viewer.asks, [Ask::Labels, Ask::Text(0), Ask::Links(0)]);
         pane.viewer.asks.clear();
 
         let link = |left: f32, target| Link {
@@ -2403,6 +2409,14 @@ mod tests {
         assert_eq!(pane.scroll(Modifiers::ALT, Key::ArrowLeft, 1), start);
         // 欄は閉じているので、キーで動かせる。
         assert_eq!(pane.scroll(Modifiers::NONE, Key::Home, 1), 0.0);
+        // 印刷された番号があれば、そのページへ移る。
+        let labels = ["i", "ii", "iii", "1", "2", "3", "4", "5", "6", "7"];
+        pane.viewer.labels = labels.map(str::to_owned).to_vec();
+        pane.viewer.open_pager();
+        pane.settle();
+        pane.write("4");
+        let moved = pane.scroll(Modifiers::NONE, Key::Enter, 1);
+        assert_eq!(moved, pane.viewer.layout.page(6).start as f32);
     }
 
     #[test]

@@ -176,6 +176,7 @@ struct Api {
     first_bookmark: unsafe extern "C" fn(Handle, Handle) -> Handle,
     next_bookmark: unsafe extern "C" fn(Handle, Handle) -> Handle,
     bookmark_title: unsafe extern "C" fn(Handle, *mut c_void, u32) -> u32,
+    page_label: unsafe extern "C" fn(Handle, c_int, *mut c_void, u32) -> u32,
     bookmark_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
     bookmark_action: unsafe extern "C" fn(Handle) -> Handle,
     dest_page: unsafe extern "C" fn(Handle, Handle) -> c_int,
@@ -262,6 +263,7 @@ impl Document {
                 first_bookmark: symbol!(b"FPDFBookmark_GetFirstChild\0"),
                 next_bookmark: symbol!(b"FPDFBookmark_GetNextSibling\0"),
                 bookmark_title: symbol!(b"FPDFBookmark_GetTitle\0"),
+                page_label: symbol!(b"FPDF_GetPageLabel\0"),
                 bookmark_dest: symbol!(b"FPDFBookmark_GetDest\0"),
                 bookmark_action: symbol!(b"FPDFBookmark_GetAction\0"),
                 dest_page: symbol!(b"FPDFDest_GetDestPageIndex\0"),
@@ -777,17 +779,19 @@ impl Document {
     }
 
     unsafe fn title(&self, bookmark: Handle) -> String {
-        unsafe {
-            let read = self.api.bookmark_title;
-            let length = read(bookmark, ptr::null_mut(), 0) as usize;
-            let mut units = vec![0_u16; length.div_ceil(2)];
-            read(bookmark, units.as_mut_ptr().cast(), length as u32);
-            // 最後の0と、改行などを除く。
-            let title = String::from_utf16_lossy(&units);
-            let words = title.split(|c: char| c.is_control() || c.is_whitespace());
-            let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
-            words.join(" ")
-        }
+        let read = self.api.bookmark_title;
+        words(|buffer, length| unsafe { read(bookmark, buffer, length) })
+    }
+
+    /// 各ページに印刷された番号。どのページも先頭から数えた番号と同じなら、空にする。
+    pub fn labels(&self) -> Vec<String> {
+        let read = self.api.page_label;
+        let label =
+            |page| words(|buffer, length| unsafe { read(self.handle, page, buffer, length) });
+        let labels: Vec<_> = (0..self.sizes.len() as c_int).map(label).collect();
+        let mut pages = labels.iter().zip(1..);
+        let same = pages.all(|(label, page)| label.is_empty() || *label == page.to_string());
+        if same { Vec::new() } else { labels }
     }
 
     unsafe fn target(&self, link: Handle) -> Option<Target> {
@@ -911,6 +915,19 @@ impl Document {
             .and_then(|page| Some(page.areas(&page.text()?.rects())));
         column(spotlight.area, down, &texts.unwrap_or_default())
     }
+}
+
+/// PDFiumから文字列を受け取り、改行などを空白1つに直す。`read`は、書き込む場所と大きさ（バイト）を
+/// 渡すと、必要な大きさを返す。
+fn words(read: impl Fn(*mut c_void, u32) -> u32) -> String {
+    let length = read(ptr::null_mut(), 0);
+    let mut units = vec![0_u16; (length as usize).div_ceil(2)];
+    read(units.as_mut_ptr().cast(), length);
+    // 最後の0も除く。
+    let text = String::from_utf16_lossy(&units);
+    let words = text.split(|c: char| c.is_control() || c.is_whitespace());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 impl Drop for Document {
