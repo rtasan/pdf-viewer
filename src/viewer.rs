@@ -15,6 +15,7 @@ use eframe::egui::{
 use crate::{
     history::Spot,
     layout::{Anchor, Layout, Region, Span, page_height},
+    menu,
     pager::Pager,
     panes::TabId,
     pdfium::PageSize,
@@ -54,7 +55,6 @@ const MAX_UPLOADS: usize = 3;
 const LIGHT_SECONDS: f64 = 1.2;
 const LIGHT_FADE: f64 = 0.4;
 const LIGHT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x00);
-const MENU_FONT: f32 = 13.0;
 /// 飛んだ先を、区画の上からどれだけ下に出すか（区画の高さに対する割合）。
 const JUMP_PART: f32 = 0.25;
 
@@ -862,15 +862,10 @@ impl Viewer {
             return;
         }
         response.context_menu(|ui| {
-            let mut button = |text, keys| {
-                let text = egui::RichText::new(text).size(MENU_FONT);
-                ui.add(egui::Button::new(text).shortcut_text(keys))
-                    .clicked()
-            };
-            if button("コピー", "Ctrl+C") {
+            if menu::item(ui, "コピー", "Ctrl+C") {
                 self.copying = Some(CopyStyle::Plain);
             }
-            if button("場所を付けてコピー", "Ctrl+Shift+C") {
+            if menu::item(ui, "場所を付けてコピー", "Ctrl+Shift+C") {
                 self.copying = Some(CopyStyle::Cited);
             }
         });
