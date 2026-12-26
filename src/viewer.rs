@@ -131,6 +131,8 @@ pub struct Viewer {
     fast: bool,
     /// 次のフレームで動かしたい位置（ポイント）。
     scroll_to: Option<Vec2>,
+    /// 最後に描いた位置の上端（ポイント）。
+    pub drawn: f32,
     error: Option<String>,
     pub coverage: Coverage,
 }
@@ -156,6 +158,7 @@ impl Viewer {
             backward: false,
             fast: false,
             scroll_to: None,
+            drawn: 0.0,
             error: None,
             coverage: Coverage::default(),
         }
@@ -182,6 +185,7 @@ impl Viewer {
             backward: false,
             fast: false,
             scroll_to: Some(self.offset),
+            drawn: 0.0,
             error: self.error.clone(),
             coverage: Coverage::default(),
         }
@@ -341,6 +345,23 @@ impl Viewer {
         self.resized_at = now;
     }
 
+    /// ホイールの動きを、描く前に反映した位置を返す。
+    ///
+    /// `ScrollArea`に任せると、中身を描いた後に反映するので、見えるのが1フレーム遅れる。
+    fn roll(&self, ui: &egui::Ui, scale: f32) -> Option<Vec2> {
+        // 位置を指定し直している間は、次のフレームに任せる。
+        if self.scroll_to.is_some() || !ui.rect_contains_pointer(ui.max_rect()) {
+            return None;
+        }
+        let delta = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
+        if delta == Vec2::ZERO {
+            return None;
+        }
+        let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
+        let limit = (content / scale - self.pane).max(Vec2::ZERO);
+        Some((self.offset - delta).clamp(Vec2::ZERO, limit))
+    }
+
     /// 表示して、描いてほしいページを返す。`budget`は、このフレームでGPUに送れる残り。
     pub fn show(&mut self, ui: &mut egui::Ui, focused: bool, budget: &mut usize) -> Wanted {
         self.shown = true;
@@ -369,11 +390,13 @@ impl Viewer {
             .id_salt(self.tab)
             .auto_shrink(false)
             .content_margin(egui::Margin::ZERO);
+        let rolled = self.roll(ui, scale);
         let asked = self.scroll_to.take();
-        if let Some(offset) = asked {
+        if let Some(offset) = asked.or(rolled) {
             area = area.scroll_offset(offset);
         }
         let output = area.show_viewport(ui, |ui, view| {
+            self.drawn = view.min.y;
             let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
             // 幅に合わせたときに、端数で横スクロールが出ないようにする。
             let width = content.x / scale;
@@ -794,6 +817,45 @@ mod tests {
         assert_eq!(zoom(&[Semicolon]), 960);
         assert_eq!(zoom(&[Minus]), 666);
         assert_eq!(zoom(&[Plus, Plus, Num0]), 800);
+    }
+
+    #[test]
+    fn ホイールの動きは同じフレームで描かれる() {
+        let size = PageSize {
+            width: 595.0,
+            height: 842.0,
+        };
+        let mut viewer = Viewer::new(1, 2);
+        viewer.opened(Ok(vec![size; 10].into()));
+        let ctx = egui::Context::default();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                viewer.show(ui, true, &mut 0);
+            });
+            output.textures_delta.clear();
+            viewer.drawn
+        };
+        frame(wheel(0.0, egui::Modifiers::NONE));
+        frame(Vec::new());
+        // 小さい動きは、eguiもならさない。
+        assert_eq!(frame(wheel(-5.0, egui::Modifiers::NONE)), 5.0);
+        assert_eq!(frame(wheel(-5.0, egui::Modifiers::NONE)), 10.0);
+        // 上の端より先へは行かない。
+        assert_eq!(
+            frame(
+                [
+                    wheel(7.0, egui::Modifiers::NONE),
+                    wheel(7.0, egui::Modifiers::NONE)
+                ]
+                .concat()
+            ),
+            0.0
+        );
     }
 
     #[test]

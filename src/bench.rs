@@ -45,8 +45,6 @@ pub struct Bench {
     intervals: Vec<f64>,
     cpu: Vec<f64>,
     seen: Coverage,
-    /// 前のフレームで画面合成を待った時間（ミリ秒）。
-    pub waited: f64,
 }
 
 impl Bench {
@@ -59,7 +57,6 @@ impl Bench {
             intervals: Vec::new(),
             cpu: Vec::new(),
             seen: Coverage::default(),
-            waited: 0.0,
         }
     }
 
@@ -94,7 +91,7 @@ impl Bench {
                 if let Some(last) = self.last_frame {
                     self.intervals.push((now - last).as_secs_f64() * 1e3);
                     let total = f64::from(frame.info().cpu_usage.unwrap_or(0.0)) * 1e3;
-                    self.cpu.push((total - self.waited).max(0.0));
+                    self.cpu.push(total);
                     self.seen.full += shown.full;
                     self.seen.preview += shown.preview;
                     self.seen.blank += shown.blank;
@@ -169,7 +166,7 @@ impl Bench {
     }
 }
 
-fn summary(mut values: Vec<f64>) -> String {
+pub fn summary(mut values: Vec<f64>) -> String {
     values.sort_by(f64::total_cmp);
     match (values.get(values.len() / 2), values.last()) {
         (Some(median), Some(worst)) => format!("中央値 {median:.1} ms、最悪値 {worst:.1} ms"),
