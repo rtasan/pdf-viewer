@@ -15,6 +15,7 @@ use eframe::egui::{
 use crate::{
     history::Spot,
     layout::{Anchor, Layout, Region, Span, page_height},
+    pager::Pager,
     panes::TabId,
     pdfium::PageSize,
     peek::Peek,
@@ -246,6 +247,7 @@ pub struct Viewer {
     search: Option<Search>,
     /// 最後に検索した言葉。次に欄を出したときに入れておく。
     last_query: String,
+    pager: Pager,
     /// 検索のために、描画スレッドに文章を読んでほしいページ。空なら、前に頼んだ分を取り消す。
     pub reads: Option<Vec<usize>>,
     /// 今読んでいる場所。
@@ -307,6 +309,7 @@ impl Viewer {
             copied: None,
             search: None,
             last_query: String::new(),
+            pager: Pager::default(),
             reads: None,
             reading: None,
             still: false,
@@ -359,6 +362,7 @@ impl Viewer {
             copied: None,
             search: None,
             last_query: String::new(),
+            pager: Pager::default(),
             reads: None,
             reading: None,
             still: false,
@@ -615,6 +619,11 @@ impl Viewer {
         }
     }
 
+    /// ページ番号の入力欄を出す。
+    pub fn open_pager(&mut self) {
+        self.pager.open();
+    }
+
     /// 選んでいる短い言葉と、その場所。
     fn chosen(&self) -> Option<(String, (usize, f32))> {
         let [start, end] = self.selected()?;
@@ -686,6 +695,24 @@ impl Viewer {
         if answer.closed {
             self.close_search();
         }
+    }
+
+    /// ページ番号を出す。番号を入れたら、そのページの上端を見せる。
+    fn show_pager(&mut self, ui: &mut egui::Ui, view: Span, scale: f32) {
+        let pages = self.layout.main(view.start..view.end);
+        let id = egui::Id::unique(("pager", self.tab));
+        if let Some(page) = self.pager.show(ui, id, pages, self.layout.len()) {
+            let top = self.layout.page(page).start as f32 / scale;
+            self.go_to(Vec2::new(self.offset.x, top.min(self.limit(scale).y)));
+        }
+    }
+
+    /// 離れた位置へ移る。今の場所には、`Alt+←`で戻れる。
+    fn go_to(&mut self, to: Vec2) {
+        if (to - self.offset).length() >= 1.0 {
+            self.leave();
+        }
+        self.scroll_to = Some(to);
     }
 
     /// ポインターの下のページと、その中の位置。`origin`は、1ページ目の左上（物理ピクセル）。
@@ -981,6 +1008,7 @@ impl Viewer {
         self.uploads.clear();
         self.light = None;
         self.peek = None;
+        self.pager.hide();
         self.coverage = Coverage::default();
         self.scroll_to = Some(self.offset);
         let top = (self.offset.y * scale) as usize;
@@ -1134,11 +1162,7 @@ impl Viewer {
 
         let limit = self.limit(scale);
         if home != end {
-            let to = Vec2::new(self.offset.x, if home { 0.0 } else { limit.y });
-            if (to - self.offset).length() >= 1.0 {
-                self.leave();
-            }
-            self.scroll_to = Some(to);
+            self.go_to(Vec2::new(self.offset.x, if home { 0.0 } else { limit.y }));
             return;
         }
         let from = self.offset + self.motion.left();
@@ -1249,6 +1273,7 @@ impl Viewer {
         }
         if offset.y != self.offset.y {
             self.backward = offset.y < self.offset.y;
+            self.pager.moved(now);
         }
         self.still = offset == self.offset;
         if !self.still {
@@ -1274,6 +1299,7 @@ impl Viewer {
             visible.clone().for_each(|page| self.want_text(page));
         }
         self.show_search(ui, &visible, focused);
+        self.show_pager(ui, view.y, scale);
         if self.uploads.len() >= MAX_UPLOADS {
             return Wanted::new();
         }
@@ -2344,6 +2370,28 @@ mod tests {
         let before = pane.viewer.offset;
         pane.scroll(none, Key::ArrowRight, 1);
         assert_eq!(pane.viewer.offset, before + Vec2::new(40.0, 0.0));
+    }
+
+    #[test]
+    fn 番号を入れるとそのページの上端へ移り元に戻れる() {
+        let mut pane = Pane::new();
+        let start = pane.scroll(Modifiers::NONE, Key::ArrowDown, 3);
+        let mut go = |typed: &str, key| {
+            pane.viewer.open_pager();
+            pane.settle();
+            pane.write(typed);
+            pane.scroll(Modifiers::NONE, key, 1)
+        };
+        assert_eq!(go("4", Key::Escape), start);
+        let moved = go("4", Key::Enter);
+        // 最後のページより大きければ、最後のページ。
+        let last = go("99", Key::Enter);
+        assert_eq!(moved, pane.viewer.layout.page(3).start as f32);
+        assert_eq!(last, pane.viewer.layout.page(9).start as f32);
+        assert_eq!(pane.scroll(Modifiers::ALT, Key::ArrowLeft, 1), moved);
+        assert_eq!(pane.scroll(Modifiers::ALT, Key::ArrowLeft, 1), start);
+        // 欄は閉じているので、キーで動かせる。
+        assert_eq!(pane.scroll(Modifiers::NONE, Key::Home, 1), 0.0);
     }
 
     #[test]

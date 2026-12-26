@@ -554,12 +554,15 @@ impl Workspace {
         if pressed(Key::B) {
             self.toggle_sidebar();
         }
-        let find = pressed(Key::F);
+        let (find, number) = (pressed(Key::F), pressed(Key::G));
         let active = self.active().and_then(|tab| self.viewers.get_mut(&tab));
         let mut searching = false;
         if let Some(viewer) = active {
             let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
             searching = viewer.is_searching();
+            if number {
+                viewer.open_pager();
+            }
             if find || (!searching && pressed(Key::F3)) {
                 viewer.open_search();
             } else if searching && !self.typing && pressed(Key::Escape) {

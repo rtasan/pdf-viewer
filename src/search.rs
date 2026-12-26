@@ -19,7 +19,7 @@ use crate::{
 const WIDTH: f32 = 320.0;
 pub const HEIGHT: f32 = 34.0;
 pub const MARGIN: f32 = 8.0;
-const SCROLL_BAR: f32 = 12.0;
+pub const SCROLL_BAR: f32 = 12.0;
 const BUTTON: f32 = 24.0;
 const COUNT_WIDTH: f32 = 64.0;
 const FONT: f32 = 13.0;
@@ -395,7 +395,7 @@ fn is_composing(ui: &egui::Ui) -> bool {
 }
 
 /// 入力し直しやすいように、欄の文字をすべて選ぶ。
-fn select_all(ctx: &egui::Context, field: Id, typed: &str) {
+pub fn select_all(ctx: &egui::Context, field: Id, typed: &str) {
     let mut state = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
     let end = CCursor::new(typed.chars().count());
     let all = CCursorRange::two(CCursor::new(0), end);

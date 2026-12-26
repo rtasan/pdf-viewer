@@ -8,6 +8,7 @@ mod history;
 mod layout;
 mod outline;
 mod pacing;
+mod pager;
 mod panes;
 mod pdfium;
 mod peek;

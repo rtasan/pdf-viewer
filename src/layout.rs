@@ -125,6 +125,25 @@ impl Layout {
         let end = self.pages.partition_point(|(top, _)| *top < view.end);
         start..end.max(start)
     }
+
+    /// 縦の範囲`view`に丸ごと入るページ。なければ、一番大きく見えている1枚。
+    pub fn main(&self, view: Range<usize>) -> Range<usize> {
+        let visible = self.visible(view.clone());
+        // 端数の分は、はみ出しても丸ごと見えているとみなす。
+        let whole = |page: &usize| {
+            let own = self.page(*page);
+            view.start <= own.start + 1 && own.end <= view.end + 1
+        };
+        if let Some(first) = visible.clone().find(whole) {
+            return first..visible.rev().find(whole).unwrap_or(first) + 1;
+        }
+        let seen = |page: &usize| {
+            let own = self.page(*page);
+            own.end.min(view.end) - own.start.max(view.start)
+        };
+        let page = visible.clone().max_by_key(seen);
+        page.map_or(visible, |page| page..page + 1)
+    }
 }
 
 pub fn page_height(size: PageSize, width: usize) -> usize {
@@ -154,6 +173,19 @@ mod tests {
         assert_eq!(layout.visible(0..200), 0..1);
         assert_eq!(layout.visible(199..213), 0..2);
         assert_eq!(layout.visible(0..1000), 0..3);
+    }
+
+    #[test]
+    fn 番号を出すページは丸ごと見えているものか一番大きいもの() {
+        let layout = layout();
+        assert_eq!(layout.main(0..200), 0..1);
+        assert_eq!(layout.main(1..201), 0..1);
+        assert_eq!(layout.main(150..300), 1..2);
+        assert_eq!(layout.main(200..480), 1..3);
+        // どちらも一部しか見えていなければ、大きい方。
+        assert_eq!(layout.main(20..240), 0..1);
+        assert_eq!(layout.main(230..400), 2..3);
+        assert_eq!(Layout::default().main(0..100), 0..0);
     }
 
     #[test]
