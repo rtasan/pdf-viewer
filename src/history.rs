@@ -1,6 +1,7 @@
 //! 開いたことのあるPDFの記録。最後に開いた日時と、見ていた場所をJSONに残す。
 
 use std::{
+    collections::BTreeSet,
     env, fs, io,
     io::Write,
     path::{Path, PathBuf},
@@ -93,6 +94,8 @@ struct Record {
     settings: Settings,
     /// 開いていたタブと分割。
     session: Option<Session>,
+    /// サイドバーでたたんだフォルダ。小文字にそろえる。
+    collapsed: BTreeSet<String>,
     /// 最後に開いた順。
     files: Vec<Entry>,
 }
@@ -107,7 +110,7 @@ struct Store {
 #[derive(Default)]
 pub struct History {
     record: Record,
-    /// `files`の並びかピン留めが変わるたびに増える。
+    /// `files`の並び、ピン留め、たたんだフォルダが変わるたびに増える。
     revision: u64,
     store: Option<Store>,
     /// まだ保存していない変更を、保存する時刻。
@@ -236,6 +239,20 @@ impl History {
             self.record.files.remove(index);
             self.files_changed();
         }
+    }
+
+    pub fn is_collapsed(&self, folder: &str) -> bool {
+        let collapsed = &self.record.collapsed;
+        !collapsed.is_empty() && collapsed.contains(&folder.to_ascii_lowercase())
+    }
+
+    /// サイドバーで、フォルダをたたむか広げる。
+    pub fn toggle_collapsed(&mut self, folder: &str) {
+        let folder = folder.to_ascii_lowercase();
+        if !self.record.collapsed.remove(&folder) {
+            self.record.collapsed.insert(folder);
+        }
+        self.files_changed();
     }
 
     fn files_changed(&mut self) {
@@ -522,11 +539,13 @@ mod tests {
         history.remove(a);
         assert!(history.pinned().is_empty());
         history.set_restores(false);
+        history.toggle_collapsed(r"C:\資料\Out");
         history.finish();
 
         let history = History::load(&folder.0);
         assert_eq!(history.files().collect::<Vec<_>>(), ["b.pdf", "c.pdf"]);
         assert!(!history.restores());
+        assert!(history.is_collapsed(r"c:\資料\out"));
     }
 
     #[test]
