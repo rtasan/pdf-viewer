@@ -15,8 +15,9 @@ use crate::{
     history::{History, Spot, Tab},
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::PageSize,
-    renderer::{DocId, Event, Job, Renderer},
+    renderer::{Ask, DocId, Event, Job, Renderer},
     sidebar::{FILTER_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
+    target::Destination,
     viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
     web,
 };
@@ -51,6 +52,8 @@ enum Action {
     Activate(TabId),
     Close(TabId),
     Drag(TabId),
+    /// 参照用のタブを、普通のタブにする。
+    Keep,
 }
 
 /// ドラッグ中のタブを落とす場所。
@@ -81,6 +84,10 @@ pub struct Workspace {
     documents: HashMap<DocId, Document>,
     viewers: HashMap<TabId, Viewer>,
     dragging: Option<TabId>,
+    /// 参照用区画のタブ。次の参照もここに出し、`Esc`で閉じる。
+    reference: Option<TabId>,
+    /// 前のフレームで文字を入力していたか。`Esc`を押したフレームでは、もう欄から外れている。
+    typing: bool,
     /// 帯からはみ出していたら、見える所まで動かすタブ。
     reveal: Option<TabId>,
     title: String,
@@ -96,6 +103,8 @@ impl Workspace {
             documents: HashMap::new(),
             viewers: HashMap::new(),
             dragging: None,
+            reference: None,
+            typing: false,
             reveal: None,
             title: String::new(),
         }
@@ -229,6 +238,9 @@ impl Workspace {
 
     fn close(&mut self, tab: TabId) {
         self.panes.close(tab);
+        if self.reference == Some(tab) {
+            self.reference = None;
+        }
         let Some(viewer) = self.viewers.remove(&tab) else {
             return;
         };
@@ -247,6 +259,39 @@ impl Workspace {
         let viewer = self.viewers[&tab].duplicate(new);
         self.viewers.insert(new, viewer);
         new
+    }
+
+    /// `from`の参照先を、横の参照用区画に出す。使っている区画は変えない。
+    fn refer(&mut self, from: TabId, to: Destination) {
+        let Some(source) = self.panes.group_of(from) else {
+            return;
+        };
+        let doc = self.viewers[&from].doc;
+        let tab = match self.reference {
+            Some(tab) if self.viewers[&tab].doc == doc => {
+                self.panes.activate(tab);
+                tab
+            }
+            old => {
+                let new = self.duplicate(from);
+                let viewer = self.viewers.get_mut(&new).expect("今作った");
+                viewer.begin_reference();
+                // 別のPDFの参照を出していたら、同じ場所で入れ替える。
+                match old.and_then(|old| Some((old, self.panes.group_of(old)?))) {
+                    Some((old, group)) => {
+                        self.panes.activate(old);
+                        self.panes.open(new, group);
+                        self.close(old);
+                    }
+                    None => self.panes.move_tab_beside(new, source, Side::Right),
+                }
+                new
+            }
+        };
+        self.reference = Some(tab);
+        self.reveal = Some(tab);
+        self.panes.focus(source);
+        self.renderer.ask(doc, tab, Ask::Spotlight(to));
     }
 
     /// 表のタブと同じPDFの同じ場所を、隣の区画にも出す。
@@ -331,9 +376,11 @@ impl Workspace {
                 Action::Activate(tab) => self.activate(tab),
                 Action::Close(tab) => self.close(tab),
                 Action::Drag(tab) => self.dragging = Some(tab),
+                Action::Keep => self.reference = None,
             }
         }
         self.drag(ui, &places);
+        self.typing = ui.ctx().text_edit_focused();
         self.update_title(ui.ctx());
         self.remember();
         if let Some(left) = self.history.save_if_due() {
@@ -342,18 +389,23 @@ impl Workspace {
     }
 
     /// 見ている場所と並びを記録する。同じPDFを並べていたら、最後に使った区画の場所を残す。
+    /// 参照用区画は一時的なものなので、記録しない。
     fn remember(&mut self) {
+        let kept = |tab: &TabId| self.reference != Some(*tab);
         let session = self.panes.save(|tab| {
+            if !kept(&tab) {
+                return None;
+            }
             let viewer = &self.viewers[&tab];
             let path = &self.documents[&viewer.doc].path;
-            Tab {
+            Some(Tab {
                 path: path.to_string_lossy().into_owned(),
                 place: viewer.place,
-            }
+            })
         });
         self.history.set_session(session);
         let mut seen = Vec::new();
-        for tab in self.panes.shown() {
+        for tab in self.panes.shown().filter(kept) {
             let viewer = &self.viewers[&tab];
             if seen.contains(&viewer.doc) {
                 continue;
@@ -412,6 +464,12 @@ impl Workspace {
         let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, key));
         if pressed(Key::B) {
             self.toggle_sidebar();
+        }
+        if let Some(tab) = self.reference.filter(|_| !self.typing)
+            && self.dragging.is_none()
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.close(tab);
         }
         let (split, close) = (pressed(Key::Backslash), pressed(Key::W));
         let step = i32::from(pressed(Key::PageDown)) - i32::from(pressed(Key::PageUp));
@@ -502,6 +560,7 @@ impl Workspace {
         const PADDING: f32 = 10.0;
         let active = self.panes.group(group).active() == Some(tab);
         let doc = self.viewers[&tab].doc;
+        let reference = self.reference == Some(tab);
         let visuals = ui.visuals().clone();
         let color = if active && focused {
             visuals.strong_text_color()
@@ -512,12 +571,13 @@ impl Workspace {
         };
         let font = FontId::proportional(TAB_FONT);
         let mut job = LayoutJob::simple_singleline(self.label(doc), font, color);
-        job.wrap.max_width = TAB_MAX_WIDTH - PADDING * 2.0 - CLOSE_SIZE;
+        let buttons = CLOSE_SIZE * if reference { 2.0 } else { 1.0 };
+        job.wrap.max_width = TAB_MAX_WIDTH - PADDING * 2.0 - buttons;
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         let text = ui.painter().layout_job(job);
 
-        let width = PADDING + text.size().x + PADDING / 2.0 + CLOSE_SIZE + PADDING / 2.0;
+        let width = PADDING + text.size().x + PADDING / 2.0 + buttons + PADDING / 2.0;
         let (_, rect) = ui.allocate_space(Vec2::new(width, TAB_HEIGHT));
         let id = Id::unique(("tab", tab));
         let response = ui.interact(rect, id, Sense::click_and_drag());
@@ -555,6 +615,20 @@ impl Workspace {
             painter.line_segment([cross.right_top(), cross.left_bottom()], stroke);
         }
 
+        if reference {
+            let pin = close.translate(Vec2::new(-CLOSE_SIZE, 0.0));
+            let pin_response = ui.interact(pin, id.with("pin"), Sense::click());
+            if pin_response.hovered() {
+                ui.painter()
+                    .rect_filled(pin, 3.0, visuals.widgets.hovered.bg_fill);
+            }
+            show_pin(ui, pin.center(), color);
+            let note = "普通の区画に変える（今は参照用で、Escで閉じる）";
+            if pin_response.on_hover_text(note).clicked() {
+                actions.push(Action::Keep);
+            }
+        }
+
         if self.reveal == Some(tab) {
             ui.scroll_to_rect(rect, None);
             self.reveal = None;
@@ -588,6 +662,7 @@ impl Workspace {
         let focused = self.panes.focused();
         let mut budget = UPLOAD_PIXELS_PER_FRAME;
         let mut wanted = Vec::new();
+        let mut aside = None;
         // 今使っている区画を先にして、同じ急ぎ具合ならそちらを優先する。
         let mut places: Vec<_> = places.iter().collect();
         places.sort_by_key(|place| place.group != focused);
@@ -601,6 +676,9 @@ impl Workspace {
                     wanted.extend(viewer.show(&mut ui, place.group == focused, &mut budget));
                     for ask in viewer.asks.drain(..) {
                         self.renderer.ask(viewer.doc, viewer.tab, ask);
+                    }
+                    if let Some(to) = viewer.aside.take() {
+                        aside = Some((viewer.tab, to));
                     }
                     if let Some(url) = viewer.url.take() {
                         web::open(&url);
@@ -630,6 +708,10 @@ impl Workspace {
             }
         }
         self.renderer.request(jobs);
+        if let Some((from, to)) = aside {
+            self.refer(from, to);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// 描き終えた画像を、同じPDFを出しているほかのタブにも渡す。
@@ -719,6 +801,10 @@ impl Workspace {
             return;
         }
         let tab = if copy { self.duplicate(tab) } else { tab };
+        if self.reference == Some(tab) {
+            // 自分で場所を決めたら、普通の区画として扱う。
+            self.reference = None;
+        }
         match target {
             Target::Bar(group, index) => self.panes.move_tab(tab, group, index),
             Target::Center(group) => {
@@ -783,6 +869,17 @@ fn show_sash(
     response
 }
 
+/// 画びょうの形を描く。
+fn show_pin(ui: &egui::Ui, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    let at = |x: f32, y: f32| center + Vec2::new(x, y);
+    let head = Rect::from_min_max(at(-2.0, -5.0), at(2.0, 0.5));
+    let painter = ui.painter();
+    painter.rect_stroke(head, 0.0, stroke, egui::StrokeKind::Middle);
+    painter.line_segment([at(-4.0, 0.5), at(4.0, 0.5)], stroke);
+    painter.line_segment([at(0.0, 0.5), at(0.0, 5.0)], stroke);
+}
+
 /// タブの帯の色。表のタブ（`panel_fill`）と見分けられる濃さにする。
 fn bar_color(visuals: &egui::Visuals) -> Color32 {
     if visuals.dark_mode {
@@ -813,6 +910,7 @@ fn target(pointer: Pos2, places: &[Place]) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::{Area, Link, Spotlight};
 
     const SCREEN: Vec2 = Vec2::new(1000.0, 600.0);
 
@@ -1369,5 +1467,135 @@ mod tests {
         screen.workspace.open(Path::new("x/main.pdf"));
         let expected = ["*main.pdf — x main.pdf — y other.pdf"];
         assert_eq!(screen.names(), expected);
+    }
+
+    /// `name`のタブの、最初のページの左上あたりに参照を置き、`Ctrl`を押しながらクリックする。
+    fn refer(screen: &mut Screen, name: &str, x: f32) {
+        let tab = screen.id(name);
+        let area = Area {
+            left: 0.0,
+            top: 0.0,
+            right: 600.0,
+            bottom: 800.0,
+        };
+        let to = Destination {
+            page: 5,
+            x: None,
+            y: Some(100.0),
+        };
+        let target = crate::target::Target::Place(to);
+        let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
+        viewer.linked(0, vec![Link { area, target }]);
+        let pos = Pos2::new(x, 200.0);
+        let ctrl = Modifiers::COMMAND;
+        screen.frame(vec![egui::Event::PointerMoved(pos)], ctrl);
+        screen.button(pos, egui::PointerButton::Primary, true, ctrl);
+        screen.button(pos, egui::PointerButton::Primary, false, ctrl);
+        // 描画スレッドの代わりに、飛び先を答える。
+        if let Some(reference) = screen.workspace.reference {
+            let viewer = screen.workspace.viewers.get_mut(&reference).unwrap();
+            let (page, band) = (5, false);
+            viewer.found(Spotlight { page, area, band });
+        }
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.frame(Vec::new(), Modifiers::NONE);
+    }
+
+    fn escape(screen: &mut Screen) {
+        let event = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        screen.frame(vec![event], Modifiers::NONE);
+        screen.frame(Vec::new(), Modifiers::NONE);
+    }
+
+    #[test]
+    fn 参照は本文を動かさず横の同じ区画に出てescで閉じる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let body = screen.workspace.active().unwrap();
+        for _ in 0..3 {
+            refer(&mut screen, "a.pdf", 200.0);
+            assert_eq!(screen.names(), ["*a.pdf", "*a.pdf"]);
+            // 本文の位置も、使っている区画も変わらない。
+            assert_eq!(screen.workspace.active(), Some(body));
+            assert_eq!(screen.workspace.viewers[&body].place.unwrap().top.page, 0);
+            let reference = screen.workspace.reference.unwrap();
+            let place = screen.workspace.viewers[&reference].place.unwrap();
+            assert!((4..=5).contains(&place.top.page), "{place:?}");
+        }
+        escape(&mut screen);
+        assert_eq!(screen.names(), ["*a.pdf"]);
+        assert_eq!(screen.workspace.active(), Some(body));
+        // 参照用区画がなければ、何も閉じない。
+        escape(&mut screen);
+        assert_eq!(screen.names(), ["*a.pdf"]);
+    }
+
+    #[test]
+    fn 別のpdfの参照も同じ区画に出る() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        refer(&mut screen, "b.pdf", 200.0);
+        assert_eq!(screen.names(), ["a.pdf *b.pdf", "*b.pdf"]);
+        screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        refer(&mut screen, "a.pdf", 200.0);
+        assert_eq!(screen.names(), ["*a.pdf b.pdf", "*a.pdf"]);
+        assert_eq!(screen.workspace.viewers.len(), 3);
+    }
+
+    #[test]
+    fn ピンの印で普通の区画に変わる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        refer(&mut screen, "a.pdf", 200.0);
+        let reference = screen.workspace.reference.unwrap();
+        let id = Id::unique(("tab", reference)).with("pin");
+        let pin = screen.ctx.read_response(id).unwrap().rect.center();
+        screen.click(pin, egui::PointerButton::Primary);
+        assert_eq!(screen.workspace.reference, None);
+        escape(&mut screen);
+        assert_eq!(screen.names(), ["*a.pdf", "*a.pdf"]);
+        // 次の参照は、新しい参照用区画に出る。
+        refer(&mut screen, "a.pdf", 200.0);
+        assert_eq!(screen.names().len(), 3);
+    }
+
+    #[test]
+    fn 参照用区画は記録しない() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let path = std::path::absolute("a.pdf").unwrap();
+        screen.workspace.history.opened(&path);
+        // 開く前から見ていた場所も、改めて記録させる。
+        for document in screen.workspace.documents.values_mut() {
+            document.place = None;
+        }
+        refer(&mut screen, "a.pdf", 200.0);
+        // 参照用区画を使っていても、覚えるのは本文の場所。
+        screen.click(Pos2::new(800.0, 500.0), egui::PointerButton::Primary);
+        assert_eq!(screen.workspace.active(), screen.workspace.reference);
+        let place = screen.workspace.history.place(&path).unwrap();
+        assert_eq!(place.top.page, 0);
+        let mut screen = screen.restart();
+        screen.workspace.load_shown();
+        screen.load();
+        assert_eq!(screen.names(), ["*a.pdf"]);
+    }
+
+    #[test]
+    fn 絞り込みの欄のescでは参照用区画を閉じない() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        refer(&mut screen, "a.pdf", 200.0);
+        screen.workspace.toggle_sidebar();
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let filter = Pos2::new(120.0, FILTER_HEIGHT / 2.0);
+        screen.click(filter, egui::PointerButton::Primary);
+        screen.frame(vec![egui::Event::Text("x".to_owned())], Modifiers::NONE);
+        escape(&mut screen);
+        assert!(screen.workspace.reference.is_some());
+        escape(&mut screen);
+        assert!(screen.workspace.reference.is_none());
     }
 }
