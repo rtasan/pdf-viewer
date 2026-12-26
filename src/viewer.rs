@@ -61,7 +61,7 @@ pub struct Viewer {
     fast: bool,
     /// 次のフレームで動かしたい位置（ポイント）。
     pub scroll_to: Option<f32>,
-    pub error: Option<String>,
+    error: Option<String>,
     pub coverage: Coverage,
 }
 
@@ -91,6 +91,11 @@ impl Viewer {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.receive();
         self.upload(ui.ctx());
+        if let Some(error) = &self.error {
+            let text = egui::RichText::new(error).size(16.0).color(Color32::WHITE);
+            ui.centered_and_justified(|ui| ui.label(text));
+            return;
+        }
         if self.sizes.is_empty() {
             return;
         }
