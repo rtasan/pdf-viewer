@@ -18,6 +18,8 @@ use crate::{
     pdfium::PageSize,
     renderer::{Ask, DocId, Event, Job, Renderer},
     sidebar::{Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
+    target::{Area, Destination, Spotlight},
+    tie::{self, End},
     viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
     web,
 };
@@ -80,6 +82,18 @@ struct Place {
     tabs: Vec<Rect>,
 }
 
+/// 参照用区画に出した参照先と、押したリンクのつながり。
+struct Tie {
+    from: TabId,
+    /// 押したリンクの、ページと範囲。
+    link: (usize, Area),
+    /// 参照用区画のタブと、そこに出した参照先。
+    tab: TabId,
+    to: Destination,
+    /// 参照先の範囲。推定が終わるまでは`None`。
+    spotlight: Option<Spotlight>,
+}
+
 pub struct Workspace {
     renderer: Renderer,
     history: History,
@@ -90,6 +104,7 @@ pub struct Workspace {
     dragging: Option<TabId>,
     /// 参照用区画のタブ。次の参照もここに出し、`Esc`で閉じる。
     reference: Option<TabId>,
+    tie: Option<Tie>,
     /// 前のフレームで文字を入力していたか。`Esc`を押したフレームでは、もう欄から外れている。
     typing: bool,
     /// 帯からはみ出していたら、見える所まで動かすタブ。
@@ -108,6 +123,7 @@ impl Workspace {
             viewers: HashMap::new(),
             dragging: None,
             reference: None,
+            tie: None,
             typing: false,
             reveal: None,
             title: String::new(),
@@ -176,6 +192,7 @@ impl Workspace {
             (Some(Chosen::File(path)), _) => self.open(Path::new(&path)),
             (Some(Chosen::Heading(index, true)), Some(tab)) => {
                 self.refer(tab, Ask::Heading(index));
+                self.tie = None;
             }
             (Some(Chosen::Heading(index, false)), Some(tab)) => {
                 let doc = self.viewers[&tab].doc;
@@ -465,6 +482,12 @@ impl Workspace {
         match event {
             Event::Opened { doc, sizes } => {
                 let sizes = sizes.map(Arc::from);
+                if let Some(tie) = &self.tie
+                    && self.viewers.get(&tie.from).is_none_or(|v| v.doc == doc)
+                {
+                    // 書き出し直すと、リンクの場所が変わる。
+                    self.tie = None;
+                }
                 for viewer in self.viewers.values_mut().filter(|v| v.doc == doc) {
                     viewer.opened(sizes.clone());
                 }
@@ -514,7 +537,10 @@ impl Workspace {
                     viewer.peeked(ctx, to, image, target);
                 }
             }
-            Event::Found { tab, spotlight } => {
+            Event::Found { tab, to, spotlight } => {
+                if let Some(tie) = self.tie.as_mut().filter(|t| (t.tab, t.to) == (tab, to)) {
+                    tie.spotlight = Some(spotlight);
+                }
                 if let Some(viewer) = self.viewers.get_mut(&tab) {
                     viewer.found(spotlight);
                 }
@@ -740,7 +766,7 @@ impl Workspace {
         // 今使っている区画を先にして、同じ急ぎ具合ならそちらを優先する。
         let mut places: Vec<_> = places.iter().collect();
         places.sort_by_key(|place| place.group != focused);
-        for place in places {
+        for place in &places {
             ui.painter().rect_filled(place.body, 0.0, BACKGROUND);
             let mut ui = ui.new_child(UiBuilder::new().id_salt("body").max_rect(place.body));
             ui.shrink_clip_rect(place.body);
@@ -755,8 +781,8 @@ impl Workspace {
                     if let Some(pages) = viewer.reads.take() {
                         self.renderer.read(viewer.doc, viewer.tab, pages);
                     }
-                    if let Some(to) = viewer.aside.take() {
-                        aside = Some((viewer.tab, Ask::Spotlight(to)));
+                    if let Some(link) = viewer.aside.take() {
+                        aside = Some((viewer.tab, link));
                     }
                     if let Some(text) = viewer.copied.take() {
                         ui.ctx().copy_text(text);
@@ -776,6 +802,7 @@ impl Workspace {
                 }
             }
         }
+        self.show_tie(ui, &places);
         self.share_pictures();
 
         // 同じPDFの区画が同じものを頼んだら、1回だけ描いて分け合う。
@@ -789,10 +816,44 @@ impl Workspace {
             }
         }
         self.renderer.request(jobs);
-        if let Some((from, to)) = aside {
-            self.refer(from, to);
+        if let Some((from, (page, area, to))) = aside {
+            self.refer(from, Ask::Spotlight(to));
+            // 参照用区画の中のリンクなら、つなぐ元が見えなくなるので出さない。
+            self.tie = self.reference.filter(|tab| *tab != from).map(|tab| Tie {
+                from,
+                link: (page, area),
+                tab,
+                to,
+                spotlight: None,
+            });
             ui.ctx().request_repaint();
         }
+    }
+
+    /// 参照用区画に出した参照先を、押したリンクと線でつなぐ。
+    fn show_tie(&self, ui: &egui::Ui, places: &[&Place]) {
+        if let Some((link, target, spotlight)) = self.tied(places, ui.pixels_per_point()) {
+            tie::show(ui.painter(), link, target, !spotlight.band);
+        }
+    }
+
+    /// 線でつなぐ、リンクと参照先の場所。出さないときは`None`。
+    fn tied(&self, places: &[&Place], scale: f32) -> Option<(End, End, Spotlight)> {
+        let tie = self.tie.as_ref()?;
+        if self.reference != Some(tie.tab) || !self.history.ties() {
+            return None;
+        }
+        let end = |tab: TabId, page, area| {
+            let active = |place: &&&Place| self.panes.group(place.group).active() == Some(tab);
+            let pane = places.iter().find(active)?.body;
+            let mark = self.viewers.get(&tab)?.on_screen(page, area, scale)?;
+            Some(End { pane, mark })
+        };
+        let (page, area) = tie.link;
+        let spotlight = tie.spotlight?;
+        let link = end(tie.from, page, area)?;
+        let target = end(tie.tab, spotlight.page, spotlight.area)?;
+        Some((link, target, spotlight))
     }
 
     /// 描き終えた画像を、同じPDFを出しているほかのタブにも渡す。
@@ -1142,11 +1203,12 @@ mod tests {
             response.expect("タブが出ている").rect.center() - Vec2::new(10.0, 0.0)
         }
 
+        /// 同じ名前のタブがいくつかあれば、最初に開いたもの。
         fn id(&self, name: &str) -> TabId {
             let workspace = &self.workspace;
-            let mut tabs = workspace.viewers.iter();
-            let tab = tabs.find(|(_, viewer)| workspace.label(viewer.doc) == name);
-            *tab.expect("タブがある").0
+            let tabs = workspace.viewers.iter();
+            let tabs = tabs.filter(|(_, viewer)| workspace.label(viewer.doc) == name);
+            tabs.map(|(tab, _)| *tab).min().expect("タブがある")
         }
 
         /// 左上から順の、各区画のタブの名前。`*`は表のタブ。
@@ -1591,10 +1653,11 @@ mod tests {
         screen.button(pos, egui::PointerButton::Primary, true, ctrl);
         screen.button(pos, egui::PointerButton::Primary, false, ctrl);
         // 描画スレッドの代わりに、飛び先を答える。
-        if let Some(reference) = screen.workspace.reference {
-            let viewer = screen.workspace.viewers.get_mut(&reference).unwrap();
+        if let Some(tab) = screen.workspace.reference {
             let (page, band) = (5, false);
-            viewer.found(Spotlight { page, area, band });
+            let spotlight = Spotlight { page, area, band };
+            let found = Event::Found { tab, to, spotlight };
+            screen.workspace.handle(&screen.ctx, found);
         }
         screen.frame(Vec::new(), Modifiers::NONE);
         screen.frame(Vec::new(), Modifiers::NONE);
@@ -1782,6 +1845,83 @@ mod tests {
         // 次の参照は、新しい参照用区画に出る。
         refer(&mut screen, "a.pdf", 200.0);
         assert_eq!(screen.names().len(), 3);
+    }
+
+    /// 線でつながっている、リンクと参照先の場所。
+    fn tied(screen: &Screen) -> Option<(End, End)> {
+        let workspace = &screen.workspace;
+        let whole = Rect::from_min_size(Pos2::ZERO, SCREEN);
+        let (groups, _) = workspace.panes.layout(whole, SASH);
+        let place = |(group, rect): &(GroupId, Rect)| Place {
+            group: *group,
+            bar: Rect::NOTHING,
+            body: rect.with_min_y(rect.min.y + TAB_HEIGHT),
+            tabs: Vec::new(),
+        };
+        let places: Vec<_> = groups.iter().map(place).collect();
+        let places: Vec<_> = places.iter().collect();
+        let (link, target, _) = workspace.tied(&places, 1.0)?;
+        Some((link, target))
+    }
+
+    #[test]
+    fn 参照先とリンクを線でつなぎ普通の区画にすると消す() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        assert!(tied(&screen).is_none());
+        refer(&mut screen, "a.pdf", 200.0);
+        let (link, target) = tied(&screen).unwrap();
+        // 左の1ページ目のリンクと、右の6ページ目。
+        assert!(link.pane.max.x <= target.pane.min.x);
+        assert!(link.pane.intersects(link.mark) && target.pane.intersects(target.mark));
+
+        // スクロールすると、一緒に動く。
+        let tab = screen.workspace.active().unwrap();
+        let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
+        viewer.scroll_to_part(0.02, 1.0);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let (moved, still) = tied(&screen).unwrap();
+        assert!(moved.mark.min.y < link.mark.min.y - 10.0);
+        assert_eq!(still.mark, target.mark);
+
+        screen.workspace.history.set_ties(false);
+        assert!(tied(&screen).is_none());
+        screen.workspace.history.set_ties(true);
+        assert!(tied(&screen).is_some());
+        screen.workspace.reference = None;
+        assert!(tied(&screen).is_none());
+    }
+
+    #[test]
+    fn 読み直しと目次からの参照では線を出さない() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        refer(&mut screen, "b.pdf", 200.0);
+        let doc = |screen: &Screen, name| screen.workspace.viewers[&screen.id(name)].doc;
+        let reload = |screen: &mut Screen, doc| {
+            let sizes = Ok(vec![A4; 10]);
+            let opened = Event::Opened { doc, sizes };
+            screen.workspace.handle(&screen.ctx, opened);
+            screen.frame(Vec::new(), Modifiers::NONE);
+        };
+        // ほかのPDFの読み直しでは消えない。
+        let other = doc(&screen, "a.pdf");
+        reload(&mut screen, other);
+        assert!(tied(&screen).is_some());
+        let own = doc(&screen, "b.pdf");
+        reload(&mut screen, own);
+        assert!(tied(&screen).is_none());
+
+        refer(&mut screen, "b.pdf", 200.0);
+        assert!(tied(&screen).is_some());
+        show_outline(&mut screen, &["見出し"]);
+        screen.frame(
+            vec![egui::Event::PointerMoved(heading(0))],
+            Modifiers::COMMAND,
+        );
+        let primary = egui::PointerButton::Primary;
+        screen.button(heading(0), primary, true, Modifiers::COMMAND);
+        screen.button(heading(0), primary, false, Modifiers::COMMAND);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        assert!(screen.workspace.reference.is_some() && tied(&screen).is_none());
     }
 
     #[test]

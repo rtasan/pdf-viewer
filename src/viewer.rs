@@ -238,8 +238,10 @@ pub struct Viewer {
     pub asks: Vec<Ask>,
     /// クリックされたURL。
     pub url: Option<String>,
-    /// `Ctrl`を押しながらクリックされた参照先。横の参照用区画に出す。
-    pub aside: Option<Destination>,
+    /// `Ctrl`を押しながらクリックされたリンク（ページと範囲）と、参照先。横の参照用区画に出す。
+    pub aside: Option<(usize, Area, Destination)>,
+    /// 最後に描いたときの、1ページ目の左上（物理ピクセル）。
+    corner: Pos2,
     /// リンクに触れたら、参照先を小窓に出すか。
     pub peeks: bool,
     peek: Option<Peek>,
@@ -292,6 +294,7 @@ impl Viewer {
             asks: Vec::new(),
             url: None,
             aside: None,
+            corner: Pos2::ZERO,
             peeks: false,
             peek: None,
             jump: None,
@@ -342,6 +345,7 @@ impl Viewer {
             asks: Vec::new(),
             url: None,
             aside: None,
+            corner: Pos2::ZERO,
             peeks: false,
             peek: None,
             jump: None,
@@ -531,13 +535,24 @@ impl Viewer {
 
     /// ページの中の範囲が、文書全体のどこにあるか（物理ピクセル）。
     fn place_of(&self, page: usize, area: Area, scale: f32) -> Rect {
-        let unit = self.layout.width as f32 / self.sizes[page].width;
         let left = margin(self.layout.width, self.pane.x * scale);
-        let corner = Pos2::new(left, self.layout.page(page).start as f32);
+        self.in_pages(page, area).translate(Vec2::new(left, 0.0))
+    }
+
+    /// ページの中の範囲を、1ページ目の左上からの位置（物理ピクセル）に直す。
+    fn in_pages(&self, page: usize, area: Area) -> Rect {
+        let unit = self.layout.width as f32 / self.sizes[page].width;
+        let corner = Pos2::new(0.0, self.layout.page(page).start as f32);
         Rect::from_min_max(
             corner + Vec2::new(area.left, area.top) * unit,
             corner + Vec2::new(area.right, area.bottom) * unit,
         )
+    }
+
+    /// ページの中の範囲が、最後に描いた画面のどこにあるか。
+    pub fn on_screen(&self, page: usize, area: Area, scale: f32) -> Option<Rect> {
+        let inside = page < self.layout.len();
+        inside.then(|| self.in_pages(page, area).translate(self.corner.to_vec2()) / scale)
     }
 
     /// 見えている範囲の上端の、ページと、その中の高さ（ポイント）。
@@ -858,7 +873,7 @@ impl Viewer {
         let clicked = response.clicked();
         let aside = ui.input(|input| input.modifiers.command);
         match target {
-            Target::Place(to) if clicked && aside => self.aside = Some(to),
+            Target::Place(to) if clicked && aside => self.aside = Some((at.page, area, to)),
             Target::Place(to) if clicked => self.asks.push(Ask::Spotlight(to)),
             Target::Url(url) if clicked => self.url = Some(url),
             Target::Url(url) => {
@@ -875,7 +890,7 @@ impl Viewer {
     }
 
     /// 触れているリンクの参照先を、小窓に出す。
-    fn show_peek(&mut self, ui: &egui::Ui, origin: Pos2, scale: f32) {
+    fn show_peek(&mut self, ui: &egui::Ui, scale: f32) {
         let Some(peek) = &mut self.peek else {
             return;
         };
@@ -883,13 +898,11 @@ impl Viewer {
         if let Some(limit) = peek.wants(ui.ctx(), unit / scale) {
             self.asks.push(Ask::Peek(peek.to, limit));
         }
-        let corner = origin + Vec2::new(0.0, self.layout.page(peek.page).start as f32);
-        let area = peek.area;
-        let link = Rect::from_min_max(
-            corner + Vec2::new(area.left, area.top) * unit,
-            corner + Vec2::new(area.right, area.bottom) * unit,
-        );
-        peek.show(ui, link / scale, LIGHT_COLOR.gamma_multiply(0.3));
+        if let Some(peek) = &self.peek
+            && let Some(link) = self.on_screen(peek.page, peek.area, scale)
+        {
+            peek.show(ui, link, LIGHT_COLOR.gamma_multiply(0.3));
+        }
     }
 
     /// 飛び先を光らせる色。光り終わったら`None`。
@@ -1099,11 +1112,12 @@ impl Viewer {
                 x: span(view.min.x - left / scale, view.max.x - left / scale),
                 y: span(view.min.y, view.max.y),
             };
+            self.corner = origin;
             // 選んだ範囲が、同じフレームで見えるようにする。
             self.follow(ui, origin, scale);
             self.copy(ui, focused);
             self.paint(ui, origin, scale, view);
-            self.show_peek(ui, origin, scale);
+            self.show_peek(ui, scale);
             view
         });
         let mut offset = output.state.clamped_offset();

@@ -20,6 +20,7 @@ mod single;
 mod stage;
 mod target;
 mod text;
+mod tie;
 mod viewer;
 mod watch;
 mod web;

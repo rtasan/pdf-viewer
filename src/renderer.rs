@@ -91,6 +91,7 @@ pub enum Event {
     /// 飛び先の範囲。
     Found {
         tab: TabId,
+        to: Destination,
         spotlight: Spotlight,
     },
 }
@@ -379,7 +380,7 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
         }
         Ask::Spotlight(to) => {
             let spotlight = document.spotlight(to)?;
-            Some(Event::Found { tab, spotlight })
+            Some(Event::Found { tab, to, spotlight })
         }
         Ask::Peek(to, limit) => {
             let spotlight = document.spotlight(to)?;
@@ -401,8 +402,9 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
             Some(Event::Outline { doc, headings })
         }
         Ask::Heading(index) => {
-            let spotlight = document.spotlight(document.heading(index)?)?;
-            Some(Event::Found { tab, spotlight })
+            let to = document.heading(index)?;
+            let spotlight = document.spotlight(to)?;
+            Some(Event::Found { tab, to, spotlight })
         }
     }
 }
