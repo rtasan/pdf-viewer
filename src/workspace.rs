@@ -22,7 +22,7 @@ use crate::{
     sidebar::{Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     target::{Area, Destination, Spotlight},
     tie::{self, End},
-    viewer::{Copied, UPLOAD_PIXELS_PER_FRAME, Viewer},
+    viewer::{Copied, UPLOAD_PIXELS_PER_FRAME, Viewer, owner},
     web,
 };
 
@@ -37,7 +37,7 @@ const SASH_GRAB: f32 = 7.0;
 const SIDEBAR_MIN: f32 = 120.0;
 const SIDEBAR_MAX_PART: f32 = 0.6;
 /// ページの外側の色。
-const BACKGROUND: Color32 = Color32::from_gray(0x50);
+pub const BACKGROUND: Color32 = Color32::from_gray(0x50);
 /// 閉じたタブを覚えておく数。
 const MAX_CLOSED: usize = 20;
 
@@ -584,7 +584,7 @@ impl Workspace {
                 }
             }
             Event::Rendered { job, strips } => {
-                if let Some(viewer) = self.viewers.get_mut(&job.tab) {
+                if let Some(viewer) = self.viewers.get_mut(&owner(job.tab)) {
                     viewer.rendered(job, strips);
                 }
             }
@@ -620,10 +620,10 @@ impl Workspace {
                 tab,
                 to,
                 image,
-                target,
+                shot,
             } => {
                 if let Some(viewer) = self.viewers.get_mut(&tab) {
-                    viewer.peeked(ctx, to, image, target);
+                    viewer.peeked(ctx, to, image, shot);
                 }
             }
             Event::Found { tab, to, spotlight } => {
@@ -693,6 +693,12 @@ impl Workspace {
             let pressed = input.pointer.any_pressed();
             input.pointer.interact_pos().filter(|_| pressed)
         });
+        // 隣の区画に重なった小窓やメニューを押しても、使う区画は変えない。
+        let front = |pointer| {
+            let layer = ui.ctx().layer_id_at(pointer);
+            layer.is_some_and(|layer| layer.order != egui::Order::Background)
+        };
+        let pointer = pointer.filter(|pointer| !front(*pointer));
         if let Some(pointer) = pointer {
             let hit = groups.iter().find(|(_, rect)| rect.contains(pointer));
             if let Some((group, _)) = hit {
@@ -989,13 +995,13 @@ impl Workspace {
     /// 描き終えた画像を、同じPDFを出しているほかのタブにも渡す。
     fn share_pictures(&mut self) {
         let mut finished = Vec::new();
-        for (tab, viewer) in &mut self.viewers {
+        for viewer in self.viewers.values_mut() {
             let pictures = viewer.take_finished();
-            finished.extend(pictures.into_iter().map(|p| (*tab, viewer.doc, p)));
+            finished.extend(pictures.into_iter().map(|p| (viewer.doc, p)));
         }
-        for (tab, doc, (page, picture)) in finished {
-            let others = self.viewers.iter_mut();
-            for (_, viewer) in others.filter(|(id, v)| **id != tab && v.doc == doc) {
+        // 小窓と、それを出しているタブとの間でも分け合う。
+        for (doc, (page, picture)) in finished {
+            for viewer in self.viewers.values_mut().filter(|v| v.doc == doc) {
                 viewer.adopt(page, &picture);
             }
         }
