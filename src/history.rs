@@ -38,6 +38,9 @@ struct Entry {
     /// 最後に開いた日時（1970年からの秒数）。
     opened: u64,
     place: Option<Spot>,
+    /// ピン留めした順の番号。`None`ならピン留めしていない。
+    #[serde(default)]
+    pinned: Option<u32>,
 }
 
 /// 開いていたタブ。
@@ -104,7 +107,7 @@ struct Store {
 #[derive(Default)]
 pub struct History {
     record: Record,
-    /// `files`の並びが変わるたびに増える。
+    /// `files`の並びかピン留めが変わるたびに増える。
     revision: u64,
     store: Option<Store>,
     /// まだ保存していない変更を、保存する時刻。
@@ -167,11 +170,11 @@ impl History {
         let entry = Entry {
             path: name.to_owned(),
             opened: now(),
-            place: old.and_then(|entry| entry.place),
+            place: old.as_ref().and_then(|entry| entry.place),
+            pinned: old.and_then(|entry| entry.pinned),
         };
         self.record.files.insert(0, entry);
-        self.revision += 1;
-        self.changed();
+        self.files_changed();
     }
 
     /// 最後に見ていた場所。
@@ -208,8 +211,48 @@ impl History {
         }
     }
 
-    pub fn knows(&self, path: &Path) -> bool {
-        self.find(path).is_some()
+    /// ピン留めしたPDFの場所を、ピン留めした順に返す。
+    pub fn pinned(&self) -> Vec<&str> {
+        let files = self.record.files.iter();
+        let mut pinned: Vec<_> = files
+            .filter_map(|entry| Some((entry.pinned?, entry.path.as_str())))
+            .collect();
+        pinned.sort_unstable();
+        pinned.into_iter().map(|(_, path)| path).collect()
+    }
+
+    pub fn set_pinned(&mut self, path: &Path, pinned: bool) {
+        let numbers = self.record.files.iter().filter_map(|entry| entry.pinned);
+        let next = numbers.max().map_or(0, |last| last.saturating_add(1));
+        if let Some(index) = self.find(path) {
+            self.record.files[index].pinned = pinned.then_some(next);
+            self.files_changed();
+        }
+    }
+
+    /// 履歴から消す。PDFのファイルには触らない。
+    pub fn remove(&mut self, path: &Path) {
+        if let Some(index) = self.find(path) {
+            self.record.files.remove(index);
+            self.files_changed();
+        }
+    }
+
+    fn files_changed(&mut self) {
+        self.revision += 1;
+        self.changed();
+    }
+
+    /// 前回のタブと分割を復元するか。
+    pub fn restores(&self) -> bool {
+        self.record.settings.restore
+    }
+
+    pub fn set_restores(&mut self, restore: bool) {
+        if self.record.settings.restore != restore {
+            self.record.settings.restore = restore;
+            self.changed();
+        }
     }
 
     /// 前回のタブと分割。復元しない設定なら`None`。
@@ -453,6 +496,37 @@ mod tests {
         )
         .unwrap();
         assert!(History::load(&folder.0).session().is_none());
+    }
+
+    #[test]
+    fn ピン留めは開き直しても残り削除すると消える() {
+        let folder = Folder::new("pin");
+        let [a, b, c] = ["a.pdf", "b.pdf", "c.pdf"].map(Path::new);
+        let mut history = History::load(&folder.0);
+        for path in [a, b, c] {
+            history.opened(path);
+        }
+        history.set_pinned(b, true);
+        history.set_pinned(a, true);
+        history.opened(b);
+        history.finish();
+
+        let mut history = History::load(&folder.0);
+        assert_eq!(history.pinned(), ["b.pdf", "a.pdf"]);
+        assert_eq!(
+            history.files().collect::<Vec<_>>(),
+            ["b.pdf", "c.pdf", "a.pdf"]
+        );
+        history.set_pinned(b, false);
+        assert_eq!(history.pinned(), ["a.pdf"]);
+        history.remove(a);
+        assert!(history.pinned().is_empty());
+        history.set_restores(false);
+        history.finish();
+
+        let history = History::load(&folder.0);
+        assert_eq!(history.files().collect::<Vec<_>>(), ["b.pdf", "c.pdf"]);
+        assert!(!history.restores());
     }
 
     #[test]
