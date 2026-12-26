@@ -16,17 +16,22 @@ const PADDING: f32 = 10.0;
 /// 上の絞り込みの欄と、下の設定の高さ。
 pub const FILTER_HEIGHT: f32 = 38.0;
 const SETTING_HEIGHT: f32 = 32.0;
-/// フォルダの下のファイル名を、どれだけ右へ寄せるか。
-const INDENT: f32 = 12.0;
+/// 左上に置く、サイドバーを開閉するボタンの幅。
+pub const TOGGLE_WIDTH: f32 = 34.0;
+/// 見出しの三角の幅と、フォルダの下のファイル名をさらに右へ寄せる幅。
+const ARROW: f32 = 14.0;
+const INDENT: f32 = 10.0;
+/// ピン留めをたたんだことを、フォルダと同じ所に記録するための名前。フォルダ名には使えない文字にする。
+const PINS: &str = "*pins";
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    /// ピン留めの見出し。
-    Pins,
+    /// ピン留めの見出し。たたんでいれば`true`。
+    Pins(bool),
     /// ピン留めしたPDFの場所。
     Pin(String),
-    /// フォルダの場所。
-    Folder(String),
+    /// フォルダの場所と、たたんでいるか。
+    Folder(String, bool),
     /// PDFの場所。
     File(String),
 }
@@ -99,7 +104,7 @@ impl Sidebar {
         }
         let first = self.rows.iter().find_map(|row| match row {
             Row::Pin(path) | Row::File(path) => Some(path),
-            Row::Pins | Row::Folder(_) => None,
+            Row::Pins(_) | Row::Folder(..) => None,
         });
         let mut chosen = first.filter(|_| entered).cloned();
         let area = ScrollArea::vertical()
@@ -109,14 +114,20 @@ impl Sidebar {
             for index in shown {
                 let row = &self.rows[index];
                 let path = match row {
-                    Row::Pins => {
-                        show_heading(ui, "ピン留め", None);
+                    Row::Pins(collapsed) => {
+                        if show_heading(ui, "ピン留め", None, *collapsed).clicked() {
+                            history.toggle_collapsed(PINS);
+                        }
                         continue;
                     }
-                    Row::Folder(path) => {
+                    Row::Folder(path, collapsed) => {
                         let parent = Path::new(path).parent().and_then(Path::to_str);
-                        let response = show_heading(ui, name(path), parent.map(name));
+                        let response = show_heading(ui, name(path), parent.map(name), *collapsed);
                         show_note(&response, path);
+                        // 絞り込みの間はいつも広げて出すので、たたまない。
+                        if response.clicked() && self.filter.is_empty() {
+                            history.toggle_collapsed(path);
+                        }
                         continue;
                     }
                     Row::Pin(path) | Row::File(path) => path,
@@ -141,7 +152,9 @@ impl Sidebar {
             .hint_text("絞り込み")
             .font(FontId::proportional(FONT))
             .align(egui::Align2::LEFT_CENTER);
-        let response = ui.put(rect.shrink2(Vec2::new(PADDING, 6.0)), edit);
+        let rect = rect.with_min_x(rect.min.x + TOGGLE_WIDTH);
+        let rect = rect.with_max_x(rect.max.x - PADDING);
+        let response = ui.put(rect.shrink2(Vec2::new(0.0, 6.0)), edit);
         let (enter, escape) = ui.input(|input| {
             let pressed = |key| input.key_pressed(key);
             (pressed(egui::Key::Enter), pressed(egui::Key::Escape))
@@ -175,14 +188,22 @@ fn rows(history: &History, filter: &str) -> Vec<Row> {
         });
         folders[index].1.push(file);
     }
+    // 絞り込みで見つかったものは、たたんだフォルダの中でも出す。
+    let collapsed = |folder| filter.is_empty() && history.is_collapsed(folder);
     let pins = pinned.into_iter().filter(|file| matches(file, &words));
     let mut rows: Vec<_> = pins.map(|file| Row::Pin(file.to_owned())).collect();
     if !rows.is_empty() {
-        rows.insert(0, Row::Pins);
+        if collapsed(PINS) {
+            rows.clear();
+        }
+        rows.insert(0, Row::Pins(collapsed(PINS)));
     }
     for (folder, files) in folders {
-        rows.push(Row::Folder(folder.to_owned()));
-        rows.extend(files.into_iter().map(|file| Row::File(file.to_owned())));
+        let collapsed = collapsed(folder);
+        rows.push(Row::Folder(folder.to_owned(), collapsed));
+        if !collapsed {
+            rows.extend(files.into_iter().map(|file| Row::File(file.to_owned())));
+        }
     }
     rows
 }
@@ -219,8 +240,13 @@ fn show_row(ui: &mut egui::Ui, left: f32, sense: Sense, job: LayoutJob) -> egui:
 }
 
 /// 見出し。`note`は横に薄く出す。`out`のような同じ名前のフォルダが並んでも見分けるため。
-fn show_heading(ui: &mut egui::Ui, text: &str, note: Option<&str>) -> egui::Response {
-    let visuals = ui.visuals();
+fn show_heading(
+    ui: &mut egui::Ui,
+    text: &str,
+    note: Option<&str>,
+    collapsed: bool,
+) -> egui::Response {
+    let visuals = ui.visuals().clone();
     let format = |size, color| egui::TextFormat::simple(FontId::proportional(size), color);
     let mut job = LayoutJob::default();
     let strong = format(FOLDER_FONT, visuals.strong_text_color());
@@ -229,7 +255,52 @@ fn show_heading(ui: &mut egui::Ui, text: &str, note: Option<&str>) -> egui::Resp
         let weak = format(FOLDER_FONT - 1.0, visuals.weak_text_color());
         job.append(note, 8.0, weak);
     }
-    show_row(ui, PADDING, Sense::hover(), job)
+    let background = ui.painter().add(egui::Shape::Noop);
+    let response = show_row(ui, PADDING + ARROW, Sense::click(), job);
+    if response.hovered() {
+        let fill = visuals.widgets.noninteractive.bg_stroke.color;
+        let shape = egui::Shape::rect_filled(response.rect, 0.0, fill);
+        ui.painter().set(background, shape);
+    }
+    let center = response.rect.left_center() + Vec2::new(PADDING + 3.0, 0.0);
+    // 右向きの山形。広げているときは下に向ける。
+    let arrow = [(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)];
+    let arrow = arrow.map(|(x, y)| {
+        let (x, y) = if collapsed { (x, y) } else { (y, x) };
+        center + Vec2::new(x, y)
+    });
+    let stroke = egui::Stroke::new(1.0, visuals.text_color());
+    ui.painter().line(arrow.to_vec(), stroke);
+    response
+}
+
+/// サイドバーを開閉するボタン。クリックされたら`true`。
+pub fn show_toggle(ui: &mut egui::Ui, rect: Rect, shown: bool) -> bool {
+    let id = egui::Id::unique("sidebar toggle");
+    let response = ui.interact(rect, id, Sense::click());
+    let visuals = ui.visuals();
+    if response.hovered() {
+        let fill = visuals.widgets.noninteractive.bg_stroke.color;
+        ui.painter().rect_filled(rect.shrink(4.0), 4.0, fill);
+    }
+    let color = visuals.text_color();
+    let frame = Rect::from_center_size(rect.center(), Vec2::new(15.0, 12.0));
+    let stroke = egui::Stroke::new(1.0, color);
+    ui.painter()
+        .rect_stroke(frame, 2.0, stroke, egui::StrokeKind::Inside);
+    let split = frame.min.x + 5.0;
+    if shown {
+        ui.painter()
+            .rect_filled(frame.with_max_x(split), 2.0, color);
+    } else {
+        ui.painter().vline(split, frame.y_range(), stroke);
+    }
+    let text = if shown {
+        "サイドバーを閉じる（Ctrl+B）"
+    } else {
+        "サイドバーを開く（Ctrl+B）"
+    };
+    response.on_hover_text(text).clicked()
 }
 
 /// PDFの行。`with_folder`なら、フォルダの名前も横に薄く出す。
@@ -258,7 +329,7 @@ fn show_file(
         let weak = egui::TextFormat::simple(font, visuals.weak_text_color());
         job.append(name(folder), 8.0, weak);
     }
-    let response = show_row(ui, PADDING + INDENT, Sense::click(), job);
+    let response = show_row(ui, PADDING + ARROW + INDENT, Sense::click(), job);
     let fill = if selected {
         Some(visuals.widgets.inactive.bg_fill)
     } else if response.hovered() || response.context_menu_opened() {
@@ -326,6 +397,10 @@ mod tests {
 
     /// 新しい順の`files`を記録し、`pins`をピン留めした一覧。
     fn list(files: &[&str], pins: &[&str], filter: &str) -> Vec<String> {
+        describe(&record(files, pins), filter)
+    }
+
+    fn record(files: &[&str], pins: &[&str]) -> History {
         let mut history = History::default();
         files
             .iter()
@@ -333,13 +408,19 @@ mod tests {
             .for_each(|f| history.opened(Path::new(f)));
         pins.iter()
             .for_each(|f| history.set_pinned(Path::new(f), true));
+        history
+    }
+
+    /// たたんだ見出しには`+`を付ける。
+    fn describe(history: &History, filter: &str) -> Vec<String> {
+        let mark = |collapsed| if collapsed { "+" } else { "" };
         let text = |row: Row| match row {
-            Row::Pins => "[ピン留め]".to_owned(),
+            Row::Pins(collapsed) => format!("[ピン留め]{}", mark(collapsed)),
             Row::Pin(path) => format!("*{path}"),
-            Row::Folder(path) => format!("[{path}]"),
+            Row::Folder(path, collapsed) => format!("[{path}]{}", mark(collapsed)),
             Row::File(path) => path,
         };
-        rows(&history, filter).into_iter().map(text).collect()
+        rows(history, filter).into_iter().map(text).collect()
     }
 
     const FILES: [&str; 5] = [
@@ -380,6 +461,25 @@ mod tests {
             r"c:\B\1.pdf",
         ];
         assert_eq!(list(&FILES, &[r"D:\3.pdf", r"C:\b\2.pdf"], ""), expected);
+    }
+
+    #[test]
+    fn たたんだフォルダの中は絞り込んだときだけ出る() {
+        let mut history = record(&FILES, &[r"D:\3.pdf"]);
+        history.toggle_collapsed(r"c:\B");
+        history.toggle_collapsed(PINS);
+        let expected = [
+            "[ピン留め]+",
+            r"[C:\b]+",
+            r"[C:\a]",
+            r"C:\a\1.pdf",
+            r"C:\a\0.pdf",
+        ];
+        assert_eq!(describe(&history, ""), expected);
+        assert_eq!(describe(&history, "2"), [r"[C:\b]", r"C:\b\2.pdf"]);
+        assert_eq!(describe(&history, "3"), ["[ピン留め]", r"*D:\3.pdf"]);
+        history.toggle_collapsed(r"C:\b");
+        assert_eq!(describe(&history, "").len(), 7);
     }
 
     #[test]

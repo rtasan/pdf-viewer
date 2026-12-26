@@ -16,7 +16,7 @@ use crate::{
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::PageSize,
     renderer::{DocId, Event, Job, Renderer},
-    sidebar::Sidebar,
+    sidebar::{FILTER_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
 };
 
@@ -291,10 +291,16 @@ impl Workspace {
         self.focus_clicked(ui, &groups);
         let mut actions = Vec::new();
         let mut places = Vec::new();
+        let sidebar = self.history.sidebar().shown;
         for (group, rect) in &groups {
             let rect = rect.intersect(whole);
             let split = (rect.min.y + TAB_HEIGHT).min(rect.max.y);
-            let bar = rect.with_max_y(split);
+            let mut bar = rect.with_max_y(split);
+            if !sidebar && rect.min == whole.min {
+                // サイドバーを開くボタンの分を空ける。
+                ui.painter().rect_filled(bar, 0.0, bar_color(ui.visuals()));
+                bar.min.x = (bar.min.x + TOGGLE_WIDTH).min(bar.max.x);
+            }
             let tabs = self.show_bar(ui, *group, bar, &mut actions);
             places.push(Place {
                 group: *group,
@@ -302,6 +308,12 @@ impl Workspace {
                 body: rect.with_min_y(split),
                 tabs,
             });
+        }
+        let height = if sidebar { FILTER_HEIGHT } else { TAB_HEIGHT };
+        let button = Vec2::new(TOGGLE_WIDTH, height);
+        let button = Rect::from_min_size(ui.max_rect().min, button);
+        if show_toggle(ui, button, sidebar) {
+            self.toggle_sidebar();
         }
         self.show_bodies(ui, &places);
         for (index, sash) in sashes.iter().enumerate() {
@@ -784,7 +796,6 @@ fn target(pointer: Pos2, places: &[Place]) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sidebar::FILTER_HEIGHT;
 
     const SCREEN: Vec2 = Vec2::new(1000.0, 600.0);
 
@@ -1150,12 +1161,13 @@ mod tests {
         screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
         assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
         screen.key(Key::B);
-        // 1行目はフォルダ、2行目がファイル。
-        screen.click(
-            Pos2::new(60.0, FILTER_HEIGHT + 12.0),
-            egui::PointerButton::Primary,
-        );
+        // 1行目はフォルダ、2行目がファイル。フォルダをたたむと、下の行はなくなる。
+        let folder = Pos2::new(60.0, FILTER_HEIGHT + 12.0);
+        let file = Pos2::new(60.0, FILTER_HEIGHT + 36.0);
+        screen.click(folder, egui::PointerButton::Primary);
+        screen.click(file, egui::PointerButton::Primary);
         assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
+        screen.click(folder, egui::PointerButton::Primary);
         screen.click(
             Pos2::new(60.0, FILTER_HEIGHT + 36.0),
             egui::PointerButton::Primary,
@@ -1198,6 +1210,21 @@ mod tests {
         write(&mut screen, "検定");
         press(&mut screen, Key::Enter);
         assert_eq!(screen.names(), ["a.pdf 回帰.pdf *検定.pdf"]);
+    }
+
+    #[test]
+    fn 左上のボタンでサイドバーを開閉できる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let button = Pos2::new(15.0, 15.0);
+        assert!(!screen.workspace.history.sidebar().shown);
+        // ボタンとタブは重ならない。
+        assert!(screen.tab("a.pdf").x > TOGGLE_WIDTH);
+        for shown in [true, false] {
+            screen.click(button, egui::PointerButton::Primary);
+            assert_eq!(screen.workspace.history.sidebar().shown, shown);
+            screen.frame(Vec::new(), Modifiers::NONE);
+        }
+        assert_eq!(screen.names(), ["*a.pdf"]);
     }
 
     #[test]
