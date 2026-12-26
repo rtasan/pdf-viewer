@@ -27,6 +27,8 @@ use crate::{
 
 /// 1フレームで送る量を小さくするため、ページをこの高さの横帯に切る。
 const STRIP_HEIGHT: usize = 256;
+/// 頼まれることがなくなってから、開いたままのページを閉じるまでの時間。
+const REST: Duration = Duration::from_secs(5);
 
 pub type DocId = u64;
 
@@ -308,6 +310,7 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
     let (inbox, changed) = &**inbox;
     let mut entries: HashMap<DocId, Entry> = HashMap::new();
     let mut checked = Instant::now();
+    let mut used = Instant::now();
     loop {
         if checked.elapsed() >= watch::INTERVAL {
             for event in reload(&mut entries) {
@@ -326,6 +329,12 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                 .expect("画面側が異常終了した");
             inbox.take()
         };
+        if work.is_some() {
+            used = Instant::now();
+        } else if used.elapsed() >= REST {
+            let documents = entries.values().filter_map(|e| e.document.as_ref());
+            documents.for_each(Document::rest);
+        }
         let open = |doc| entries.get(&doc).and_then(|e| e.document.as_ref());
         let event = match work {
             Some(Work::Command(Command::Open(doc, path))) => {
