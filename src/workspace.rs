@@ -13,11 +13,11 @@ use eframe::egui::{
 
 use crate::{
     history::{History, Spot, Tab},
+    outline::Outline,
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::PageSize,
     renderer::{Ask, DocId, Event, Job, Renderer},
-    sidebar::{FILTER_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
-    target::Destination,
+    sidebar::{Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
     web,
 };
@@ -46,6 +46,10 @@ struct Document {
     sizes: Option<Result<Arc<[PageSize]>, String>>,
     /// 最後に記録した場所。
     place: Option<Spot>,
+    /// 目次。サイドバーに出すときに読む。
+    outline: Option<Outline>,
+    /// 目次を頼んだか。読み直したら、もう一度頼む。
+    outlining: bool,
 }
 
 enum Action {
@@ -153,11 +157,34 @@ impl Workspace {
         let line = Rect::from_x_y_ranges(split..=split + SASH, whole.y_range());
 
         let rect = whole.with_max_x(split);
-        let open = self.active().map(|tab| self.viewers[&tab].doc);
-        let open = open.map(|doc| self.documents[&doc].path.as_path());
-        if let Some(path) = self.sidebar.show(ui, rect, &mut self.history, open) {
-            self.open(Path::new(&path));
+        let active = self.active();
+        let open = active.and_then(|tab| {
+            let viewer = &self.viewers[&tab];
+            let document = self.documents.get_mut(&viewer.doc)?;
+            let ready = matches!(document.sizes, Some(Ok(_)));
+            if state.outline && ready && !std::mem::replace(&mut document.outlining, true) {
+                self.renderer.ask(viewer.doc, tab, Ask::Outline);
+            }
+            Some(Open {
+                path: &document.path,
+                outline: document.outline.as_mut(),
+                place: viewer.reading(),
+            })
+        });
+        let chosen = self.sidebar.show(ui, rect, &mut self.history, open);
+        match (chosen, active) {
+            (Some(Chosen::File(path)), _) => self.open(Path::new(&path)),
+            (Some(Chosen::Heading(index, true)), Some(tab)) => {
+                self.refer(tab, Ask::Heading(index));
+            }
+            (Some(Chosen::Heading(index, false)), Some(tab)) => {
+                let doc = self.viewers[&tab].doc;
+                self.renderer.ask(doc, tab, Ask::Heading(index));
+            }
+            _ => {}
         }
+        // 目次に切り替えていることがあるので、読み直す。
+        state = self.history.sidebar();
         let response = show_sash(ui, "sidebar sash", line, false);
         if response.dragged()
             && let Some(pointer) = response.interact_pointer_pos()
@@ -226,6 +253,8 @@ impl Workspace {
             loading: false,
             sizes: None,
             place: None,
+            outline: None,
+            outlining: false,
         };
         self.documents.insert(doc, document);
         doc
@@ -263,7 +292,7 @@ impl Workspace {
     }
 
     /// `from`の参照先を、横の参照用区画に出す。使っている区画は変えない。
-    fn refer(&mut self, from: TabId, to: Destination) {
+    fn refer(&mut self, from: TabId, to: Ask) {
         let Some(source) = self.panes.group_of(from) else {
             return;
         };
@@ -292,7 +321,7 @@ impl Workspace {
         self.reference = Some(tab);
         self.reveal = Some(tab);
         self.panes.focus(source);
-        self.renderer.ask(doc, tab, Ask::Spotlight(to));
+        self.renderer.ask(doc, tab, to);
     }
 
     /// 表のタブと同じPDFの同じ場所を、隣の区画にも出す。
@@ -356,8 +385,7 @@ impl Workspace {
                 tabs,
             });
         }
-        let height = if sidebar { FILTER_HEIGHT } else { TAB_HEIGHT };
-        let button = Vec2::new(TOGGLE_WIDTH, height);
+        let button = Vec2::new(TOGGLE_WIDTH, SWITCH_HEIGHT);
         let button = Rect::from_min_size(ui.max_rect().min, button);
         if show_toggle(ui, button, sidebar) {
             self.toggle_sidebar();
@@ -429,43 +457,56 @@ impl Workspace {
 
     fn receive(&mut self) {
         while let Some(event) = self.renderer.try_next() {
-            match event {
-                Event::Opened { doc, sizes } => {
-                    let sizes = sizes.map(Arc::from);
-                    for viewer in self.viewers.values_mut().filter(|v| v.doc == doc) {
-                        viewer.opened(sizes.clone());
+            self.handle(event);
+        }
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Opened { doc, sizes } => {
+                let sizes = sizes.map(Arc::from);
+                for viewer in self.viewers.values_mut().filter(|v| v.doc == doc) {
+                    viewer.opened(sizes.clone());
+                }
+                if let Some(document) = self.documents.get_mut(&doc) {
+                    if sizes.is_ok() && std::mem::take(&mut document.opening) {
+                        self.history.opened(&document.path);
                     }
-                    if let Some(document) = self.documents.get_mut(&doc) {
-                        if sizes.is_ok() && std::mem::take(&mut document.opening) {
-                            self.history.opened(&document.path);
-                        }
-                        document.sizes = Some(sizes);
+                    document.sizes = Some(sizes);
+                    document.outlining = false;
+                }
+            }
+            Event::Rendered { job, strips } => {
+                if let Some(viewer) = self.viewers.get_mut(&job.tab) {
+                    viewer.rendered(job, strips);
+                }
+            }
+            Event::Links { tab, page, links } => {
+                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                    viewer.linked(page, links);
+                }
+            }
+            Event::Text { tab, page, text } => {
+                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                    viewer.read(page, text);
+                }
+            }
+            Event::Read { tab, page, text } => {
+                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                    viewer.read_plain(page, text);
+                }
+            }
+            Event::Outline { doc, headings } => {
+                if let Some(document) = self.documents.get_mut(&doc) {
+                    match &mut document.outline {
+                        Some(outline) => outline.replace(headings),
+                        outline => *outline = Some(Outline::new(headings)),
                     }
                 }
-                Event::Rendered { job, strips } => {
-                    if let Some(viewer) = self.viewers.get_mut(&job.tab) {
-                        viewer.rendered(job, strips);
-                    }
-                }
-                Event::Links { tab, page, links } => {
-                    if let Some(viewer) = self.viewers.get_mut(&tab) {
-                        viewer.linked(page, links);
-                    }
-                }
-                Event::Text { tab, page, text } => {
-                    if let Some(viewer) = self.viewers.get_mut(&tab) {
-                        viewer.read(page, text);
-                    }
-                }
-                Event::Read { tab, page, text } => {
-                    if let Some(viewer) = self.viewers.get_mut(&tab) {
-                        viewer.read_plain(page, text);
-                    }
-                }
-                Event::Found { tab, spotlight } => {
-                    if let Some(viewer) = self.viewers.get_mut(&tab) {
-                        viewer.found(spotlight);
-                    }
+            }
+            Event::Found { tab, spotlight } => {
+                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                    viewer.found(spotlight);
                 }
             }
         }
@@ -704,7 +745,7 @@ impl Workspace {
                         self.renderer.read(viewer.doc, viewer.tab, pages);
                     }
                     if let Some(to) = viewer.aside.take() {
-                        aside = Some((viewer.tab, to));
+                        aside = Some((viewer.tab, Ask::Spotlight(to)));
                     }
                     if let Some(text) = viewer.copied.take() {
                         ui.ctx().copy_text(text);
@@ -939,7 +980,11 @@ fn target(pointer: Pos2, places: &[Place]) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::target::{Area, Link, Spotlight};
+    use crate::{
+        outline::Heading,
+        sidebar::LIST_TOP,
+        target::{Area, Destination, Link, Spotlight},
+    };
 
     const SCREEN: Vec2 = Vec2::new(1000.0, 600.0);
 
@@ -1306,14 +1351,14 @@ mod tests {
         assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
         screen.key(Key::B);
         // 1行目はフォルダ、2行目がファイル。フォルダをたたむと、下の行はなくなる。
-        let folder = Pos2::new(60.0, FILTER_HEIGHT + 12.0);
-        let file = Pos2::new(60.0, FILTER_HEIGHT + 36.0);
+        let folder = Pos2::new(60.0, LIST_TOP + 12.0);
+        let file = Pos2::new(60.0, LIST_TOP + 36.0);
         screen.click(folder, egui::PointerButton::Primary);
         screen.click(file, egui::PointerButton::Primary);
         assert_eq!(screen.names(), ["*a.pdf b.pdf", "*b.pdf"]);
         screen.click(folder, egui::PointerButton::Primary);
         screen.click(
-            Pos2::new(60.0, FILTER_HEIGHT + 36.0),
+            Pos2::new(60.0, LIST_TOP + 36.0),
             egui::PointerButton::Primary,
         );
         assert_eq!(screen.names(), ["a.pdf *old.pdf b.pdf", "*b.pdf"]);
@@ -1329,7 +1374,7 @@ mod tests {
             screen.workspace.history.opened(&path);
         }
         screen.key(Key::B);
-        let filter = Pos2::new(100.0, FILTER_HEIGHT / 2.0);
+        let filter = Pos2::new(100.0, (SWITCH_HEIGHT + LIST_TOP) / 2.0);
         let press = |screen: &mut Screen, key| {
             let event = egui::Event::Key {
                 key,
@@ -1348,7 +1393,7 @@ mod tests {
         write(&mut screen, "検定");
         press(&mut screen, Key::Escape);
         // 消えた後は、新しい順の先頭に戻る。
-        let first = Pos2::new(60.0, FILTER_HEIGHT + 36.0);
+        let first = Pos2::new(60.0, LIST_TOP + 36.0);
         screen.click(first, egui::PointerButton::Primary);
         assert_eq!(screen.names(), ["a.pdf *回帰.pdf"]);
         write(&mut screen, "検定");
@@ -1542,6 +1587,95 @@ mod tests {
         screen.frame(Vec::new(), Modifiers::NONE);
     }
 
+    /// サイドバーに目次を出し、`titles`を答える。
+    fn show_outline(screen: &mut Screen, titles: &[&str]) {
+        screen.load();
+        screen.key(Key::B);
+        let switch = screen
+            .ctx
+            .read_response(Id::unique(("sidebar switch", true)));
+        let switch = switch.expect("切り替えが出ている").rect.center();
+        screen.workspace.renderer.asked();
+        screen.click(switch, egui::PointerButton::Primary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        answer_outline(screen, titles);
+        screen.frame(Vec::new(), Modifiers::NONE);
+    }
+
+    /// 目次を1回だけ頼まれたことを確かめて、答える。
+    fn answer_outline(screen: &mut Screen, titles: &[&str]) {
+        let asked = screen.workspace.renderer.asked();
+        let asked = asked.iter().filter(|(_, ask)| *ask == Ask::Outline);
+        assert_eq!(asked.count(), 1);
+        let headings = titles.iter().enumerate().map(|(index, title)| Heading {
+            title: (*title).to_owned(),
+            level: 0,
+            place: Some((index, 0.0)),
+        });
+        let headings = headings.collect();
+        let tab = screen.workspace.active().unwrap();
+        let doc = screen.workspace.viewers[&tab].doc;
+        screen.workspace.handle(Event::Outline { doc, headings });
+    }
+
+    /// 目次の`row`行目。
+    fn heading(row: usize) -> Pos2 {
+        Pos2::new(100.0, LIST_TOP + 12.0 + 24.0 * row as f32)
+    }
+
+    #[test]
+    fn 目次の見出しをクリックすると飛びctrlなら横に出す() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        show_outline(&mut screen, &["はじめに", "方法"]);
+        let body = screen.workspace.active().unwrap();
+        screen.click(heading(1), egui::PointerButton::Primary);
+        let jumps = |screen: &Screen| {
+            let asked = screen.workspace.renderer.asked().into_iter();
+            let jump = |(_, ask): &(TabId, Ask)| matches!(ask, Ask::Heading(_));
+            asked.filter(jump).collect::<Vec<_>>()
+        };
+        assert_eq!(jumps(&screen), [(body, Ask::Heading(1))]);
+
+        let ctrl = Modifiers::COMMAND;
+        screen.button(heading(0), egui::PointerButton::Primary, true, ctrl);
+        screen.button(heading(0), egui::PointerButton::Primary, false, ctrl);
+        let reference = screen.workspace.reference.unwrap();
+        assert_eq!(jumps(&screen), [(reference, Ask::Heading(0))]);
+        assert_eq!(screen.workspace.active(), Some(body));
+    }
+
+    #[test]
+    fn 目次は使っている区画のpdfのもので読み直すと新しくする() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        show_outline(&mut screen, &["bの見出し"]);
+        let titles = |screen: &Screen| {
+            let documents = screen.workspace.documents.values();
+            let outlines = documents.filter_map(|own| own.outline.as_ref());
+            let titles = outlines.flat_map(Outline::titles);
+            let mut titles: Vec<_> = titles.map(str::to_owned).collect();
+            titles.sort();
+            titles
+        };
+        assert_eq!(titles(&screen), ["bの見出し"]);
+        // 別のタブに移ると、そのPDFの目次を読む。戻ったときは読み直さない。
+        screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
+        screen.load();
+        answer_outline(&mut screen, &["aの見出し"]);
+        screen.click(screen.tab("b.pdf"), egui::PointerButton::Primary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let asked = screen.workspace.renderer.asked();
+        assert!(!asked.iter().any(|(_, ask)| *ask == Ask::Outline));
+
+        // 読み直しても、新しい目次が届くまでは前のものを出しておく。
+        let doc = screen.workspace.viewers[&screen.id("b.pdf")].doc;
+        let sizes = Ok(vec![A4; 10]);
+        screen.workspace.handle(Event::Opened { doc, sizes });
+        screen.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(titles(&screen), ["aの見出し", "bの見出し"]);
+        answer_outline(&mut screen, &["bの新しい見出し"]);
+        assert_eq!(titles(&screen), ["aの見出し", "bの新しい見出し"]);
+    }
+
     #[test]
     fn 検索の欄は使っている区画に出てescで先に閉じる() {
         let mut screen = Screen::new(&["a.pdf"]);
@@ -1648,7 +1782,7 @@ mod tests {
         refer(&mut screen, "a.pdf", 200.0);
         screen.workspace.toggle_sidebar();
         screen.frame(Vec::new(), Modifiers::NONE);
-        let filter = Pos2::new(120.0, FILTER_HEIGHT / 2.0);
+        let filter = Pos2::new(120.0, (SWITCH_HEIGHT + LIST_TOP) / 2.0);
         screen.click(filter, egui::PointerButton::Primary);
         screen.frame(vec![egui::Event::Text("x".to_owned())], Modifiers::NONE);
         escape(&mut screen);

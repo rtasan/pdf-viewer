@@ -16,6 +16,7 @@ use eframe::egui::{ColorImage, Context};
 
 use crate::{
     layout::{Region, Span, page_height},
+    outline::Heading,
     panes::TabId,
     pdfium::{Document, PageSize, Raster},
     target::{Destination, Link, Spotlight},
@@ -75,6 +76,10 @@ pub enum Event {
         page: usize,
         text: String,
     },
+    Outline {
+        doc: DocId,
+        headings: Vec<Heading>,
+    },
     /// 飛び先の範囲。
     Found {
         tab: TabId,
@@ -91,6 +96,10 @@ pub enum Ask {
     Text(usize),
     /// 飛び先で光らせる範囲。
     Spotlight(Destination),
+    /// 目次。
+    Outline,
+    /// 目次の見出しで光らせる範囲。
+    Heading(usize),
 }
 
 #[derive(Debug)]
@@ -198,6 +207,17 @@ impl Renderer {
         let (inbox, changed) = &*self.inbox;
         change(&mut inbox.lock().expect("描画スレッドが異常終了した"));
         changed.notify_one();
+    }
+
+    /// 描くこと以外で頼まれたもの。取り出したら空にする。
+    #[cfg(test)]
+    pub fn asked(&self) -> Vec<(TabId, Ask)> {
+        let commands = std::mem::take(&mut self.inbox.0.lock().unwrap().commands);
+        let ask = |command| match command {
+            Command::Ask(_, tab, ask) => Some((tab, ask)),
+            _ => None,
+        };
+        commands.into_iter().filter_map(ask).collect()
     }
 
     #[cfg(test)]
@@ -312,7 +332,7 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                 None
             }
             Some(Work::Command(Command::Ask(doc, tab, ask))) => {
-                open(doc).and_then(|document| answer(document, tab, ask))
+                open(doc).and_then(|document| answer(document, doc, tab, ask))
             }
             // 読み直してページが減ると、なくなったページの依頼が残っていることがある。
             Some(Work::Draw(job)) => open(job.doc)
@@ -337,7 +357,7 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
     }
 }
 
-fn answer(document: &Document, tab: TabId, ask: Ask) -> Option<Event> {
+fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event> {
     match ask {
         Ask::Links(page) => {
             let links = document.links(page);
@@ -349,6 +369,14 @@ fn answer(document: &Document, tab: TabId, ask: Ask) -> Option<Event> {
         }
         Ask::Spotlight(to) => {
             let spotlight = document.spotlight(to)?;
+            Some(Event::Found { tab, spotlight })
+        }
+        Ask::Outline => {
+            let headings = document.outline();
+            Some(Event::Outline { doc, headings })
+        }
+        Ask::Heading(index) => {
+            let spotlight = document.spotlight(document.heading(index)?)?;
             Some(Event::Found { tab, spotlight })
         }
     }

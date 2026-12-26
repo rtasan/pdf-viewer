@@ -14,7 +14,7 @@ use eframe::egui::{
 
 use crate::{
     history::Spot,
-    layout::{Layout, Region, Span, page_height},
+    layout::{Anchor, Layout, Region, Span, page_height},
     panes::TabId,
     pdfium::PageSize,
     renderer::{Ask, DocId, Job},
@@ -229,6 +229,8 @@ pub struct Viewer {
     last_query: String,
     /// 検索のために、描画スレッドに文章を読んでほしいページ。空なら、前に頼んだ分を取り消す。
     pub reads: Option<Vec<usize>>,
+    /// 今読んでいる場所。
+    reading: Option<Anchor>,
     /// 前のフレームで位置が変わらなかったか。動いている間はリンクを読まない。
     still: bool,
     /// 描画スレッドに読んでほしいもの。
@@ -281,6 +283,7 @@ impl Viewer {
             search: None,
             last_query: String::new(),
             reads: None,
+            reading: None,
             still: false,
             asks: Vec::new(),
             url: None,
@@ -328,6 +331,7 @@ impl Viewer {
             search: None,
             last_query: String::new(),
             reads: None,
+            reading: None,
             still: false,
             asks: Vec::new(),
             url: None,
@@ -516,11 +520,18 @@ impl Viewer {
 
     /// 見えている範囲の上端の、ページと、その中の高さ（ポイント）。
     fn top(&self) -> (usize, f32) {
-        let top = self.place.map(|place| place.top);
-        top.filter(|top| top.page < self.sizes.len())
-            .map_or((0, 0.0), |top| {
-                (top.page, top.part * self.sizes[top.page].height)
-            })
+        self.place
+            .map_or((0, 0.0), |place| self.place_in(place.top))
+    }
+
+    fn place_in(&self, anchor: Anchor) -> (usize, f32) {
+        let size = self.sizes.get(anchor.page);
+        size.map_or((0, 0.0), |size| (anchor.page, anchor.part * size.height))
+    }
+
+    /// 今読んでいるページと、その中の高さ（ポイント）。飛び先を出す高さより、少し下とみなす。
+    pub fn reading(&self) -> (usize, f32) {
+        self.reading.map_or((0, 0.0), |own| self.place_in(own))
     }
 
     pub fn is_searching(&self) -> bool {
@@ -1068,6 +1079,8 @@ impl Viewer {
             left: (offset.x * scale - left) / self.layout.width as f32,
             width: self.page_width,
         });
+        let below = offset.y + self.pane.y * (JUMP_PART + 0.05);
+        self.reading = Some(self.layout.anchor(below * scale));
 
         let view = output.inner;
         let visible = self.layout.visible(view.y.start..view.y.end);

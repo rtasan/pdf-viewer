@@ -12,6 +12,7 @@ use libloading::Library;
 
 use crate::{
     layout::Region,
+    outline::Heading,
     target::{Area, Destination, Link, Spotlight, Target, estimate},
     text::{Glyph, PageText},
 };
@@ -28,6 +29,9 @@ pub struct Raster {
 }
 
 type Handle = *mut c_void;
+
+/// 文書の中へ飛ぶアクション。
+const GOTO: u32 = 1;
 
 #[repr(C)]
 #[derive(Default)]
@@ -85,6 +89,11 @@ struct Api {
     action_type: unsafe extern "C" fn(Handle) -> u32,
     action_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
     action_url: unsafe extern "C" fn(Handle, Handle, *mut c_void, u32) -> u32,
+    first_bookmark: unsafe extern "C" fn(Handle, Handle) -> Handle,
+    next_bookmark: unsafe extern "C" fn(Handle, Handle) -> Handle,
+    bookmark_title: unsafe extern "C" fn(Handle, *mut c_void, u32) -> u32,
+    bookmark_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
+    bookmark_action: unsafe extern "C" fn(Handle) -> Handle,
     dest_page: unsafe extern "C" fn(Handle, Handle) -> c_int,
     dest_view: unsafe extern "C" fn(Handle, *mut u32, *mut f32) -> u32,
     dest_location: unsafe extern "C" fn(
@@ -156,6 +165,11 @@ impl Document {
                 action_type: symbol!(b"FPDFAction_GetType\0"),
                 action_dest: symbol!(b"FPDFAction_GetDest\0"),
                 action_url: symbol!(b"FPDFAction_GetURIPath\0"),
+                first_bookmark: symbol!(b"FPDFBookmark_GetFirstChild\0"),
+                next_bookmark: symbol!(b"FPDFBookmark_GetNextSibling\0"),
+                bookmark_title: symbol!(b"FPDFBookmark_GetTitle\0"),
+                bookmark_dest: symbol!(b"FPDFBookmark_GetDest\0"),
+                bookmark_action: symbol!(b"FPDFBookmark_GetAction\0"),
                 dest_page: symbol!(b"FPDFDest_GetDestPageIndex\0"),
                 dest_view: symbol!(b"FPDFDest_GetView\0"),
                 dest_location: symbol!(b"FPDFDest_GetLocationInPage\0"),
@@ -418,8 +432,80 @@ impl Document {
         links
     }
 
+    /// 目次の見出し。ページを読み込まずに済ませるので、位置はおおよその値になる。
+    pub fn outline(&self) -> Vec<Heading> {
+        let heading = |(bookmark, level)| unsafe {
+            let place = self.bookmark_dest(bookmark).and_then(|dest| {
+                let page = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
+                let height = self.sizes.get(page)?.height;
+                let y = self.point(dest).1.map_or(0.0, |y| height - y);
+                Some((page, y.clamp(0.0, height)))
+            });
+            Heading {
+                title: self.title(bookmark),
+                level,
+                place,
+            }
+        };
+        self.bookmarks().into_iter().map(heading).collect()
+    }
+
+    /// `outline`の`index`番目の見出しの、正確な位置。
+    pub fn heading(&self, index: usize) -> Option<Destination> {
+        let (bookmark, _) = *self.bookmarks().get(index)?;
+        unsafe { self.destination(self.bookmark_dest(bookmark)?) }
+    }
+
+    /// 目次の見出しと階層を、上から順に並べる。
+    fn bookmarks(&self) -> Vec<(Handle, usize)> {
+        /// 壊れたPDFで終わらなくなるのを防ぐ。
+        const MOST: usize = 20_000;
+        const DEEPEST: usize = 32;
+        let mut found = Vec::new();
+        let first = |parent| unsafe { (self.api.first_bookmark)(self.handle, parent) };
+        // 各階層で、次に見る見出し。
+        let mut nexts = vec![first(ptr::null_mut())];
+        while let Some(next) = nexts.last_mut() {
+            let bookmark = *next;
+            if bookmark.is_null() || found.len() >= MOST {
+                nexts.pop();
+                continue;
+            }
+            *next = unsafe { (self.api.next_bookmark)(self.handle, bookmark) };
+            found.push((bookmark, nexts.len() - 1));
+            if nexts.len() < DEEPEST {
+                nexts.push(first(bookmark));
+            }
+        }
+        found
+    }
+
+    unsafe fn bookmark_dest(&self, bookmark: Handle) -> Option<Handle> {
+        unsafe {
+            let mut dest = (self.api.bookmark_dest)(self.handle, bookmark);
+            let action = (self.api.bookmark_action)(bookmark);
+            if dest.is_null() && !action.is_null() && (self.api.action_type)(action) == GOTO {
+                dest = (self.api.action_dest)(self.handle, action);
+            }
+            (!dest.is_null()).then_some(dest)
+        }
+    }
+
+    unsafe fn title(&self, bookmark: Handle) -> String {
+        unsafe {
+            let read = self.api.bookmark_title;
+            let length = read(bookmark, ptr::null_mut(), 0) as usize;
+            let mut units = vec![0_u16; length.div_ceil(2)];
+            read(bookmark, units.as_mut_ptr().cast(), length as u32);
+            // 最後の0と、改行などを除く。
+            let title = String::from_utf16_lossy(&units);
+            let words = title.split(|c: char| c.is_control() || c.is_whitespace());
+            let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+            words.join(" ")
+        }
+    }
+
     unsafe fn target(&self, link: Handle) -> Option<Target> {
-        const GOTO: u32 = 1;
         const URI: u32 = 3;
         unsafe {
             let mut dest = (self.api.link_dest)(self.handle, link);
@@ -451,14 +537,27 @@ impl Document {
     }
 
     unsafe fn destination(&self, dest: Handle) -> Option<Destination> {
+        unsafe {
+            let index = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
+            let page = self.page(index)?;
+            let (x, y) = self.point(dest);
+            let point = page.point(x.unwrap_or(0.0).into(), y.unwrap_or(0.0).into());
+            Some(Destination {
+                page: index,
+                x: x.map(|_| point.0.clamp(0.0, page.size.width)),
+                y: y.map(|_| point.1.clamp(0.0, page.size.height)),
+            })
+        }
+    }
+
+    /// 飛び先に書かれている横と縦の位置。PDFの座標（左下が原点）のまま返す。
+    unsafe fn point(&self, dest: Handle) -> (Option<f32>, Option<f32>) {
         const FIT_H: u32 = 3;
         const FIT_R: u32 = 5;
         const FIT_BH: u32 = 7;
         unsafe {
-            let index = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
-            let page = self.page(index)?;
             let (mut count, mut view) = (0, [0.0; 4]);
-            let (x, y) = match (self.api.dest_view)(dest, &mut count, view.as_mut_ptr()) {
+            match (self.api.dest_view)(dest, &mut count, view.as_mut_ptr()) {
                 FIT_H | FIT_BH if count > 0 => (None, Some(view[0])),
                 FIT_R => (Some(view[0]), Some(view[3])),
                 _ => {
@@ -475,13 +574,7 @@ impl Document {
                     );
                     ((has_x != 0).then_some(x), (has_y != 0).then_some(y))
                 }
-            };
-            let point = page.point(x.unwrap_or(0.0).into(), y.unwrap_or(0.0).into());
-            Some(Destination {
-                page: index,
-                x: x.map(|_| point.0.clamp(0.0, page.size.width)),
-                y: y.map(|_| point.1.clamp(0.0, page.size.height)),
-            })
+            }
         }
     }
 

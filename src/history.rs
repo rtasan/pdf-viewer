@@ -76,6 +76,8 @@ pub struct SidebarState {
     pub shown: bool,
     /// 幅（ポイント）。
     pub width: f32,
+    /// 履歴の代わりに、目次を出しているか。
+    pub outline: bool,
 }
 
 impl Default for SidebarState {
@@ -83,6 +85,7 @@ impl Default for SidebarState {
         Self {
             shown: true,
             width: 240.0,
+            outline: false,
         }
     }
 }

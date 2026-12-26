@@ -6,6 +6,7 @@ mod clipboard;
 mod fonts;
 mod history;
 mod layout;
+mod outline;
 mod pacing;
 mod panes;
 mod pdfium;
