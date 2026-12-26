@@ -98,6 +98,8 @@ const SIDE_GAP: f32 = 48.0;
 const LABEL_GAP: f32 = 8.0;
 /// 図とみなす最小の高さ。罫線や下線と区別する。
 const FIGURE_HEIGHT: f32 = 20.0;
+/// 表の行の間。表の前後の本文までは、これより広い。
+const ROW_GAP: f32 = 12.0;
 /// 文献やキャプションの最大の行数と、行の間隔の上限（行の高さに対する割合）。
 const ENTRY_LINES: usize = 12;
 const LINE_PITCH: f32 = 1.75;
@@ -170,19 +172,25 @@ impl Aim {
         lines.min_by(|a, b| self.distance(*a).total_cmp(&self.distance(*b)))
     }
 
-    /// 飛び先のすぐ下から始まる図。`line`は、飛び先が指していそうな行。
+    /// 飛び先のすぐ下から始まる図形。
+    fn start(&self, shapes: &[Area]) -> Option<Area> {
+        let below = self.y - 6.0..=self.y + FIGURE_GAP;
+        let starts = |shape: &Area| below.contains(&shape.top) && self.in_column(*shape);
+        shapes.iter().copied().find(starts)
+    }
+
+    /// `start`から始まる図。`line`は、飛び先が指していそうな行。
     fn figure(
         &self,
+        start: Area,
         line: Option<Area>,
         texts: &[Area],
         shapes: &[Area],
-        captions: &LazyCell<Vec<Area>, impl FnOnce() -> Vec<Area>>,
+        captions: &[Area],
     ) -> Option<Area> {
         // 上にあるものは、前の図や、文章の罫線。
         let own = |shape: &&Area| shape.top >= self.y - 6.0;
         let shapes: Vec<_> = shapes.iter().filter(own).copied().collect();
-        let starts = |shape: &Area| shape.top <= self.y + FIGURE_GAP && self.in_column(*shape);
-        let start = shapes.iter().copied().find(starts)?;
         let shape = grow(start, None, &shapes, captions);
         if shape.height() < FIGURE_HEIGHT {
             return None;
@@ -215,24 +223,40 @@ pub fn estimate(
     });
     let aim = Aim::new(x, y, &lines);
     let line = aim.line(&lines);
-    // 文字を読むのは時間がかかるので、近くに図があるときだけ全部の行を調べる。
-    let captions = LazyCell::new(|| {
-        let captions = lines.iter().filter(|line| is_caption(&read(**line)));
-        captions.copied().collect::<Vec<_>>()
-    });
+    // 文字を読むのは時間がかかるので、近くに図や表があるときだけ全部の行を調べる。
+    let captions_of = |kind| {
+        let own = |line: &&Area| caption_kind(&read(**line)) == Some(kind);
+        lines.iter().filter(own).copied().collect::<Vec<_>>()
+    };
+    let captions = LazyCell::new(|| captions_of(Caption::Figure));
+    let with_table = |first: Area| {
+        let caption = whole_caption(first, &lines);
+        table(caption, texts, shapes).map(|table| table.union(caption))
+    };
 
     // 図の上端を指しているなら、図とその下のキャプション。
-    if let Some(figure) = aim.figure(line, texts, shapes, &captions) {
-        let caption = captions.iter().copied().find(|line| {
-            let gap = line.top - figure.bottom;
-            (-2.0..FIGURE_GAP).contains(&gap) && line.beside(figure) > 0.0
-        });
-        let caption = caption.map(|caption| whole_caption(caption, &lines));
-        return Some(caption.map_or(figure, |caption| figure.union(caption)));
+    if let Some(start) = aim.start(shapes) {
+        let tables = captions_of(Caption::Table).into_iter();
+        let own = |table: &Area| table.union(start) == *table;
+        if let Some(table) = tables.filter_map(with_table).find(own) {
+            return Some(table);
+        }
+        if let Some(figure) = aim.figure(start, line, texts, shapes, &captions) {
+            let caption = captions.iter().copied().find(|line| {
+                let gap = line.top - figure.bottom;
+                (-2.0..FIGURE_GAP).contains(&gap) && line.beside(figure) > 0.0
+            });
+            let caption = caption.map(|caption| whole_caption(caption, &lines));
+            return Some(caption.map_or(figure, |caption| figure.union(caption)));
+        }
     }
 
     let line = line?;
-    if is_caption(&read(line)) {
+    let text = read(line);
+    if caption_kind(&text) == Some(Caption::Table) {
+        return with_table(line).or_else(|| Some(whole_caption(line, &lines)));
+    }
+    if caption_kind(&text) == Some(Caption::Figure) {
         // キャプションの上に図があれば含める。
         let above = |shape: &&Area| {
             let gap = line.top - shape.bottom;
@@ -245,6 +269,9 @@ pub fn estimate(
         let figure = figure.map(|figure| with_labels(figure, texts, &captions));
         let caption = whole_caption(line, &lines);
         return Some(figure.map_or(caption, |figure| figure.union(caption)));
+    }
+    if is_footnote(&text) {
+        return Some(footnote(line, &lines));
     }
     Some(entry(equation(line, &lines, read), &lines))
 }
@@ -266,10 +293,127 @@ fn above_only(shapes: &[Area], bottom: f32) -> Vec<Area> {
     shapes.iter().filter(above).copied().collect()
 }
 
-/// 図のキャプションの書き出しか。
-fn is_caption(text: &str) -> bool {
-    let text = text.trim_start().to_lowercase();
-    ["fig", "図"].iter().any(|start| text.starts_with(start))
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Caption {
+    Figure,
+    /// 表のほか、罫線や枠で囲んで載せる、手順やプログラム。
+    Table,
+}
+
+/// 図や表の題名の書き出しなら、その種類。「表す」などの普通の言葉と区別するため、番号まで調べる。
+fn caption_kind(text: &str) -> Option<Caption> {
+    const FIGURE: [&str; 2] = ["fig", "図"];
+    const TABLE: [&str; 6] = [
+        "tab",
+        "表",
+        "algorithm",
+        "アルゴリズム",
+        "listing",
+        "リスト",
+    ];
+    let starts = |words: &[&str]| {
+        let mut rests = words.iter().filter_map(|word| after(text, word));
+        // 「Figure」や「Tabelle」の、残りの字を飛ばす。
+        rests.any(|rest| {
+            let letters = |c: char| c.is_ascii_alphabetic();
+            is_numbered(rest) || is_numbered(rest.trim_start_matches(letters))
+        })
+    };
+    if starts(&FIGURE) {
+        Some(Caption::Figure)
+    } else {
+        starts(&TABLE).then_some(Caption::Table)
+    }
+}
+
+/// `text`が`word`で始まれば、その続き。大文字と小文字、字の間の空白の違いは気にしない。
+fn after<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    word.chars().try_fold(text, |rest, char| {
+        let rest = rest.trim_start();
+        let first = rest.chars().next()?;
+        let same = first.to_lowercase().eq([char]);
+        same.then(|| &rest[first.len_utf8()..])
+    })
+}
+
+/// 「3」「A.1」「S2」「IV」のような番号で始まるか。
+fn is_numbered(text: &str) -> bool {
+    let text = text.trim_start_matches([' ', '\u{3000}', '.']);
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_uppercase());
+    let letters = &text[..text.len() - rest.len()];
+    let digit = |text: &str| text.starts_with(char::is_numeric);
+    let roman = letters.chars().all(|c| "IVXLC".contains(c));
+    digit(rest)
+        || (letters.len() == 1 && digit(rest.trim_start_matches(['.', '-'])))
+        || (!letters.is_empty() && roman && !rest.starts_with(char::is_alphanumeric))
+}
+
+/// 脚注の記号で始まるか。
+fn is_footnote(text: &str) -> bool {
+    let text = text.trim_start();
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit() || "*†‡§¶".contains(c));
+    rest.len() < text.len() && !rest.starts_with(['.', ',', ')', ']', ':', '-'])
+}
+
+/// 題名のすぐ下か上にある、罫線や枠のある表。
+fn table(caption: Area, texts: &[Area], shapes: &[Area]) -> Option<Area> {
+    let flip = |area: Area| Area {
+        top: -area.bottom,
+        bottom: -area.top,
+        ..area
+    };
+    let flipped = |areas: &[Area]| areas.iter().copied().map(flip).collect::<Vec<_>>();
+    let below = table_below(caption, texts, shapes);
+    let above = table_below(flip(caption), &flipped(texts), &flipped(shapes)).map(flip);
+    // 続けて並んだ表では両方にあるので、近い方にする。
+    let gap = |table: &Area| -caption.overlap(*table);
+    let tables = [below, above].into_iter().flatten();
+    tables.min_by(|a, b| gap(a).total_cmp(&gap(b)))
+}
+
+fn table_below(caption: Area, texts: &[Area], shapes: &[Area]) -> Option<Area> {
+    // 題名より上から始まるものは、背景の色や、外側の枠。
+    let below = |shape: &&Area| shape.top >= caption.bottom - 2.0;
+    let shapes: Vec<_> = shapes.iter().filter(below).copied().collect();
+    let near =
+        |shape: &Area| shape.top < caption.bottom + FIGURE_GAP && shape.beside(caption) > 0.0;
+    let starts = shapes.iter().copied().filter(near);
+    let mut table = starts.min_by(|a, b| a.top.total_cmp(&b.top))?;
+    loop {
+        let own = |shape: &Area| {
+            let touches = shape.beside(table) > -2.0 && shape.overlap(table) > -2.0;
+            touches || (is_inside(*shape, table) && is_filled(table, shape.top, texts))
+        };
+        let next = shapes.iter().copied().filter(own).fold(table, Area::union);
+        if next == table {
+            break;
+        }
+        table = next;
+    }
+    (table.height() >= FIGURE_HEIGHT).then_some(table)
+}
+
+/// 左右の端が`table`からはみ出さないか。
+fn is_inside(area: Area, table: Area) -> bool {
+    area.left >= table.left - 3.0 && area.right <= table.right + 3.0
+}
+
+/// `table`の下端から`bottom`まで、大きな空きを挟まずに、表の行が続いているか。
+fn is_filled(table: Area, bottom: f32, texts: &[Area]) -> bool {
+    let between = |text: &&Area| {
+        let middle = text.top.midpoint(text.bottom);
+        (table.bottom..bottom).contains(&middle) && is_inside(**text, table)
+    };
+    let mut rows: Vec<_> = texts.iter().filter(between).copied().collect();
+    rows.sort_by(|a, b| a.top.total_cmp(&b.top));
+    let mut end = table.bottom;
+    for row in rows {
+        if row.top - end > ROW_GAP {
+            return false;
+        }
+        end = end.max(row.bottom);
+    }
+    bottom - end <= ROW_GAP
 }
 
 /// 近くにある部品を足していき、図全体の範囲にする。
@@ -440,6 +584,20 @@ fn entry(first: Area, lines: &[Area]) -> Area {
     })
 }
 
+/// 脚注の2行目からも含める。2行目からは、1行目より左から始まる。
+fn footnote(first: Area, lines: &[Area]) -> Area {
+    let outdented = first.left - 30.0..first.left - 3.0;
+    let whole = follow(first, lines, |line| {
+        outdented.contains(&line.left) && line.beside(first) > 0.0
+    });
+    // 2行目からを下げて書く書式もある。
+    if whole == first {
+        entry(first, lines)
+    } else {
+        whole
+    }
+}
+
 /// キャプションの2行目からも含める。
 fn whole_caption(first: Area, lines: &[Area]) -> Area {
     follow(first, lines, |line| {
@@ -482,16 +640,13 @@ mod tests {
         "本文".to_owned()
     }
 
-    /// `at`にある文字だけを「Figure 1」と読む。
+    /// `at`にある文字だけを`text`と読む。
+    fn only(at: Area, text: &str) -> impl Fn(Area) -> String {
+        move |area| if area == at { text } else { "本文" }.to_owned()
+    }
+
     fn caption(at: Area) -> impl Fn(Area) -> String {
-        move |area| {
-            let text = if area == at {
-                "Figure 1: 結果"
-            } else {
-                "本文"
-            };
-            text.to_owned()
-        }
+        only(at, "Figure 1: 結果")
     }
 
     #[test]
@@ -551,6 +706,109 @@ mod tests {
             area(72.0, 706.0, 200.0, 706.4),
         ];
         let found = estimate(Some(82.0), 704.0, &texts, &shapes, plain);
+        assert_eq!(found, Some(texts[0]));
+    }
+
+    /// 1行ごとに2つの値がある表の、`top`から`count`行分の文字。
+    fn rows(top: f32, count: usize) -> Vec<Area> {
+        let row = |index| {
+            let top = top + index as f32 * 12.0;
+            [
+                area(220.0, top, 270.0, top + 7.0),
+                area(400.0, top, 460.0, top + 7.0),
+            ]
+        };
+        (0..count).flat_map(row).collect()
+    }
+
+    fn rule(top: f32) -> Area {
+        area(206.0, top, 467.0, top + 1.0)
+    }
+
+    #[test]
+    fn 表は題名と本体の両方を含める() {
+        let title = area(264.0, 135.0, 407.0, 145.0);
+        let body = area(72.0, 240.0, 520.0, 250.0);
+        let mut texts = vec![title];
+        texts.extend(rows(151.0, 1));
+        texts.extend(rows(168.0, 4));
+        // 本文を挟んだ下に、同じ幅の別の表がある。
+        texts.push(body);
+        texts.extend(rows(280.0, 2));
+        let shapes = [146.0, 163.0, 216.0, 275.0, 305.0].map(rule);
+        let read = only(title, "Table 23: Aligning the S column.");
+        let whole = Some(area(206.0, 135.0, 467.0, 217.0));
+        let found = estimate(Some(144.0), 120.0, &texts, &shapes, &read);
+        assert_eq!(found, whole);
+        // 飛び先が、題名と罫線の間にあるとき。
+        let found = estimate(Some(206.0), 144.0, &texts, &shapes, &read);
+        assert_eq!(found, whole);
+        // 罫線がなければ、題名だけ。
+        let found = estimate(Some(144.0), 120.0, &texts, &[], &read);
+        assert_eq!(found, Some(title));
+    }
+
+    #[test]
+    fn 題名が下にある表は上の本体を含める() {
+        let title = area(264.0, 180.0, 407.0, 190.0);
+        let mut texts = vec![area(72.0, 80.0, 520.0, 90.0)];
+        texts.extend(rows(111.0, 5));
+        texts.push(title);
+        let shapes = [106.0, 121.0, 172.0].map(rule);
+        let read = only(title, "表 1.2 手順の一覧");
+        let whole = Some(area(206.0, 106.0, 467.0, 190.0));
+        // 飛び先は、表の上端のことも、題名のこともある。
+        let found = estimate(Some(72.0), 100.0, &texts, &shapes, &read);
+        assert_eq!(found, whole);
+        let found = estimate(Some(72.0), 176.0, &texts, &shapes, &read);
+        assert_eq!(found, whole);
+    }
+
+    #[test]
+    fn 題名は番号があるものだけにする() {
+        for text in [
+            "Figure 3: 結果",
+            "Figura 7: Menú",
+            "FIG. 2.",
+            "図 1.1 見本",
+            "Fig. S2",
+            "図３",
+        ] {
+            assert_eq!(caption_kind(text), Some(Caption::Figure), "{text}");
+        }
+        for text in [
+            "Table 4",
+            "T ABLE IV",
+            "表1",
+            "Table A.1",
+            "Algorithm 1 手順",
+        ] {
+            assert_eq!(caption_kind(text), Some(Caption::Table), "{text}");
+        }
+        for text in [
+            "表す。",
+            "図のように",
+            "figures are",
+            "Table of Contents",
+            "Tabs are",
+        ] {
+            assert_eq!(caption_kind(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn 長い脚注は2行目からも含め次の脚注は含めない() {
+        let texts = [
+            area(82.0, 700.0, 520.0, 708.0),
+            area(72.0, 709.5, 520.0, 717.5),
+            area(72.0, 719.0, 200.0, 727.0),
+            area(82.0, 728.5, 400.0, 736.5),
+        ];
+        let read = only(texts[0], "8 Please note that");
+        let found = estimate(Some(82.0), 698.0, &texts, &[], read);
+        assert_eq!(found, Some(area(72.0, 700.0, 520.0, 727.0)));
+        // 脚注でなければ、字下げした段落の1行目だけにする。
+        let found = estimate(Some(82.0), 698.0, &texts, &[], plain);
         assert_eq!(found, Some(texts[0]));
     }
 
