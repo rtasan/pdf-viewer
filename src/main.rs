@@ -3,19 +3,21 @@
 mod bench;
 mod fonts;
 mod layout;
+mod panes;
 mod pdfium;
 mod renderer;
 mod viewer;
+mod workspace;
 
 use std::{env, path::PathBuf, time::Instant};
 
 use bench::Bench;
 use eframe::{
-    egui::{self, Color32, Frame, ViewportBuilder},
+    egui::{self, Frame, ViewportBuilder},
     egui_glow::GlowConfiguration,
 };
 use renderer::{Renderer, Repaint};
-use viewer::Viewer;
+use workspace::Workspace;
 
 /// ホイール1目盛りで動く量（ポイント）。
 const WHEEL_STEP: f32 = 100.0;
@@ -23,20 +25,19 @@ const WHEEL_STEP: f32 = 100.0;
 const WHEEL_ZOOM: f32 = 1.2;
 
 struct App {
-    viewer: Viewer,
+    workspace: Workspace,
     bench: Option<Bench>,
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let background = Frame::NONE.fill(Color32::from_gray(0x50));
         egui::CentralPanel::default()
-            .frame(background)
+            .frame(Frame::NONE)
             .show(ui, |ui| {
                 if let Some(bench) = &mut self.bench {
-                    bench.drive(ui, frame, &mut self.viewer);
+                    bench.drive(ui, frame, &mut self.workspace);
                 }
-                self.viewer.show(ui);
+                self.workspace.show(ui);
             });
         let start = Instant::now();
         wait_for_compositor();
@@ -59,28 +60,25 @@ fn wait_for_compositor() {
 
 fn main() -> eframe::Result {
     let mut bench = None;
-    let mut path = None;
+    let mut paths = Vec::new();
     for arg in env::args_os().skip(1) {
         if arg == "--bench" {
-            bench = Some(Bench::new(1.0));
+            bench = Some(Bench::new(1.0, false));
         } else if arg == "--bench-zoomed" {
-            bench = Some(Bench::new(4.0));
+            bench = Some(Bench::new(4.0, false));
+        } else if arg == "--bench-split" {
+            bench = Some(Bench::new(1.0, true));
         } else {
-            path = Some(PathBuf::from(arg));
+            paths.push(PathBuf::from(arg));
         }
     }
-    let Some(path) = path else {
-        eprintln!("使い方: pdf-viewer [--bench | --bench-zoomed] PDF");
+    if bench.is_some() && paths.is_empty() {
+        eprintln!("使い方: pdf-viewer [--bench | --bench-zoomed | --bench-split] PDF...");
         std::process::exit(2);
-    };
+    }
 
-    let title = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title(title)
-            .with_maximized(true),
+        viewport: ViewportBuilder::default().with_maximized(true),
         // 垂直同期は`wait_for_compositor`で行う。
         glow_options: GlowConfiguration {
             vsync: false,
@@ -91,7 +89,10 @@ fn main() -> eframe::Result {
     let repaint = Repaint::default();
     let on_event = repaint.clone();
     // 画面を作るのと同時にPDFを読み始め、最初の表示を早くする。
-    let renderer = Renderer::open(path, move || on_event.request());
+    let mut workspace = Workspace::new(Renderer::new(move || on_event.request()));
+    for path in &paths {
+        workspace.open(path);
+    }
     eframe::run_native(
         "pdf-viewer",
         options,
@@ -107,10 +108,7 @@ fn main() -> eframe::Result {
             // 上下の端に付く影は、資料の色を変えてしまうので消す。
             cc.egui_ctx
                 .all_styles_mut(|style| style.spacing.scroll.fade.strength = 0.0);
-            Ok(Box::new(App {
-                viewer: Viewer::new(renderer),
-                bench,
-            }))
+            Ok(Box::new(App { workspace, bench }))
         }),
     )
 }

@@ -1,0 +1,868 @@
+//! ウィンドウの中身。タブの帯、区画の分割、ドラッグを受け持ち、開いているPDFを管理する。
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Id, Key, Modifiers, Pos2, Rect, ScrollArea, Sense,
+    Stroke, UiBuilder, Vec2, scroll_area::ScrollBarVisibility, text::LayoutJob,
+};
+
+use crate::{
+    panes::{GroupId, Panes, Side, TabId, drop_side, half},
+    pdfium::PageSize,
+    renderer::{DocId, Event, Job, Renderer},
+    viewer::{UPLOAD_PIXELS_PER_FRAME, Viewer},
+};
+
+const TAB_HEIGHT: f32 = 30.0;
+const TAB_MAX_WIDTH: f32 = 240.0;
+const TAB_FONT: f32 = 13.0;
+const CLOSE_SIZE: f32 = 18.0;
+/// 境目の線の太さと、つかめる幅。
+const SASH: f32 = 1.0;
+const SASH_GRAB: f32 = 7.0;
+/// ページの外側の色。
+const BACKGROUND: Color32 = Color32::from_gray(0x50);
+
+/// 開いているPDF。何枚のタブで見ていても1つだけ持つ。
+struct Document {
+    path: PathBuf,
+    /// 読み終わるまでは`None`。
+    sizes: Option<Result<Arc<[PageSize]>, String>>,
+}
+
+enum Action {
+    Activate(TabId),
+    Close(TabId),
+    Drag(TabId),
+}
+
+/// ドラッグ中のタブを落とす場所。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    /// タブの帯の、何番目か。
+    Bar(GroupId, usize),
+    /// 区画の中央。
+    Center(GroupId),
+    /// 区画の端。隣に新しい区画を作る。
+    Edge(GroupId, Side),
+}
+
+/// 画面に出ている1つの区画。
+struct Place {
+    group: GroupId,
+    bar: Rect,
+    body: Rect,
+    /// タブの帯の中の、各タブの場所。
+    tabs: Vec<Rect>,
+}
+
+pub struct Workspace {
+    renderer: Renderer,
+    panes: Panes,
+    documents: HashMap<DocId, Document>,
+    viewers: HashMap<TabId, Viewer>,
+    dragging: Option<TabId>,
+    /// 帯からはみ出していたら、見える所まで動かすタブ。
+    reveal: Option<TabId>,
+    title: String,
+}
+
+impl Workspace {
+    pub fn new(renderer: Renderer) -> Self {
+        Self {
+            renderer,
+            panes: Panes::new(),
+            documents: HashMap::new(),
+            viewers: HashMap::new(),
+            dragging: None,
+            reveal: None,
+            title: String::new(),
+        }
+    }
+
+    /// 今使っている区画で開く。その区画ですでに開いていれば、そのタブを表に出す。
+    pub fn open(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let same = |document: &Document| document.path.as_os_str().eq_ignore_ascii_case(&path);
+        let known = self.documents.iter().find(|(_, document)| same(document));
+        let doc = if let Some((doc, _)) = known {
+            *doc
+        } else {
+            let doc = self.panes.new_id();
+            self.renderer.open(doc, path.clone());
+            self.documents.insert(doc, Document { path, sizes: None });
+            doc
+        };
+        let group = self.panes.focused();
+        let tabs = &self.panes.group(group).tabs;
+        if let Some(tab) = tabs.iter().find(|tab| self.viewers[tab].doc == doc) {
+            self.activate(*tab);
+            return;
+        }
+        let tab = self.panes.new_id();
+        let mut viewer = Viewer::new(tab, doc);
+        if let Some(sizes) = &self.documents[&doc].sizes {
+            viewer.opened(sizes.clone());
+        }
+        self.viewers.insert(tab, viewer);
+        self.panes.open(tab, group);
+        self.reveal = Some(tab);
+    }
+
+    fn activate(&mut self, tab: TabId) {
+        self.panes.activate(tab);
+        self.reveal = Some(tab);
+    }
+
+    fn close(&mut self, tab: TabId) {
+        self.panes.close(tab);
+        let Some(viewer) = self.viewers.remove(&tab) else {
+            return;
+        };
+        if self.viewers.values().all(|other| other.doc != viewer.doc) {
+            self.documents.remove(&viewer.doc);
+            self.renderer.close(viewer.doc);
+        }
+    }
+
+    fn active(&self) -> Option<TabId> {
+        self.panes.group(self.panes.focused()).active()
+    }
+
+    fn duplicate(&mut self, tab: TabId) -> TabId {
+        let new = self.panes.new_id();
+        let viewer = self.viewers[&tab].duplicate(new);
+        self.viewers.insert(new, viewer);
+        new
+    }
+
+    /// 表のタブと同じPDFの同じ場所を、隣の区画にも出す。
+    pub fn split(&mut self, side: Side) {
+        if let Some(tab) = self.active() {
+            let new = self.duplicate(tab);
+            let group = self.panes.focused();
+            self.panes.move_tab_beside(new, group, side);
+        }
+    }
+
+    /// 同じPDFを2×2に並べる。測定に使う。
+    pub fn split_in_four(&mut self) {
+        let Some(left) = self.active() else {
+            return;
+        };
+        self.split(Side::Right);
+        self.split(Side::Down);
+        self.activate(left);
+        self.split(Side::Down);
+    }
+
+    /// 表に出ているタブ。
+    pub fn shown(&mut self) -> impl Iterator<Item = &mut Viewer> {
+        let shown: Vec<_> = self.panes.shown().collect();
+        let viewers = self.viewers.iter_mut();
+        viewers.filter_map(move |(tab, viewer)| shown.contains(tab).then_some(viewer))
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.receive();
+        self.keys(ui);
+
+        let (groups, sashes) = self.panes.layout(ui.max_rect(), SASH);
+        self.focus_clicked(ui, &groups);
+        // 区画の間のすき間が、そのまま境目の線になる。
+        let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        ui.painter().rect_filled(ui.max_rect(), 0.0, line);
+        let mut actions = Vec::new();
+        let mut places = Vec::new();
+        for (group, rect) in &groups {
+            let rect = rect.intersect(ui.max_rect());
+            let split = (rect.min.y + TAB_HEIGHT).min(rect.max.y);
+            let bar = rect.with_max_y(split);
+            let tabs = self.show_bar(ui, *group, bar, &mut actions);
+            places.push(Place {
+                group: *group,
+                bar,
+                body: rect.with_min_y(split),
+                tabs,
+            });
+        }
+        self.show_bodies(ui, &places);
+        for (index, sash) in sashes.iter().enumerate() {
+            let across = usize::from(sash.stacked);
+            let mut grab = Vec2::ZERO;
+            grab[across] = (SASH_GRAB - SASH) / 2.0;
+            let id = ui.scope_id().with(("sash", index));
+            let sense = Sense::click_and_drag();
+            let response = ui.interact(sash.rect.expand2(grab), id, sense);
+            let active = response.hovered() || response.dragged();
+            let visuals = ui.visuals();
+            let color = if active {
+                visuals.selection.bg_fill
+            } else {
+                visuals.widgets.noninteractive.bg_stroke.color
+            };
+            let line = if active { grab / 3.0 } else { Vec2::ZERO };
+            ui.painter()
+                .rect_filled(sash.rect.expand2(line), 0.0, color);
+            if active {
+                ui.ctx().set_cursor_icon(if sash.stacked {
+                    CursorIcon::ResizeVertical
+                } else {
+                    CursorIcon::ResizeHorizontal
+                });
+            }
+            if response.double_clicked() {
+                self.panes.even_out(sash);
+            } else if response.dragged() {
+                self.panes.drag_sash(sash, response.drag_delta()[across]);
+            }
+        }
+        for action in actions {
+            match action {
+                Action::Activate(tab) => self.activate(tab),
+                Action::Close(tab) => self.close(tab),
+                Action::Drag(tab) => self.dragging = Some(tab),
+            }
+        }
+        self.drag(ui, &places);
+        self.update_title(ui.ctx());
+    }
+
+    fn receive(&mut self) {
+        while let Some(event) = self.renderer.try_next() {
+            match event {
+                Event::Opened { doc, sizes } => {
+                    let sizes = sizes.map(Arc::from);
+                    for viewer in self.viewers.values_mut().filter(|v| v.doc == doc) {
+                        viewer.opened(sizes.clone());
+                    }
+                    if let Some(document) = self.documents.get_mut(&doc) {
+                        document.sizes = Some(sizes);
+                    }
+                }
+                Event::Rendered { job, strips } => {
+                    if let Some(viewer) = self.viewers.get_mut(&job.tab) {
+                        viewer.rendered(job, strips);
+                    }
+                }
+            }
+        }
+    }
+
+    fn keys(&mut self, ui: &egui::Ui) {
+        let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, key));
+        let (split, close) = (pressed(Key::Backslash), pressed(Key::W));
+        let step = i32::from(pressed(Key::PageDown)) - i32::from(pressed(Key::PageUp));
+        let Some(tab) = self.active() else {
+            return;
+        };
+        if step != 0 {
+            let tabs = &self.panes.group(self.panes.focused()).tabs;
+            let index = tabs.iter().position(|other| *other == tab).unwrap_or(0) as i32;
+            let next = tabs[(index + step).rem_euclid(tabs.len() as i32) as usize];
+            self.activate(next);
+        }
+        if split {
+            self.split(Side::Right);
+        }
+        if close {
+            self.close(tab);
+        }
+    }
+
+    fn focus_clicked(&mut self, ui: &egui::Ui, groups: &[(GroupId, Rect)]) {
+        let pointer = ui.input(|input| {
+            let pressed = input.pointer.any_pressed();
+            input.pointer.interact_pos().filter(|_| pressed)
+        });
+        if let Some(pointer) = pointer {
+            let hit = groups.iter().find(|(_, rect)| rect.contains(pointer));
+            if let Some((group, _)) = hit {
+                self.panes.focus(*group);
+            }
+        }
+    }
+
+    /// タブに出す名前。同じ名前のPDFを開いていたら、フォルダ名も付ける。
+    fn label(&self, doc: DocId) -> String {
+        let name = |path: &Path| {
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        };
+        let path = &self.documents[&doc].path;
+        let own = name(path);
+        let mut others = self.documents.iter().filter(|(other, _)| **other != doc);
+        match path.parent() {
+            Some(folder) if others.any(|(_, other)| name(&other.path) == own) => {
+                format!("{own} — {}", name(folder))
+            }
+            _ => own,
+        }
+    }
+
+    fn show_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: GroupId,
+        bar: Rect,
+        actions: &mut Vec<Action>,
+    ) -> Vec<Rect> {
+        let focused = self.panes.focused() == group;
+        ui.painter().rect_filled(bar, 0.0, bar_color(ui.visuals()));
+        let mut ui = ui.new_child(UiBuilder::new().id_salt(("bar", group)).max_rect(bar));
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        ui.style_mut().always_scroll_the_only_direction = true;
+        let area = ScrollArea::horizontal()
+            .id_salt(group)
+            .auto_shrink(false)
+            .content_margin(egui::Margin::ZERO)
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+        area.show(&mut ui, |ui| {
+            ui.horizontal(|ui| {
+                let tabs = self.panes.group(group).tabs.clone();
+                let tabs = tabs.into_iter();
+                tabs.map(|tab| self.show_tab(ui, group, tab, focused, actions))
+                    .collect()
+            })
+            .inner
+        })
+        .inner
+    }
+
+    fn show_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: GroupId,
+        tab: TabId,
+        focused: bool,
+        actions: &mut Vec<Action>,
+    ) -> Rect {
+        const PADDING: f32 = 10.0;
+        let active = self.panes.group(group).active() == Some(tab);
+        let doc = self.viewers[&tab].doc;
+        let visuals = ui.visuals().clone();
+        let color = if active && focused {
+            visuals.strong_text_color()
+        } else if active {
+            visuals.text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+        let font = FontId::proportional(TAB_FONT);
+        let mut job = LayoutJob::simple_singleline(self.label(doc), font, color);
+        job.wrap.max_width = TAB_MAX_WIDTH - PADDING * 2.0 - CLOSE_SIZE;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let text = ui.painter().layout_job(job);
+
+        let width = PADDING + text.size().x + PADDING / 2.0 + CLOSE_SIZE + PADDING / 2.0;
+        let (_, rect) = ui.allocate_space(Vec2::new(width, TAB_HEIGHT));
+        let id = Id::unique(("tab", tab));
+        let response = ui.interact(rect, id, Sense::click_and_drag());
+        let close = Rect::from_center_size(
+            Pos2::new(
+                rect.max.x - PADDING / 2.0 - CLOSE_SIZE / 2.0,
+                rect.center().y,
+            ),
+            Vec2::splat(CLOSE_SIZE),
+        );
+        let close_response = ui.interact(close, id.with("close"), Sense::click());
+
+        let painter = ui.painter();
+        let hovered = response.hovered() || close_response.hovered();
+        if active {
+            painter.rect_filled(rect, 0.0, visuals.panel_fill);
+            if focused {
+                let line = rect.with_max_y(rect.min.y + 2.0);
+                painter.rect_filled(line, 0.0, visuals.selection.bg_fill);
+            }
+        } else if hovered {
+            painter.rect_filled(rect, 0.0, visuals.faint_bg_color);
+        }
+        let border = visuals.widgets.noninteractive.bg_stroke;
+        painter.vline(rect.max.x, rect.y_range(), border);
+        let left = Pos2::new(rect.min.x + PADDING, rect.center().y - text.size().y / 2.0);
+        painter.galley(left, text, color);
+        if active || hovered {
+            if close_response.hovered() {
+                painter.rect_filled(close, 3.0, visuals.widgets.hovered.bg_fill);
+            }
+            let cross = close.shrink(5.5);
+            let stroke = Stroke::new(1.0, color);
+            painter.line_segment([cross.left_top(), cross.right_bottom()], stroke);
+            painter.line_segment([cross.right_top(), cross.left_bottom()], stroke);
+        }
+
+        if self.reveal == Some(tab) {
+            ui.scroll_to_rect(rect, None);
+            self.reveal = None;
+        }
+        if close_response.clicked() || response.middle_clicked() {
+            actions.push(Action::Close(tab));
+        } else if response.drag_started_by(egui::PointerButton::Primary) {
+            actions.push(Action::Drag(tab));
+        } else if !active
+            && response.is_pointer_button_down_on()
+            && ui.input(|input| input.pointer.primary_pressed())
+        {
+            actions.push(Action::Activate(tab));
+        }
+        if self.dragging.is_none() {
+            response.on_hover_text(self.documents[&doc].path.display().to_string());
+        }
+        rect
+    }
+
+    /// 区画の中身を出し、描いてほしいページをまとめて頼む。
+    fn show_bodies(&mut self, ui: &mut egui::Ui, places: &[Place]) {
+        let scale = ui.pixels_per_point();
+        let shown: Vec<_> = self.panes.shown().collect();
+        for (tab, viewer) in &mut self.viewers {
+            if !shown.contains(tab) {
+                viewer.hide(scale);
+            }
+        }
+
+        let focused = self.panes.focused();
+        let mut budget = UPLOAD_PIXELS_PER_FRAME;
+        let mut wanted = Vec::new();
+        // 今使っている区画を先にして、同じ急ぎ具合ならそちらを優先する。
+        let mut places: Vec<_> = places.iter().collect();
+        places.sort_by_key(|place| place.group != focused);
+        for place in places {
+            ui.painter().rect_filled(place.body, 0.0, BACKGROUND);
+            let mut ui = ui.new_child(UiBuilder::new().id_salt("body").max_rect(place.body));
+            ui.shrink_clip_rect(place.body);
+            let active = self.panes.group(place.group).active();
+            match active.and_then(|tab| self.viewers.get_mut(&tab)) {
+                Some(viewer) => {
+                    wanted.extend(viewer.show(&mut ui, place.group == focused, &mut budget));
+                }
+                None => {
+                    ui.painter().text(
+                        place.body.center(),
+                        Align2::CENTER_CENTER,
+                        "開いているPDFはありません",
+                        FontId::proportional(16.0),
+                        Color32::from_gray(0xC0),
+                    );
+                }
+            }
+        }
+        self.share_pictures();
+
+        // 同じPDFの区画が同じものを頼んだら、1回だけ描いて分け合う。
+        let uploading: Vec<_> = self.viewers.values().flat_map(Viewer::uploading).collect();
+        wanted.sort_by_key(|(rank, _)| *rank);
+        let mut jobs: Vec<Job> = Vec::new();
+        for (_, job) in wanted {
+            let mut known = jobs.iter().chain(&uploading);
+            if !known.any(|other| job.same_picture(other)) {
+                jobs.push(job);
+            }
+        }
+        self.renderer.request(jobs);
+    }
+
+    /// 描き終えた画像を、同じPDFを出しているほかのタブにも渡す。
+    fn share_pictures(&mut self) {
+        let mut finished = Vec::new();
+        for (tab, viewer) in &mut self.viewers {
+            let pictures = viewer.take_finished();
+            finished.extend(pictures.into_iter().map(|p| (*tab, viewer.doc, p)));
+        }
+        for (tab, doc, (page, picture)) in finished {
+            let others = self.viewers.iter_mut();
+            for (_, viewer) in others.filter(|(id, v)| **id != tab && v.doc == doc) {
+                viewer.adopt(page, &picture);
+            }
+        }
+    }
+
+    fn drag(&mut self, ui: &egui::Ui, places: &[Place]) {
+        let Some(tab) = self.dragging else {
+            return;
+        };
+        let (pointer, down, cancel, copy) = ui.input(|input| {
+            (
+                input.pointer.interact_pos(),
+                input.pointer.primary_down(),
+                input.key_pressed(Key::Escape),
+                input.modifiers.command,
+            )
+        });
+        if cancel || !self.viewers.contains_key(&tab) {
+            self.dragging = None;
+            return;
+        }
+        let target = pointer.and_then(|pointer| target(pointer, places));
+        if !down {
+            self.dragging = None;
+            if let Some(target) = target {
+                self.drop_tab(tab, target, copy);
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("タブのドラッグ"));
+        let painter = ui.ctx().layer_painter(layer);
+        let accent = ui.visuals().selection.bg_fill;
+        let place = |group| places.iter().find(|place| place.group == group);
+        match target {
+            Some(Target::Bar(group, index)) => {
+                if let Some(place) = place(group) {
+                    let edge = |rect: &Rect| rect.min.x;
+                    let last = place.tabs.last().map_or(place.bar.min.x, |rect| rect.max.x);
+                    let x = place.tabs.get(index).map_or(last, edge);
+                    painter.vline(x, place.bar.y_range(), Stroke::new(2.0, accent));
+                }
+            }
+            Some(Target::Center(group)) => {
+                if let Some(place) = place(group) {
+                    painter.rect_filled(place.body, 0.0, accent.gamma_multiply(0.35));
+                }
+            }
+            Some(Target::Edge(group, side)) => {
+                if let Some(place) = place(group) {
+                    let rect = half(place.body, side);
+                    painter.rect_filled(rect, 0.0, accent.gamma_multiply(0.35));
+                }
+            }
+            None => {}
+        }
+        if let Some(pointer) = pointer {
+            let color = ui.visuals().strong_text_color();
+            let name = self.label(self.viewers[&tab].doc);
+            let text = painter.layout_no_wrap(name, FontId::proportional(TAB_FONT), color);
+            let rect = Rect::from_min_size(pointer + Vec2::new(12.0, 12.0), text.size());
+            painter.rect_filled(rect.expand(5.0), 3.0, ui.visuals().panel_fill);
+            painter.galley(rect.min, text, color);
+        }
+        ui.ctx().set_cursor_icon(if copy {
+            CursorIcon::Copy
+        } else {
+            CursorIcon::Grabbing
+        });
+    }
+
+    fn drop_tab(&mut self, tab: TabId, target: Target, copy: bool) {
+        if matches!(target, Target::Center(group) if self.panes.group_of(tab) == Some(group)) {
+            return;
+        }
+        let tab = if copy { self.duplicate(tab) } else { tab };
+        match target {
+            Target::Bar(group, index) => self.panes.move_tab(tab, group, index),
+            Target::Center(group) => {
+                let group_tabs = self.panes.group(group);
+                let active = group_tabs.active();
+                let index = group_tabs.tabs.iter().position(|t| Some(*t) == active);
+                let index = index.map_or(0, |index| index + 1);
+                self.panes.move_tab(tab, group, index);
+            }
+            Target::Edge(group, side) => self.panes.move_tab_beside(tab, group, side),
+        }
+        self.reveal = Some(tab);
+        // 1つの区画に同じPDFを2枚は置かない。今落とした方を残す。
+        let doc = self.viewers[&tab].doc;
+        let tabs = &self.panes.group(self.panes.focused()).tabs;
+        let same = |other: &&TabId| **other != tab && self.viewers[other].doc == doc;
+        let old: Vec<_> = tabs.iter().filter(same).copied().collect();
+        for old in old {
+            self.close(old);
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = self.active().map_or_else(
+            || "pdf-viewer".to_owned(),
+            |tab| self.label(self.viewers[&tab].doc),
+        );
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+}
+
+/// タブの帯の色。表のタブ（`panel_fill`）と見分けられる濃さにする。
+fn bar_color(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::from_gray(0x0C)
+    } else {
+        Color32::from_gray(0xDC)
+    }
+}
+
+fn target(pointer: Pos2, places: &[Place]) -> Option<Target> {
+    places.iter().find_map(|place| {
+        if place.bar.contains(pointer) {
+            // タブの真ん中を越えたら、その後ろに入れる。
+            let before = |rect: &&Rect| rect.center().x < pointer.x;
+            let index = place.tabs.iter().filter(before).count();
+            Some(Target::Bar(place.group, index))
+        } else if place.body.contains(pointer) {
+            Some(match drop_side(pointer, place.body) {
+                Some(side) => Target::Edge(place.group, side),
+                None => Target::Center(place.group),
+            })
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: Vec2 = Vec2::new(1000.0, 600.0);
+
+    /// 操作を1フレームずつ渡すための、画面の代わり。
+    struct Screen {
+        ctx: egui::Context,
+        workspace: Workspace,
+        time: f64,
+    }
+
+    impl Screen {
+        fn new(files: &[&str]) -> Self {
+            let mut workspace = Workspace::new(Renderer::fake());
+            for file in files {
+                workspace.open(Path::new(file));
+            }
+            let size = PageSize {
+                width: 595.0,
+                height: 842.0,
+            };
+            for viewer in workspace.viewers.values_mut() {
+                viewer.opened(Ok(vec![size; 10].into()));
+            }
+            let mut screen = Self {
+                ctx: egui::Context::default(),
+                workspace,
+                time: 0.0,
+            };
+            screen.frame(Vec::new(), Modifiers::NONE);
+            screen.frame(Vec::new(), Modifiers::NONE);
+            screen
+        }
+
+        fn frame(&mut self, mut events: Vec<egui::Event>, modifiers: Modifiers) {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let workspace = &mut self.workspace;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| workspace.show(ui));
+            });
+            output.textures_delta.clear();
+        }
+
+        fn button(&mut self, pos: Pos2, button: egui::PointerButton, pressed: bool, m: Modifiers) {
+            let event = egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: m,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos), event], m);
+        }
+
+        fn click(&mut self, pos: Pos2, button: egui::PointerButton) {
+            self.frame(vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+            self.button(pos, button, true, Modifiers::NONE);
+            self.button(pos, button, false, Modifiers::NONE);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2, modifiers: Modifiers) {
+            let primary = egui::PointerButton::Primary;
+            self.frame(vec![egui::Event::PointerMoved(from)], modifiers);
+            self.button(from, primary, true, modifiers);
+            for step in 1..=4 {
+                let pos = from + (to - from) * (step as f32 / 4.0);
+                self.frame(vec![egui::Event::PointerMoved(pos)], modifiers);
+            }
+            self.button(to, primary, false, modifiers);
+            // 並びが変わり、新しい場所が記録されるまで待つ。
+            self.frame(Vec::new(), Modifiers::NONE);
+            self.frame(Vec::new(), Modifiers::NONE);
+        }
+
+        fn key(&mut self, key: Key) {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            };
+            self.frame(vec![event], Modifiers::COMMAND);
+            self.frame(Vec::new(), Modifiers::NONE);
+        }
+
+        /// タブの真ん中あたり。
+        fn tab(&self, name: &str) -> Pos2 {
+            let tab = self.id(name);
+            let response = self.ctx.read_response(Id::unique(("tab", tab)));
+            response.expect("タブが出ている").rect.center() - Vec2::new(10.0, 0.0)
+        }
+
+        fn id(&self, name: &str) -> TabId {
+            let workspace = &self.workspace;
+            let mut tabs = workspace.viewers.iter();
+            let tab = tabs.find(|(_, viewer)| workspace.label(viewer.doc) == name);
+            *tab.expect("タブがある").0
+        }
+
+        /// 左上から順の、各区画のタブの名前。`*`は表のタブ。
+        fn names(&self) -> Vec<String> {
+            let workspace = &self.workspace;
+            let rect = Rect::from_min_size(Pos2::ZERO, SCREEN);
+            let (groups, _) = workspace.panes.layout(rect, SASH);
+            let describe = |(id, _): (GroupId, Rect)| {
+                let group = workspace.panes.group(id);
+                let name = |tab: &TabId| {
+                    let mark = if group.active() == Some(*tab) {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    mark.to_owned() + &workspace.label(workspace.viewers[tab].doc)
+                };
+                group.tabs.iter().map(name).collect::<Vec<_>>().join(" ")
+            };
+            groups.into_iter().map(describe).collect()
+        }
+    }
+
+    #[test]
+    fn タブを端に落とすと分割し中央に落とすと移動する() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        assert_eq!(screen.names(), ["a.pdf *b.pdf"]);
+        let right = Pos2::new(980.0, 300.0);
+        screen.drag(screen.tab("a.pdf"), right, Modifiers::NONE);
+        assert_eq!(screen.names(), ["*b.pdf", "*a.pdf"]);
+        let bottom = Pos2::new(750.0, 590.0);
+        screen.drag(screen.tab("b.pdf"), bottom, Modifiers::NONE);
+        assert_eq!(screen.names(), ["*a.pdf", "*b.pdf"]);
+        let center = Pos2::new(500.0, 150.0);
+        screen.drag(screen.tab("b.pdf"), center, Modifiers::NONE);
+        assert_eq!(screen.names(), ["a.pdf *b.pdf"]);
+    }
+
+    #[test]
+    fn 帯の中で並べ替えられる() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf", "c.pdf"]);
+        let end = Pos2::new(900.0, 15.0);
+        screen.drag(screen.tab("a.pdf"), end, Modifiers::NONE);
+        assert_eq!(screen.names(), ["b.pdf c.pdf *a.pdf"]);
+    }
+
+    #[test]
+    fn 右に分割すると同じpdfの同じ場所が出る() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen
+            .workspace
+            .shown()
+            .next()
+            .unwrap()
+            .scroll_to_part(0.5, 1.0);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.key(Key::Backslash);
+        assert_eq!(screen.names(), ["*a.pdf", "*a.pdf"]);
+        assert_eq!(screen.workspace.documents.len(), 1);
+        let places: Vec<_> = screen.workspace.shown().map(|v| v.place()).collect();
+        assert_eq!(places[0].page, places[1].page);
+        assert!(places[0].page > 0);
+        assert!((places[0].part - places[1].part).abs() < 0.01, "{places:?}");
+
+        // 片方だけ動かしても、もう片方は動かない。
+        screen
+            .workspace
+            .shown()
+            .next()
+            .unwrap()
+            .scroll_to_part(0.0, 1.0);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let mut pages: Vec<_> = screen.workspace.shown().map(|v| v.place().page).collect();
+        pages.sort_unstable();
+        assert_eq!(pages, [0, places[0].page]);
+    }
+
+    #[test]
+    fn ctrlを押しながら落とすと複製する() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        let right = Pos2::new(980.0, 300.0);
+        screen.drag(screen.tab("b.pdf"), right, Modifiers::COMMAND);
+        assert_eq!(screen.names(), ["a.pdf *b.pdf", "*b.pdf"]);
+    }
+
+    #[test]
+    fn 同じpdfがある区画に移すと1枚にまとまる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.key(Key::Backslash);
+        let tab = screen.workspace.active().unwrap();
+        let group = screen.names().len();
+        assert_eq!(group, 2);
+        let other = screen.workspace.panes.shown().find(|t| *t != tab).unwrap();
+        let other = screen.workspace.panes.group_of(other).unwrap();
+        screen.workspace.drop_tab(tab, Target::Center(other), false);
+        assert_eq!(screen.names(), ["*a.pdf"]);
+        assert_eq!(screen.workspace.viewers.len(), 1);
+    }
+
+    #[test]
+    fn 同じpdfの区画が並んでも同じページは1回だけ頼む() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let one = screen.workspace.renderer.requested();
+        screen.workspace.split_in_four();
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let four = screen.workspace.renderer.requested();
+        // 幅が半分になるので内容は違うが、件数は増えない。
+        assert!(!one.is_empty());
+        assert!(four.len() <= one.len() + 2, "{} {}", one.len(), four.len());
+        for (index, job) in four.iter().enumerate() {
+            assert!(!four[..index].iter().any(|other| job.same_picture(other)));
+        }
+    }
+
+    #[test]
+    fn 閉じたpdfは手放し最後まで閉じても動く() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
+        assert_eq!(screen.names(), ["*a.pdf b.pdf"]);
+        screen.click(screen.tab("b.pdf"), egui::PointerButton::Middle);
+        assert_eq!(screen.names(), ["*a.pdf"]);
+        assert_eq!(screen.workspace.documents.len(), 1);
+        screen.key(Key::W);
+        assert_eq!(screen.names(), [""]);
+        assert!(screen.workspace.documents.is_empty());
+        screen.key(Key::W);
+        screen.key(Key::Backslash);
+    }
+
+    #[test]
+    fn 同じ名前のときだけフォルダ名を付ける() {
+        let mut screen = Screen::new(&["x/main.pdf", "y/main.pdf", "x/other.pdf"]);
+        let expected = ["main.pdf — x main.pdf — y *other.pdf"];
+        assert_eq!(screen.names(), expected);
+        // 開いているPDFをもう一度開くと、そのタブが表に出る。
+        screen.workspace.open(Path::new("x/main.pdf"));
+        let expected = ["*main.pdf — x main.pdf — y other.pdf"];
+        assert_eq!(screen.names(), expected);
+    }
+}

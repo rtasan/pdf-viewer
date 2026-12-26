@@ -1,8 +1,9 @@
 //! 描画スレッド。PDFの読み込みと描画をすべてここで行い、画面を待たせない。
 
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver},
@@ -14,14 +15,20 @@ use eframe::egui::{ColorImage, Context};
 
 use crate::{
     layout::{Region, Span, page_height},
+    panes::TabId,
     pdfium::{Document, PageSize, Raster},
 };
 
 /// 1フレームで送る量を小さくするため、ページをこの高さの横帯に切る。
 const STRIP_HEIGHT: usize = 256;
 
+pub type DocId = u64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job {
+    pub doc: DocId,
+    /// 頼んだタブ。同じPDFでも、タブごとに位置と大きさが違う。
+    pub tab: TabId,
     pub page: usize,
     /// ページ全体の幅。
     pub width: usize,
@@ -29,56 +36,94 @@ pub struct Job {
     pub region: Option<Region>,
 }
 
-pub enum Event {
-    Opened(Result<Vec<PageSize>, String>),
-    Rendered { job: Job, strips: Vec<ColorImage> },
+impl Job {
+    /// 頼んだタブが違うだけで、描くものは同じか。
+    pub fn same_picture(&self, other: &Self) -> bool {
+        Self { tab: 0, ..*self } == Self { tab: 0, ..*other }
+    }
 }
 
-/// 描いてほしいページの一覧。先頭ほど急ぐ。
-type Jobs = Arc<(Mutex<Vec<Job>>, Condvar)>;
+pub enum Event {
+    Opened {
+        doc: DocId,
+        sizes: Result<Vec<PageSize>, String>,
+    },
+    Rendered {
+        job: Job,
+        strips: Vec<ColorImage>,
+    },
+}
+
+enum Command {
+    Open(DocId, PathBuf),
+    Close(DocId),
+}
+
+/// 描画スレッドへの頼みごと。
+#[derive(Default)]
+struct Inbox {
+    commands: VecDeque<Command>,
+    /// 描いてほしいページ。先頭ほど急ぐ。
+    jobs: Vec<Job>,
+}
+
+type Shared = Arc<(Mutex<Inbox>, Condvar)>;
 
 pub struct Renderer {
-    jobs: Jobs,
+    inbox: Shared,
     events: Receiver<Event>,
 }
 
 impl Renderer {
-    pub fn open(path: PathBuf, repaint: impl Fn() + Send + 'static) -> Self {
-        let jobs = Jobs::default();
+    /// PDFiumは同時に1つの処理しかできないので、すべてのPDFを1本のスレッドで扱う。
+    pub fn new(repaint: impl Fn() + Send + 'static) -> Self {
+        let inbox = Shared::default();
         let (sender, events) = mpsc::channel();
-        let worker_jobs = Arc::clone(&jobs);
+        let worker_inbox = Arc::clone(&inbox);
         thread::spawn(move || {
             let send = |event| {
                 let sent = sender.send(event).is_ok();
                 repaint();
                 sent
             };
-            work(path, &worker_jobs, send);
+            work(&worker_inbox, send);
         });
-        Self { jobs, events }
+        Self { inbox, events }
     }
 
-    /// 描かずに、大きさだけを知らせる。画面側のテストに使う。
+    /// 何も描かない。画面側のテストに使う。
     #[cfg(test)]
-    pub fn fake(sizes: Vec<PageSize>) -> Self {
-        let (sender, events) = mpsc::channel();
-        sender.send(Event::Opened(Ok(sizes))).unwrap();
-        let jobs = Jobs::default();
-        Self { jobs, events }
+    pub fn fake() -> Self {
+        Self {
+            inbox: Shared::default(),
+            events: mpsc::channel().1,
+        }
     }
 
-    #[cfg(test)]
-    pub fn requested(&self) -> Vec<Job> {
-        self.jobs.0.lock().unwrap().clone()
+    pub fn open(&self, doc: DocId, path: PathBuf) {
+        self.tell(|inbox| inbox.commands.push_back(Command::Open(doc, path)));
+    }
+
+    pub fn close(&self, doc: DocId) {
+        self.tell(|inbox| inbox.commands.push_back(Command::Close(doc)));
     }
 
     /// 一覧を丸ごと置き換える。通り過ぎたページの依頼は、これで消える。
     ///
     /// 描いている最中のページがもう一度入ることがあるが、無駄な描画が1回増えるだけなので許す。
     pub fn request(&self, wanted: Vec<Job>) {
-        let (jobs, changed) = &*self.jobs;
-        *jobs.lock().expect("描画スレッドが異常終了した") = wanted;
+        self.tell(|inbox| inbox.jobs = wanted);
+    }
+
+    fn tell(&self, change: impl FnOnce(&mut Inbox)) {
+        let (inbox, changed) = &*self.inbox;
+        change(&mut inbox.lock().expect("描画スレッドが異常終了した"));
         changed.notify_one();
+    }
+
+    #[cfg(test)]
+    pub fn requested(&self) -> Vec<Job> {
+        self.inbox.0.lock().unwrap().jobs.clone()
     }
 
     pub fn try_next(&self) -> Option<Event> {
@@ -104,48 +149,71 @@ impl Repaint {
     }
 }
 
-fn work(path: PathBuf, jobs: &Jobs, send: impl Fn(Event) -> bool) {
+fn read(path: &Path) -> Result<Document, String> {
     // Windowsの`fs::read`は、ほかのアプリの書き込みと削除を許す共有モードで開き、すぐ閉じる。
-    let document = fs::read(&path)
+    fs::read(path)
         .map_err(|e| format!("{}を読めない: {e}", path.display()))
-        .and_then(Document::open);
-    let document = match document {
-        Ok(document) => document,
-        Err(error) => {
-            send(Event::Opened(Err(error)));
-            return;
-        }
-    };
-    if !send(Event::Opened(Ok(document.sizes().to_vec()))) {
-        return;
-    }
+        .and_then(Document::open)
+}
 
-    let (jobs, changed) = &**jobs;
+fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
+    let (inbox, changed) = &**inbox;
+    let mut documents = HashMap::new();
     loop {
-        let job = {
-            let jobs = jobs.lock().expect("画面側が異常終了した");
-            let mut jobs = changed
-                .wait_while(jobs, |jobs| jobs.is_empty())
+        let (command, job) = {
+            let inbox = inbox.lock().expect("画面側が異常終了した");
+            let mut inbox = changed
+                .wait_while(inbox, |inbox| {
+                    inbox.commands.is_empty() && inbox.jobs.is_empty()
+                })
                 .expect("画面側が異常終了した");
-            jobs.remove(0)
+            match inbox.commands.pop_front() {
+                Some(command) => (Some(command), None),
+                None => (None, Some(inbox.jobs.remove(0))),
+            }
         };
-        let height = page_height(document.sizes()[job.page], job.width);
-        let whole = Region {
-            x: Span {
-                start: 0,
-                end: job.width,
+        let event = match (command, job) {
+            (Some(Command::Open(doc, path)), _) => {
+                let sizes = read(&path).map(|document| {
+                    let sizes = document.sizes().to_vec();
+                    documents.insert(doc, document);
+                    sizes
+                });
+                Event::Opened { doc, sizes }
+            }
+            (Some(Command::Close(doc)), _) => {
+                documents.remove(&doc);
+                continue;
+            }
+            (None, Some(job)) => match documents.get(&job.doc) {
+                Some(document) => Event::Rendered {
+                    job,
+                    strips: draw(document, job),
+                },
+                None => continue,
             },
-            y: Span {
-                start: 0,
-                end: height,
-            },
+            (None, None) => continue,
         };
-        let region = job.region.unwrap_or(whole);
-        let strips = cut(&document.render(job.page, job.width, height, region));
-        if !send(Event::Rendered { job, strips }) {
+        if !send(event) {
             return;
         }
     }
+}
+
+fn draw(document: &Document, job: Job) -> Vec<ColorImage> {
+    let height = page_height(document.sizes()[job.page], job.width);
+    let whole = Region {
+        x: Span {
+            start: 0,
+            end: job.width,
+        },
+        y: Span {
+            start: 0,
+            end: height,
+        },
+    };
+    let region = job.region.unwrap_or(whole);
+    cut(&document.render(job.page, job.width, height, region))
 }
 
 fn cut(raster: &Raster) -> Vec<ColorImage> {
@@ -178,8 +246,15 @@ mod tests {
 
     #[test]
     fn 開けないファイルはエラーを知らせる() {
-        let renderer = Renderer::open(PathBuf::from("ない.pdf"), || {});
+        let renderer = Renderer::new(|| {});
+        renderer.open(7, PathBuf::from("ない.pdf"));
         let event = renderer.events.recv().unwrap();
-        assert!(matches!(event, Event::Opened(Err(_))));
+        assert!(matches!(
+            event,
+            Event::Opened {
+                doc: 7,
+                sizes: Err(_)
+            }
+        ));
     }
 }
