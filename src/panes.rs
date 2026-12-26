@@ -329,10 +329,31 @@ impl Panes {
     /// `group`の隣に空の区画を作る。すぐにタブを入れること。
     pub fn split(&mut self, group: GroupId, side: Side) -> GroupId {
         let new = self.new_id();
+        self.split_as(new, group, side)
+    }
+
+    fn split_as(&mut self, new: GroupId, group: GroupId, side: Side) -> GroupId {
         self.groups.insert(new, Group::default());
         insert_beside(&mut self.root, group, new, side);
         self.focus(new);
         new
+    }
+
+    /// `group`の隣の区画と、そこから見た`group`の向き。
+    pub fn beside(&self, group: GroupId) -> Option<(GroupId, Side)> {
+        beside(&self.root, group)
+    }
+
+    /// 消えた区画`group`を、`beside`で調べた場所に作り直す。残っていれば、そのまま返す。
+    /// 隣の区画もなければ、今使っている区画を返す。すぐにタブを入れること。
+    pub fn revive(&mut self, group: GroupId, beside: Option<(GroupId, Side)>) -> GroupId {
+        if self.groups.contains_key(&group) {
+            return group;
+        }
+        match beside.filter(|(other, _)| self.groups.contains_key(other)) {
+            Some((other, side)) => self.split_as(group, other, side),
+            None => self.focused(),
+        }
     }
 
     /// タブを`group`の隣の新しい区画に移す。
@@ -457,6 +478,26 @@ fn insert_beside(node: &mut Node, at: GroupId, new: GroupId, side: Side) -> bool
     }
     let mut children = split.children.iter_mut();
     children.any(|child| insert_beside(child, at, new, side))
+}
+
+fn beside(node: &Node, group: GroupId) -> Option<(GroupId, Side)> {
+    let Node::Split(split) = node else {
+        return None;
+    };
+    let is_target = |node: &Node| matches!(node, Node::Group(id) if *id == group);
+    let Some(index) = split.children.iter().position(is_target) else {
+        return split.children.iter().find_map(|child| beside(child, group));
+    };
+    let (other, side) = match (index, split.stacked) {
+        (0, false) => (1, Side::Left),
+        (0, true) => (1, Side::Up),
+        (_, false) => (index - 1, Side::Right),
+        (_, true) => (index - 1, Side::Down),
+    };
+    match split.children[other] {
+        Node::Group(id) => Some((id, side)),
+        Node::Split(_) => None,
+    }
 }
 
 fn remove(node: &mut Node, group: GroupId) {

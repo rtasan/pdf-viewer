@@ -37,6 +37,8 @@ const SIDEBAR_MIN: f32 = 120.0;
 const SIDEBAR_MAX_PART: f32 = 0.6;
 /// ページの外側の色。
 const BACKGROUND: Color32 = Color32::from_gray(0x50);
+/// 閉じたタブを覚えておく数。
+const MAX_CLOSED: usize = 20;
 
 /// 開いているPDF。何枚のタブで見ていても1つだけ持つ。
 struct Document {
@@ -95,6 +97,17 @@ struct Tie {
     spotlight: Option<Spotlight>,
 }
 
+/// 閉じたタブ。元の場所に戻すために覚えておく。
+struct Closed {
+    path: PathBuf,
+    place: Option<Spot>,
+    group: GroupId,
+    /// 区画の中で、左から何番目だったか。
+    index: usize,
+    /// 隣の区画と、そこから見た向き。区画ごと消えたときに、作り直すため。
+    beside: Option<(GroupId, Side)>,
+}
+
 pub struct Workspace {
     renderer: Renderer,
     history: History,
@@ -103,6 +116,8 @@ pub struct Workspace {
     documents: HashMap<DocId, Document>,
     viewers: HashMap<TabId, Viewer>,
     dragging: Option<TabId>,
+    /// 後に閉じたものほど後ろ。
+    closed: Vec<Closed>,
     /// 参照用区画のタブ。次の参照もここに出し、`Esc`で閉じる。
     reference: Option<TabId>,
     tie: Option<Tie>,
@@ -123,6 +138,7 @@ impl Workspace {
             documents: HashMap::new(),
             viewers: HashMap::new(),
             dragging: None,
+            closed: Vec::new(),
             reference: None,
             tie: None,
             typing: false,
@@ -134,6 +150,21 @@ impl Workspace {
     /// 今使っている区画で開く。その区画ですでに開いていれば、そのタブを表に出す。
     pub fn open(&mut self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let group = self.panes.focused();
+        let doc = self.open_document(path);
+        if let Some(tab) = self.tab_of(doc, group) {
+            self.activate(tab);
+            return;
+        }
+        let tab = self.panes.new_id();
+        let place = self.history.place(&self.documents[&doc].path);
+        self.add_viewer(tab, doc, place);
+        self.panes.open(tab, group);
+        self.reveal = Some(tab);
+    }
+
+    /// PDFを読み込み、開いたことを記録する。読めていなければ、読めたときに記録する。
+    fn open_document(&mut self, path: PathBuf) -> DocId {
         let doc = self.document(path);
         let document = self.documents.get_mut(&doc).expect("今作った");
         if matches!(document.sizes, Some(Ok(_))) {
@@ -142,17 +173,51 @@ impl Workspace {
             document.opening = true;
         }
         self.load(doc);
-        let group = self.panes.focused();
-        let tabs = &self.panes.group(group).tabs;
-        if let Some(tab) = tabs.iter().find(|tab| self.viewers[tab].doc == doc) {
-            self.activate(*tab);
-            return;
+        doc
+    }
+
+    /// `group`で`doc`を開いているタブ。
+    fn tab_of(&self, doc: DocId, group: GroupId) -> Option<TabId> {
+        let mut tabs = self.panes.group(group).tabs.iter().copied();
+        tabs.find(|tab| self.viewers[tab].doc == doc)
+    }
+
+    /// 元に戻せるように覚えてから閉じる。参照用のタブは一時的なものなので、覚えない。
+    fn dismiss(&mut self, tab: TabId) {
+        if let Some(group) = self
+            .panes
+            .group_of(tab)
+            .filter(|_| self.reference != Some(tab))
+        {
+            let viewer = &self.viewers[&tab];
+            let mut tabs = self.panes.group(group).tabs.iter();
+            self.closed.push(Closed {
+                path: self.documents[&viewer.doc].path.clone(),
+                place: viewer.place,
+                group,
+                index: tabs.position(|other| *other == tab).unwrap_or(0),
+                beside: self.panes.beside(group),
+            });
+            if self.closed.len() > MAX_CLOSED {
+                self.closed.remove(0);
+            }
         }
-        let tab = self.panes.new_id();
-        let place = self.history.place(&self.documents[&doc].path);
-        self.add_viewer(tab, doc, place);
-        self.panes.open(tab, group);
-        self.reveal = Some(tab);
+        self.close(tab);
+    }
+
+    /// 最後に閉じたタブを、元の場所に開き直す。そこで同じPDFを開いていたら、その前のものにする。
+    fn reopen(&mut self) {
+        while let Some(closed) = self.closed.pop() {
+            let group = self.panes.revive(closed.group, closed.beside);
+            let doc = self.open_document(closed.path);
+            if self.tab_of(doc, group).is_none() {
+                let tab = self.panes.new_id();
+                self.add_viewer(tab, doc, closed.place);
+                self.panes.insert(tab, group, closed.index);
+                self.reveal = Some(tab);
+                return;
+            }
+        }
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -421,7 +486,7 @@ impl Workspace {
         for action in actions {
             match action {
                 Action::Activate(tab) => self.activate(tab),
-                Action::Close(tab) => self.close(tab),
+                Action::Close(tab) => self.dismiss(tab),
                 Action::Drag(tab) => self.dragging = Some(tab),
                 Action::Keep => self.reference = None,
             }
@@ -575,6 +640,10 @@ impl Workspace {
         {
             self.close(tab);
         }
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        if ui.input_mut(|input| input.consume_key(shift, Key::T)) {
+            self.reopen();
+        }
         let (split, close) = (pressed(Key::Backslash), pressed(Key::W));
         let step = i32::from(pressed(Key::PageDown)) - i32::from(pressed(Key::PageUp));
         let Some(tab) = self.active() else {
@@ -590,7 +659,7 @@ impl Workspace {
             self.split(Side::Right);
         }
         if close {
-            self.close(tab);
+            self.dismiss(tab);
         }
     }
 
@@ -1206,15 +1275,20 @@ mod tests {
             self.frame(Vec::new(), Modifiers::NONE);
         }
 
+        /// `Ctrl`を押しながらキーを押す。
         fn key(&mut self, key: Key) {
+            self.press(key, Modifiers::COMMAND);
+        }
+
+        fn press(&mut self, key: Key, modifiers: Modifiers) {
             let event = egui::Event::Key {
                 key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: Modifiers::COMMAND,
+                modifiers,
             };
-            self.frame(vec![event], Modifiers::COMMAND);
+            self.frame(vec![event], modifiers);
             self.frame(Vec::new(), Modifiers::NONE);
         }
 
@@ -1349,6 +1423,56 @@ mod tests {
         screen.frame(Vec::new(), Modifiers::NONE);
         let again = screen.workspace.viewers[&tab].place.unwrap();
         assert!(again.top.page > 0, "{again:?}");
+    }
+
+    const REOPEN: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+
+    #[test]
+    fn 閉じたタブを逆の順に元の順番で開き直せる() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf", "c.pdf"]);
+        let middle = screen.id("b.pdf");
+        screen.workspace.activate(middle);
+        screen.key(Key::W);
+        screen.key(Key::W);
+        assert_eq!(screen.names(), ["*a.pdf"]);
+        screen.press(Key::T, REOPEN);
+        assert_eq!(screen.names(), ["a.pdf *c.pdf"]);
+        // 開き直す前に自分で開いていたら、増やさない。
+        screen.workspace.open(Path::new("b.pdf"));
+        screen.press(Key::T, REOPEN);
+        assert_eq!(screen.names(), ["a.pdf c.pdf *b.pdf"]);
+        assert!(screen.workspace.closed.is_empty());
+
+        for _ in 0..3 {
+            screen.key(Key::W);
+        }
+        assert_eq!(screen.names(), [""]);
+        for _ in 0..4 {
+            screen.press(Key::T, REOPEN);
+        }
+        assert_eq!(screen.names(), ["a.pdf c.pdf *b.pdf"]);
+    }
+
+    #[test]
+    fn 区画ごと閉じたタブは区画も元の側に作り直す() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.key(Key::Backslash);
+        let right = screen.workspace.active().unwrap();
+        let viewer = screen.workspace.viewers.get_mut(&right).unwrap();
+        viewer.scroll_to_part(0.5, 1.0);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let place = screen.workspace.viewers[&right].place;
+        assert!(place.unwrap().top.page > 0);
+
+        screen.key(Key::W);
+        assert_eq!(screen.names(), ["*a.pdf"]);
+        screen.press(Key::T, REOPEN);
+        assert_eq!(screen.names(), ["*a.pdf", "*a.pdf"]);
+        let again = screen.workspace.active().unwrap();
+        assert_eq!(screen.workspace.viewers[&again].place, place);
+        let rect = Rect::from_min_size(Pos2::ZERO, SCREEN);
+        let (groups, _) = screen.workspace.panes.layout(rect, SASH);
+        assert_eq!(groups[1].0, screen.workspace.panes.focused());
     }
 
     #[test]
