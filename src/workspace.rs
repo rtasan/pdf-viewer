@@ -170,6 +170,9 @@ impl Workspace {
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.receive();
+        for file in ui.input(|input| input.raw.dropped_files.clone()) {
+            self.open(file.path());
+        }
         self.keys(ui);
 
         let (groups, sashes) = self.panes.layout(ui.max_rect(), SASH);
@@ -838,6 +841,33 @@ mod tests {
         for (index, job) in four.iter().enumerate() {
             assert!(!four[..index].iter().any(|other| job.same_picture(other)));
         }
+    }
+
+    #[derive(Debug)]
+    struct Dropped(&'static str);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            Path::new(self.0)
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("読まない".to_owned())
+        }
+    }
+
+    #[test]
+    fn ウィンドウに落としたpdfは使っている区画で開く() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.key(Key::Backslash);
+        let input = egui::RawInput {
+            dropped_files: vec![Arc::new(Dropped("b.pdf")), Arc::new(Dropped("c.pdf"))],
+            ..Default::default()
+        };
+        let workspace = &mut screen.workspace;
+        let mut output = screen.ctx.run_ui(input, |ui| workspace.show(ui));
+        output.textures_delta.clear();
+        assert_eq!(screen.names(), ["*a.pdf", "a.pdf b.pdf *c.pdf"]);
     }
 
     #[test]

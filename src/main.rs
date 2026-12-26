@@ -6,10 +6,16 @@ mod layout;
 mod panes;
 mod pdfium;
 mod renderer;
+mod single;
 mod viewer;
 mod workspace;
 
-use std::{env, path::PathBuf, time::Instant};
+use std::{
+    env,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+    time::Instant,
+};
 
 use bench::Bench;
 use eframe::{
@@ -26,10 +32,25 @@ const WHEEL_ZOOM: f32 = 1.2;
 
 struct App {
     workspace: Workspace,
+    /// 後から起動した方が渡してくるPDF。
+    incoming: Receiver<Vec<PathBuf>>,
     bench: Option<Bench>,
 }
 
 impl eframe::App for App {
+    /// 最小化している間も呼ばれる。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for paths in self.incoming.try_iter() {
+            for path in &paths {
+                self.workspace.open(path);
+            }
+            if ctx.input(|input| input.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -77,6 +98,19 @@ fn main() -> eframe::Result {
         std::process::exit(2);
     }
 
+    let repaint = Repaint::default();
+    let incoming = if bench.is_some() {
+        // 測定は、開いているウィンドウに渡さず、いつも自分で行う。
+        mpsc::channel().1
+    } else {
+        let on_receive = repaint.clone();
+        let name = single::pipe_name();
+        match single::claim(&name, &paths, move || on_receive.request()) {
+            Some(incoming) => incoming,
+            None => return Ok(()),
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default().with_maximized(true),
         // 垂直同期は`wait_for_compositor`で行う。
@@ -86,7 +120,6 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
-    let repaint = Repaint::default();
     let on_event = repaint.clone();
     // 画面を作るのと同時にPDFを読み始め、最初の表示を早くする。
     let mut workspace = Workspace::new(Renderer::new(move || on_event.request()));
@@ -108,7 +141,11 @@ fn main() -> eframe::Result {
             // 上下の端に付く影は、資料の色を変えてしまうので消す。
             cc.egui_ctx
                 .all_styles_mut(|style| style.spacing.scroll.fade.strength = 0.0);
-            Ok(Box::new(App { workspace, bench }))
+            Ok(Box::new(App {
+                workspace,
+                incoming,
+                bench,
+            }))
         }),
     )
 }
