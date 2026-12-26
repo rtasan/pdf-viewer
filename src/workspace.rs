@@ -14,6 +14,7 @@ use eframe::egui::{
 
 use crate::{
     history::{History, Spot, Tab},
+    menu,
     outline::Outline,
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::PageSize,
@@ -60,6 +61,9 @@ struct Document {
 enum Action {
     Activate(TabId),
     Close(TabId),
+    /// 同じ区画の、ほかのタブを閉じる。
+    CloseOthers(TabId),
+    Reopen,
     Drag(TabId),
     /// 参照用のタブを、普通のタブにする。
     Keep,
@@ -203,6 +207,18 @@ impl Workspace {
             }
         }
         self.close(tab);
+    }
+
+    fn dismiss_others(&mut self, tab: TabId) {
+        let Some(group) = self.panes.group_of(tab) else {
+            return;
+        };
+        self.activate(tab);
+        for other in self.panes.group(group).tabs.clone() {
+            if other != tab {
+                self.dismiss(other);
+            }
+        }
     }
 
     /// 最後に閉じたタブを、元の場所に開き直す。そこで同じPDFを開いていたら、その前のものにする。
@@ -487,6 +503,8 @@ impl Workspace {
             match action {
                 Action::Activate(tab) => self.activate(tab),
                 Action::Close(tab) => self.dismiss(tab),
+                Action::CloseOthers(tab) => self.dismiss_others(tab),
+                Action::Reopen => self.reopen(),
                 Action::Drag(tab) => self.dragging = Some(tab),
                 Action::Keep => self.reference = None,
             }
@@ -816,8 +834,27 @@ impl Workspace {
         {
             actions.push(Action::Activate(tab));
         }
-        if self.dragging.is_none() {
-            response.on_hover_text(self.documents[&doc].path.display().to_string());
+        let path = &self.documents[&doc].path;
+        response.context_menu(|ui| {
+            if menu::item(ui, "閉じる", "Ctrl+W") {
+                actions.push(Action::Close(tab));
+            }
+            let others = self.panes.group(group).tabs.len() > 1;
+            ui.add_enabled_ui(others, |ui| {
+                if menu::item(ui, "ほかのタブを閉じる", "") {
+                    actions.push(Action::CloseOthers(tab));
+                }
+            });
+            ui.add_enabled_ui(!self.closed.is_empty(), |ui| {
+                if menu::item(ui, "閉じたタブを開き直す", "Ctrl+Shift+T") {
+                    actions.push(Action::Reopen);
+                }
+            });
+            ui.separator();
+            menu::file_items(ui, path);
+        });
+        if self.dragging.is_none() && !response.context_menu_opened() {
+            response.on_hover_text(path.display().to_string());
         }
         rect
     }
@@ -1451,6 +1488,27 @@ mod tests {
             screen.press(Key::T, REOPEN);
         }
         assert_eq!(screen.names(), ["a.pdf c.pdf *b.pdf"]);
+    }
+
+    #[test]
+    fn タブの右クリックからまとめて閉じて開き直せる() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf", "c.pdf"]);
+        let mut choose = |tab: &str, item: usize| {
+            let pos = screen.tab(tab);
+            screen.click(pos, egui::PointerButton::Secondary);
+            // 開いた大きさが決まるまで待つ。
+            (0..20).for_each(|_| screen.frame(Vec::new(), Modifiers::NONE));
+            let item = pos + Vec2::new(30.0, 16.0 + 20.0 * item as f32);
+            screen.click(item, egui::PointerButton::Primary);
+            (0..20).for_each(|_| screen.frame(Vec::new(), Modifiers::NONE));
+            screen.names()
+        };
+        assert_eq!(choose("a.pdf", 1), ["*a.pdf"]);
+        assert_eq!(choose("a.pdf", 2), ["a.pdf *c.pdf"]);
+        assert_eq!(choose("a.pdf", 2), ["a.pdf *b.pdf c.pdf"]);
+        assert_eq!(choose("c.pdf", 0), ["a.pdf *b.pdf"]);
+        // 右クリックだけでは、表のタブは変わらない。
+        assert_eq!(choose("a.pdf", 9), ["a.pdf *b.pdf"]);
     }
 
     #[test]

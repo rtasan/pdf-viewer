@@ -7,7 +7,7 @@ use std::{
 
 use eframe::egui::{self, FontId, Pos2, Rect, ScrollArea, Sense, UiBuilder, Vec2, text::LayoutJob};
 
-use crate::{history::History, outline::Outline, presence::Presence};
+use crate::{history::History, menu, outline::Outline, presence::Presence};
 
 pub const ROW_HEIGHT: f32 = 24.0;
 pub const FONT: f32 = 13.0;
@@ -456,12 +456,14 @@ fn show_menu(ui: &mut egui::Ui, history: &mut History, path: &str, pinned: bool)
     } else {
         "ピン留めする"
     };
-    if ui.button(pin).clicked() {
+    if menu::item(ui, pin, "") {
         history.set_pinned(Path::new(path), !pinned);
     }
-    if ui.button("履歴から削除（ファイルは残る）").clicked() {
+    if menu::item(ui, "履歴から削除（ファイルは残る）", "") {
         history.remove(Path::new(path));
     }
+    ui.separator();
+    menu::file_items(ui, Path::new(path));
 }
 
 /// 一番下の「設定」。押すと、項目を上に出す。
