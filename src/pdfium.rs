@@ -3,7 +3,8 @@
 //! PDFiumはスレッドセーフではない。`Document`は作ったスレッドだけで使う（`Send`ではない）。
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
     env,
     ffi::{c_char, c_int, c_void},
     ptr,
@@ -34,6 +35,8 @@ type Handle = *mut c_void;
 
 /// 文書の中へ飛ぶアクション。
 const GOTO: u32 = 1;
+/// ページに置かれているもののうち、文字のかたまり。
+const TEXT: c_int = 1;
 
 #[repr(C)]
 #[derive(Default)]
@@ -49,6 +52,77 @@ struct RectF {
     top: f32,
     right: f32,
     bottom: f32,
+}
+
+/// PDFの座標（左下が原点）での範囲。左、上、右、下の順。
+type Rect = [f64; 4];
+
+/// 両方を囲む範囲。
+fn union(a: Rect, b: Rect) -> Rect {
+    [
+        a[0].min(b[0]),
+        a[1].max(b[1]),
+        a[2].max(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
+/// 重なる部分。重ならなければ、左右か上下が逆になる。
+fn overlap(a: Rect, b: Rect) -> Rect {
+    [
+        a[0].max(b[0]),
+        a[1].min(b[1]),
+        a[2].min(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// 点をすべて囲む範囲。
+fn around(points: impl IntoIterator<Item = (f32, f32)>) -> Option<Rect> {
+    let points = points.into_iter().map(|(x, y)| (x.into(), y.into()));
+    points.map(|(x, y)| [x, y, x, y]).reduce(union)
+}
+
+/// 座標の変え方。PDFiumの`FS_MATRIX`と同じ並び。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Matrix {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+}
+
+impl Matrix {
+    const SAME: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    fn point(self, (x, y): (f32, f32)) -> (f32, f32) {
+        (
+            x * self.a + y * self.c + self.e,
+            x * self.b + y * self.d + self.f,
+        )
+    }
+
+    /// 先に`self`で変え、その後に`next`で変える。
+    fn then(self, next: Self) -> Self {
+        let (e, f) = next.point((self.e, self.f));
+        let turn = Self {
+            e: 0.0,
+            f: 0.0,
+            ..next
+        };
+        let ((a, b), (c, d)) = (turn.point((self.a, self.b)), turn.point((self.c, self.d)));
+        Self { a, b, c, d, e, f }
+    }
 }
 
 /// 使う関数だけを集めた表。`_lib`より長く使ってはいけない。
@@ -76,13 +150,22 @@ struct Api {
     count_chars: unsafe extern "C" fn(Handle) -> c_int,
     get_char: unsafe extern "C" fn(Handle, c_int) -> u32,
     char_box: unsafe extern "C" fn(Handle, c_int, *mut RectF) -> c_int,
+    ink_box: unsafe extern "C" fn(Handle, c_int, *mut f64, *mut f64, *mut f64, *mut f64) -> c_int,
+    char_object: unsafe extern "C" fn(Handle, c_int) -> Handle,
     is_generated: unsafe extern "C" fn(Handle, c_int) -> c_int,
-    count_rects: unsafe extern "C" fn(Handle, c_int, c_int) -> c_int,
-    get_rect: unsafe extern "C" fn(Handle, c_int, *mut f64, *mut f64, *mut f64, *mut f64) -> c_int,
+    page_box: unsafe extern "C" fn(Handle, *mut RectF) -> c_int,
     count_objects: unsafe extern "C" fn(Handle) -> c_int,
     get_object: unsafe extern "C" fn(Handle, c_int) -> Handle,
     object_type: unsafe extern "C" fn(Handle) -> c_int,
     object_bounds: unsafe extern "C" fn(Handle, *mut f32, *mut f32, *mut f32, *mut f32) -> c_int,
+    object_matrix: unsafe extern "C" fn(Handle, *mut Matrix) -> c_int,
+    count_inner: unsafe extern "C" fn(Handle) -> c_int,
+    get_inner: unsafe extern "C" fn(Handle, u32) -> Handle,
+    get_clip: unsafe extern "C" fn(Handle) -> Handle,
+    count_clips: unsafe extern "C" fn(Handle) -> c_int,
+    count_segments: unsafe extern "C" fn(Handle, c_int) -> c_int,
+    get_segment: unsafe extern "C" fn(Handle, c_int, c_int) -> Handle,
+    segment_point: unsafe extern "C" fn(Handle, *mut f32, *mut f32) -> c_int,
     next_link: unsafe extern "C" fn(Handle, *mut c_int, *mut Handle) -> c_int,
     link_rect: unsafe extern "C" fn(Handle, *mut RectF) -> c_int,
     link_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
@@ -153,13 +236,22 @@ impl Document {
                 count_chars: symbol!(b"FPDFText_CountChars\0"),
                 get_char: symbol!(b"FPDFText_GetUnicode\0"),
                 char_box: symbol!(b"FPDFText_GetLooseCharBox\0"),
+                ink_box: symbol!(b"FPDFText_GetCharBox\0"),
+                char_object: symbol!(b"FPDFText_GetTextObject\0"),
                 is_generated: symbol!(b"FPDFText_IsGenerated\0"),
-                count_rects: symbol!(b"FPDFText_CountRects\0"),
-                get_rect: symbol!(b"FPDFText_GetRect\0"),
+                page_box: symbol!(b"FPDF_GetPageBoundingBox\0"),
                 count_objects: symbol!(b"FPDFPage_CountObjects\0"),
                 get_object: symbol!(b"FPDFPage_GetObject\0"),
                 object_type: symbol!(b"FPDFPageObj_GetType\0"),
                 object_bounds: symbol!(b"FPDFPageObj_GetBounds\0"),
+                object_matrix: symbol!(b"FPDFPageObj_GetMatrix\0"),
+                count_inner: symbol!(b"FPDFFormObj_CountObjects\0"),
+                get_inner: symbol!(b"FPDFFormObj_GetObject\0"),
+                get_clip: symbol!(b"FPDFPageObj_GetClipPath\0"),
+                count_clips: symbol!(b"FPDFClipPath_CountPaths\0"),
+                count_segments: symbol!(b"FPDFClipPath_CountPathSegments\0"),
+                get_segment: symbol!(b"FPDFClipPath_GetPathSegment\0"),
+                segment_point: symbol!(b"FPDFPathSegment_GetPoint\0"),
                 next_link: symbol!(b"FPDFLink_Enumerate\0"),
                 link_rect: symbol!(b"FPDFLink_GetAnnotRect\0"),
                 link_dest: symbol!(b"FPDFLink_GetDest\0"),
@@ -250,6 +342,28 @@ struct Page {
     index: usize,
     handle: Handle,
     size: PageSize,
+    seen: OnceCell<Seen>,
+}
+
+/// ページに置かれているもののうち、切り抜かれずに見えている範囲。
+/// ほかの紙面から図を切り抜いて載せたPDFには、見えない部分も丸ごと入っている。
+#[derive(Default)]
+struct Seen {
+    /// 文字以外のもの（画像、線、埋め込んだ図）。
+    shapes: Vec<Rect>,
+    /// 一部か全部が見えない文字のかたまりと、見えている範囲。
+    clips: HashMap<Handle, Rect>,
+}
+
+impl Seen {
+    /// `object`に含まれる、`rect`にある文字が見えないか。
+    fn hides(&self, object: Handle, [left, top, right, bottom]: Rect) -> bool {
+        let (x, y) = (f64::midpoint(left, right), f64::midpoint(top, bottom));
+        let clip = self.clips.get(&object);
+        clip.is_some_and(|clip| {
+            !(clip[0]..=clip[2]).contains(&x) || !(clip[3]..=clip[1]).contains(&y)
+        })
+    }
 }
 
 impl Drop for Page {
@@ -261,7 +375,18 @@ impl Drop for Page {
 /// ページの文字。使い終わると閉じる。
 struct Text<'a> {
     api: &'a Api,
+    seen: &'a Seen,
     handle: Handle,
+}
+
+struct Letter {
+    char: char,
+    /// 字の形にかかわらず、行の高さいっぱいの枠。
+    rect: Rect,
+    /// PDFにはなく、PDFiumが補った空白や改行か。
+    generated: bool,
+    /// 切り抜かれて見えないか。
+    hidden: bool,
 }
 
 impl Drop for Text<'_> {
@@ -296,92 +421,199 @@ impl Page {
     }
 
     /// PDFiumの四角形を、左上が原点の範囲に直す。
-    fn areas(&self, rects: &[[f64; 4]]) -> Vec<Area> {
-        let area = |[left, top, right, bottom]: &[f64; 4]| self.area(*left, *top, *right, *bottom);
+    fn areas(&self, rects: &[Rect]) -> Vec<Area> {
+        let area = |[left, top, right, bottom]: &Rect| self.area(*left, *top, *right, *bottom);
         rects.iter().map(area).collect()
     }
 
     fn text(&self) -> Option<Text<'_>> {
         let handle = unsafe { (self.api.load_text)(self.handle) };
-        (!handle.is_null()).then_some(Text {
+        (!handle.is_null()).then(|| Text {
             api: &self.api,
+            seen: self.seen(),
             handle,
         })
     }
 
-    /// 文字以外（画像、線、埋め込んだ図）の範囲。
+    /// 文字以外（画像、線、埋め込んだ図）の、見えている範囲。
     fn shapes(&self) -> Vec<Area> {
-        const TEXT: c_int = 1;
-        let count = unsafe { (self.api.count_objects)(self.handle) };
-        let shape = |index| unsafe {
-            let object = (self.api.get_object)(self.handle, index);
-            if object.is_null() || (self.api.object_type)(object) == TEXT {
-                return None;
+        self.areas(&self.seen().shapes)
+    }
+
+    fn seen(&self) -> &Seen {
+        self.seen.get_or_init(|| {
+            let mut seen = Seen::default();
+            // 読めなければこのまま残り、どこも切り抜かれていないことになる。
+            let mut page = RectF {
+                left: f32::MIN,
+                top: f32::MAX,
+                right: f32::MAX,
+                bottom: f32::MIN,
+            };
+            unsafe {
+                (self.api.page_box)(self.handle, &mut page);
+                let page = [page.left, page.top, page.right, page.bottom].map(f64::from);
+                for index in 0..(self.api.count_objects)(self.handle) {
+                    let object = (self.api.get_object)(self.handle, index);
+                    let rect = self.look(object, Matrix::SAME, page, &mut seen.clips);
+                    if (self.api.object_type)(object) != TEXT {
+                        seen.shapes.extend(rect);
+                    }
+                }
+            }
+            seen
+        })
+    }
+
+    /// `object`の見えている範囲。埋め込んだ図は、中のものを1つずつ調べる。
+    /// `place`は、`object`の座標からページの座標への変え方。`limit`は、外側の切り抜きの枠。
+    unsafe fn look(
+        &self,
+        object: Handle,
+        place: Matrix,
+        limit: Rect,
+        clips: &mut HashMap<Handle, Rect>,
+    ) -> Option<Rect> {
+        const FORM: c_int = 5;
+        unsafe {
+            let limit = self.clip(object, place, limit);
+            let kind = (self.api.object_type)(object);
+            if kind == FORM {
+                let mut own = Matrix::SAME;
+                (self.api.object_matrix)(object, &mut own);
+                let place = own.then(place);
+                let inner = (0..(self.api.count_inner)(object)).filter_map(|index| {
+                    let inner = (self.api.get_inner)(object, index as u32);
+                    self.look(inner, place, limit, clips)
+                });
+                return inner.reduce(union);
             }
             let (mut l, mut b, mut r, mut t) = (0.0, 0.0, 0.0, 0.0);
-            let found = (self.api.object_bounds)(object, &mut l, &mut b, &mut r, &mut t);
-            (found != 0).then(|| self.area(l.into(), t.into(), r.into(), b.into()))
-        };
-        (0..count).filter_map(shape).collect()
+            if (self.api.object_bounds)(object, &mut l, &mut b, &mut r, &mut t) == 0 {
+                return None;
+            }
+            let whole = around([(l, b), (l, t), (r, b), (r, t)].map(|to| place.point(to)))?;
+            let rect = overlap(whole, limit);
+            if kind == TEXT && rect != whole {
+                clips.insert(object, limit);
+            }
+            (rect[0] <= rect[2] && rect[3] <= rect[1]).then_some(rect)
+        }
+    }
+
+    /// `limit`を、`object`の切り抜きの枠で狭める。四角形でない枠は、囲む四角形とみなす。
+    unsafe fn clip(&self, object: Handle, place: Matrix, limit: Rect) -> Rect {
+        /// これより複雑な枠は、読むのに時間がかかるので、ないものとみなす。
+        const COMPLEX: c_int = 64;
+        unsafe {
+            let clip = (self.api.get_clip)(object);
+            let corners = |path| {
+                let count = (self.api.count_segments)(clip, path);
+                let point = move |index| {
+                    let (mut x, mut y) = (0.0, 0.0);
+                    let segment = (self.api.get_segment)(clip, path, index);
+                    (self.api.segment_point)(segment, &mut x, &mut y);
+                    place.point((x, y))
+                };
+                let count = if count > COMPLEX { 0 } else { count };
+                around((0..count).map(point))
+            };
+            let paths = 0..(self.api.count_clips)(clip);
+            paths.filter_map(corners).fold(limit, overlap)
+        }
     }
 }
 
 impl Text<'_> {
-    /// 文字のかたまりの範囲。PDFの座標のまま、左、上、右、下の順で返す。
-    fn rects(&self) -> Vec<[f64; 4]> {
-        let count = unsafe { (self.api.count_rects)(self.handle, 0, -1) };
-        let rect = |index| unsafe {
+    fn count(&self) -> c_int {
+        unsafe { (self.api.count_chars)(self.handle) }.max(0)
+    }
+
+    /// PDFにはなく、PDFiumが補った空白や改行か。
+    fn is_generated(&self, index: c_int) -> bool {
+        unsafe { (self.api.is_generated)(self.handle, index) == 1 }
+    }
+
+    fn is_hidden(&self, index: c_int, rect: Rect) -> bool {
+        self.seen
+            .hides(unsafe { (self.api.char_object)(self.handle, index) }, rect)
+    }
+
+    /// 見えている文字のかたまり（1つの命令で書かれた文字）ごとに、字の形を囲む範囲を返す。
+    fn rects(&self) -> Vec<Rect> {
+        /// これより小さいものは、字の形がない。
+        const EMPTY: f64 = 0.01;
+        let mut found: Vec<(Handle, Rect)> = Vec::new();
+        for index in 0..self.count() {
             let [mut l, mut t, mut r, mut b] = [0.0; 4];
-            let found = (self.api.get_rect)(self.handle, index, &mut l, &mut t, &mut r, &mut b);
-            (found != 0).then_some([l, t, r, b])
-        };
-        (0..count).filter_map(rect).collect()
+            let object = unsafe {
+                (self.api.ink_box)(self.handle, index, &mut l, &mut r, &mut b, &mut t);
+                (self.api.char_object)(self.handle, index)
+            };
+            let empty = r - l < EMPTY || t - b < EMPTY;
+            if empty || self.is_generated(index) || self.seen.hides(object, [l, t, r, b]) {
+                continue;
+            }
+            match found.last_mut() {
+                Some((last, rect)) if *last == object => *rect = union(*rect, [l, t, r, b]),
+                _ => found.push((object, [l, t, r, b])),
+            }
+        }
+        found.into_iter().map(|(_, rect)| rect).collect()
     }
 
     /// 文字を、PDFに書かれた順に読む。
-    fn glyphs(&self, page: &Page) -> Vec<Glyph> {
-        let count = unsafe { (self.api.count_chars)(self.handle) }.max(0);
-        let codes: Vec<_> = (0..count)
-            .map(|index| unsafe { (self.api.get_char)(self.handle, index) })
-            .collect();
-        let glyph = |(index, char)| {
+    fn letters(&self) -> Vec<Letter> {
+        let code = |index| unsafe { (self.api.get_char)(self.handle, index) };
+        let codes: Vec<_> = (0..self.count()).map(code).collect();
+        let mut hidden = false;
+        let letter = |(index, char)| {
             let mut rect = RectF::default();
-            let generated = unsafe {
-                (self.api.char_box)(self.handle, index as c_int, &mut rect);
-                (self.api.is_generated)(self.handle, index as c_int) == 1
-            };
-            let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom].map(f64::from);
-            Glyph {
+            let index = index as c_int;
+            unsafe { (self.api.char_box)(self.handle, index, &mut rect) };
+            let rect = [rect.left, rect.top, rect.right, rect.bottom].map(f64::from);
+            let generated = self.is_generated(index);
+            // 補われた空白や改行は、前の文字に合わせる。
+            if !generated {
+                hidden = self.is_hidden(index, rect);
+            }
+            Letter {
                 char,
-                area: page.area(l, t, r, b),
+                rect,
                 generated,
+                hidden,
             }
         };
-        characters(&codes).into_iter().map(glyph).collect()
+        characters(&codes).into_iter().map(letter).collect()
     }
 
-    /// 文字と、その枠。PDFの座標のまま、左、上、右、下の順で返す。
-    fn boxes(&self) -> Vec<(char, [f64; 4])> {
-        let count = unsafe { (self.api.count_chars)(self.handle) }.max(0);
-        let code = |index| unsafe { (self.api.get_char)(self.handle, index) };
-        let codes: Vec<_> = (0..count).map(code).collect();
-        let own = |(index, char)| {
-            let mut rect = RectF::default();
-            unsafe { (self.api.char_box)(self.handle, index as c_int, &mut rect) };
-            let sides = [rect.left, rect.top, rect.right, rect.bottom];
-            (char, sides.map(f64::from))
+    /// 選んだり検索したりする文字。見えない文字は改行にして、前後の文字をつなげない。
+    fn glyphs(&self, page: &Page) -> Vec<Glyph> {
+        let glyph = |letter: Letter| {
+            let [left, top, right, bottom] = letter.rect;
+            Glyph {
+                char: if letter.hidden { '\n' } else { letter.char },
+                area: page.area(left, top, right, bottom),
+                generated: letter.generated || letter.hidden,
+            }
         };
-        characters(&codes).into_iter().map(own).collect()
+        self.letters().into_iter().map(glyph).collect()
+    }
+
+    /// 見えている文字と、その枠。
+    fn boxes(&self) -> Vec<(char, Rect)> {
+        let letters = self.letters().into_iter().filter(|letter| !letter.hidden);
+        letters.map(|letter| (letter.char, letter.rect)).collect()
     }
 }
 
-/// 四角形の中の、最初の何文字かを読む。`rect`も`boxes`も、PDFの座標の左、上、右、下。
-fn read(boxes: &[(char, [f64; 4])], rect: [f64; 4]) -> String {
+/// 四角形の中の、最初の何文字かを読む。
+fn read(boxes: &[(char, Rect)], rect: Rect) -> String {
     const LIMIT: usize = 64;
     let [left, top, right, bottom] = rect;
     let height = f64::midpoint(top, bottom);
     // 文字の枠は、字の形にかかわらず行の高さいっぱいにある。
-    let inside = |(_, [l, t, r, b]): &&(char, [f64; 4])| {
+    let inside = |(_, [l, t, r, b]): &&(char, Rect)| {
         (left..=right).contains(&f64::midpoint(*l, *r)) && (*b..=*t).contains(&height)
     };
     let chars = boxes.iter().filter(inside).map(|(char, _)| char);
@@ -440,6 +672,7 @@ impl Document {
                 index,
                 handle,
                 size,
+                seen: OnceCell::new(),
             })
         };
         pages.push(Rc::clone(&page));
@@ -696,6 +929,62 @@ mod tests {
         assert!(reason(4).contains("パスワード"));
         assert!(reason(5).contains("暗号化"));
         assert!(reason(1).contains("エラー1"));
+    }
+
+    /// 元の紙面の、`(20, 20)`から`(120, 80)`までだけを切り抜いて、1ページ目に載せたPDF。
+    /// 線は切り抜きの外まで続き、「hidden」の行は切り抜きの外にある。
+    fn clipped() -> Vec<u8> {
+        let page = "BT /F 10 Tf 20 150 Td (before) Tj ET \
+                    q 20 20 100 60 re W n 1 0 0 1 10 0 cm /X Do Q \
+                    BT /F 10 Tf 20 5 Td (after) Tj ET";
+        let inner = "0 50 m 400 50 l S BT /F 10 Tf 20 60 Td (shown) Tj 0 60 Td (hidden) Tj ET";
+        let font = "/Resources << /Font << /F 5 0 R >> /XObject << /X 6 0 R >> >>";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] {font} /Contents 4 0 R >>"
+            ),
+            format!("<< /Length {} >> stream\n{page}\nendstream", page.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 400 400] {font} /Length {} >> stream\n{inner}\nendstream",
+                inner.len()
+            ),
+        ];
+        let mut file = "%PDF-1.7\n".to_owned();
+        let mut places = String::new();
+        for (index, object) in objects.iter().enumerate() {
+            places += &format!("{:010} 00000 n \n", file.len());
+            file += &format!("{} 0 obj {object} endobj\n", index + 1);
+        }
+        let (count, start) = (objects.len() + 1, file.len());
+        file += &format!("xref\n0 {count}\n0000000000 65535 f \n{places}");
+        file += &format!("trailer << /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF");
+        file.into_bytes()
+    }
+
+    #[test]
+    fn 切り抜かれて見えない部分は数えない() {
+        let dll = ".deps/pdfium/bin/pdfium.dll";
+        if !std::path::Path::new(dll).exists() {
+            println!("PDFiumがないので、確かめない");
+            return;
+        }
+        let beside = env::current_exe().unwrap().with_file_name("pdfium.dll");
+        if !beside.exists() {
+            std::fs::copy(dll, beside).unwrap();
+        }
+        let document = Document::open(clipped()).unwrap();
+        assert_eq!(document.text(0).copy(0..usize::MAX), "before\nshown\nafter");
+        let page = document.page(0).unwrap();
+        let shapes = page.shapes();
+        let [line] = shapes.as_slice() else {
+            panic!("図形が1つではない: {shapes:?}");
+        };
+        // 切り抜きの枠は、左上を原点にすると、上から120～180にある。
+        assert!((line.left - 20.0).abs() < 0.1 && (line.right - 120.0).abs() < 0.1);
+        assert!(line.top > 120.0 && line.bottom < 180.0, "{line:?}");
     }
 
     #[test]
