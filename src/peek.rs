@@ -1,17 +1,19 @@
 //! リンクに触れたときに、参照先の周りを見せる小窓。
 
-use eframe::egui::{
-    self, Color32, ColorImage, Pos2, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
-};
+use eframe::egui::{self, Color32, Rect, Stroke, StrokeKind, UiBuilder, Vec2};
 
 use crate::{
     layout::{Region, Span, page_height},
     pdfium::PageSize,
     target::{Area, Destination},
+    viewer::{Viewer, Wanted},
+    workspace::BACKGROUND,
 };
 
 /// 触れてから出すまでの時間（秒）。通り過ぎただけでは出さない。
 const DELAY: f64 = 0.3;
+/// リンクと小窓のどちらからも離れてから、消すまでの時間（秒）。その間に、小窓の上へ移れる。
+const LINGER: f64 = 0.3;
 /// 参照先の周りに見せる幅と、見せる範囲の最小の大きさ（ポイント）。
 const PADDING: f32 = 12.0;
 pub const LEAST: Vec2 = Vec2::new(180.0, 90.0);
@@ -36,8 +38,8 @@ pub struct Shot {
     /// ページ全体の幅と、その中で描く範囲。
     pub width: usize,
     pub region: Region,
-    /// 描いた画像の中で、参照先のある所。ほとんどを占めるなら`None`。
-    pub target: Option<Rect>,
+    /// 印を付ける範囲。参照先がほとんどを占めるなら`None`。
+    pub mark: Option<Area>,
 }
 
 /// 参照先の周りの、小窓に出す部分を決める。`own`は参照先で、`column`はその段の幅まで広げた範囲。
@@ -65,16 +67,10 @@ pub fn shoot(own: Area, column: Area, size: PageSize, limit: Limit) -> Shot {
         x: span(left, across, width),
         y: span(top, down, page_height(size, width)),
     };
-    let corner = Pos2::new(region.x.start as f32, region.y.start as f32);
-    let target = Rect::from_min_max(
-        Pos2::new(own.left, own.top) * unit - corner.to_vec2(),
-        Pos2::new(own.right, own.bottom) * unit - corner.to_vec2(),
-    );
-    let target = (own.height() < down * 0.6).then_some(target);
     Shot {
         width,
         region,
-        target,
+        mark: (own.height() < down * 0.6).then_some(own),
     }
 }
 
@@ -85,7 +81,18 @@ pub struct Peek {
     pub to: Destination,
     since: f64,
     asked: bool,
-    picture: Option<(TextureHandle, Option<Rect>)>,
+    /// リンクと小窓のどちらからも離れた時刻。
+    left: Option<f64>,
+    window: Option<Window>,
+}
+
+/// 出ている小窓。中身は、本文と同じように動かせる。
+struct Window {
+    viewer: Box<Viewer>,
+    size: Vec2,
+    mark: Option<Area>,
+    /// 最後に出した所。
+    rect: Rect,
 }
 
 impl Peek {
@@ -96,8 +103,31 @@ impl Peek {
             to,
             since: now,
             asked: false,
-            picture: None,
+            left: None,
+            window: None,
         }
+    }
+
+    /// 次のフレームでも出しておくか。`touched`は、今リンクに触れているか。
+    pub fn stays(&mut self, ctx: &egui::Context, touched: bool) -> bool {
+        let Some(window) = &self.window else {
+            return touched;
+        };
+        let (now, inside, pressed) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            // つかんで動かしている間は、外に出ても離れたとみなさない。
+            let held = pointer.primary_down().then(|| pointer.press_origin());
+            let at = held.flatten().or(pointer.latest_pos());
+            let inside = at.is_some_and(|at| window.rect.contains(at));
+            (input.time, inside, pointer.any_pressed())
+        });
+        if touched || inside {
+            self.left = None;
+            return true;
+        }
+        let left = LINGER - (now - *self.left.get_or_insert(now));
+        ctx.request_repaint_after_secs(left.max(0.0) as f32);
+        left > 0.0 && !pressed
     }
 
     /// 触れてしばらくたったら、1回だけ小窓の大きさの決まりを返す。`zoom`は、本文の1ポイントの大きさ。
@@ -118,37 +148,64 @@ impl Peek {
         })
     }
 
-    pub fn drawn(&mut self, ctx: &egui::Context, image: ColorImage, target: Option<Rect>) {
-        let texture = ctx.load_texture("peek", image, TextureOptions::LINEAR);
-        self.picture = Some((texture, target));
+    /// 描けたので、次のフレームから出す。`size`は小窓の大きさ（ポイント）。
+    pub fn drawn(&mut self, viewer: Viewer, size: Vec2, mark: Option<Area>) {
+        self.window = Some(Window {
+            viewer: Box::new(viewer),
+            size,
+            mark,
+            rect: Rect::NOTHING,
+        });
     }
 
-    #[cfg(test)]
-    pub fn is_drawn(&self) -> bool {
-        self.picture.is_some()
+    /// 小窓の中身。
+    pub fn viewer(&self) -> Option<&Viewer> {
+        self.window.as_ref().map(|window| &*window.viewer)
     }
 
-    /// 描けていれば、`link`のそばに出す。
-    pub fn show(&self, ui: &egui::Ui, link: Rect, light: Color32) {
-        let Some((texture, target)) = &self.picture else {
-            return;
+    pub fn viewer_mut(&mut self) -> Option<&mut Viewer> {
+        self.window.as_mut().map(|window| &mut *window.viewer)
+    }
+
+    /// 描けていれば、`link`のそばに出す。描いてほしいページを返す。
+    pub fn show(
+        &mut self,
+        ui: &egui::Ui,
+        link: Rect,
+        light: Color32,
+        budget: &mut usize,
+    ) -> Wanted {
+        let Some(window) = &mut self.window else {
+            return Wanted::new();
         };
         let scale = ui.pixels_per_point();
-        let size = texture.resolution_vec2() / scale;
-        let rect = beside(link, size, ui.ctx().content_rect(), scale);
-        let id = egui::Id::unique("peek");
-        let layer = egui::LayerId::new(egui::Order::Tooltip, id);
-        let painter = ui.ctx().layer_painter(layer);
-        let visuals = ui.visuals();
-        painter.add(visuals.popup_shadow.as_shape(rect, 2.0));
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        painter.image(texture.id(), rect, uv, Color32::WHITE);
-        if let Some(target) = target {
-            let target = (*target / scale).translate(rect.min.to_vec2());
-            painter.rect_filled(target.expand(2.0).intersect(rect), 2.0, light);
-        }
-        let border = Stroke::new(1.0, Color32::from_gray(0x60));
-        painter.rect_stroke(rect, 2.0, border, StrokeKind::Outside);
+        let rect = beside(link, window.size, ui.ctx().content_rect(), scale);
+        window.rect = rect;
+        // 重ねた面にすると、小窓の上での操作が下の本文に届かない。
+        let area = egui::Area::new(egui::Id::unique(("peek", window.viewer.tab)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .constrain(false)
+            .fade_in(false);
+        let shown = area.show(ui.ctx(), |ui| {
+            ui.allocate_rect(rect, egui::Sense::hover());
+            let shadow = ui.visuals().popup_shadow.as_shape(rect, 2.0);
+            ui.painter().add(shadow);
+            ui.painter().rect_filled(rect, 0.0, BACKGROUND);
+            let mut inner = ui.new_child(UiBuilder::new().max_rect(rect));
+            inner.shrink_clip_rect(rect);
+            let viewer = &mut window.viewer;
+            let wanted = viewer.show(&mut inner, false, budget);
+            let mark = window.mark;
+            if let Some(mark) = mark.and_then(|own| viewer.on_screen(self.to.page, own, scale)) {
+                inner.painter().rect_filled(mark.expand(2.0), 2.0, light);
+            }
+            let border = Stroke::new(1.0, Color32::from_gray(0x60));
+            ui.painter()
+                .rect_stroke(rect, 2.0, border, StrokeKind::Outside);
+            wanted
+        });
+        shown.inner
     }
 }
 
@@ -171,6 +228,7 @@ fn beside(link: Rect, size: Vec2, window: Rect, scale: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Pos2;
 
     const A4: PageSize = PageSize {
         width: 600.0,
@@ -200,8 +258,7 @@ mod tests {
         let shot = shoot(own, own, A4, LIMIT);
         assert_eq!((shot.width, size(&shot)), (1200, (548, 180)));
         assert_eq!((shot.region.x.start, shot.region.y.start), (576, 176));
-        let target = Rect::from_min_max(Pos2::new(24.0, 24.0), Pos2::new(524.0, 96.0));
-        assert_eq!(shot.target, Some(target));
+        assert_eq!(shot.mark, Some(own));
     }
 
     #[test]
@@ -210,8 +267,7 @@ mod tests {
         let column = area(300.0, 100.0, 550.0, 112.0);
         let shot = shoot(own, column, A4, LIMIT);
         assert_eq!((shot.region.x.start, size(&shot)), (576, (548, 180)));
-        let target = Rect::from_min_max(Pos2::new(24.0, 24.0), Pos2::new(124.0, 48.0));
-        assert_eq!(shot.target, Some(target));
+        assert_eq!(shot.mark, Some(own));
     }
 
     #[test]
@@ -220,7 +276,7 @@ mod tests {
         let shot = shoot(own, own, A4, LIMIT);
         let (across, down) = size(&shot);
         assert!(across <= 1000 && (495..=501).contains(&down), "{shot:?}");
-        assert_eq!(shot.target, None);
+        assert_eq!(shot.mark, None);
     }
 
     #[test]

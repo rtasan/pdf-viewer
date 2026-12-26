@@ -12,14 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{ColorImage, Context, Rect};
+use eframe::egui::{ColorImage, Context};
 
 use crate::{
     layout::{Region, Span, page_height},
     outline::Heading,
     panes::TabId,
     pdfium::{Document, PageSize, Raster},
-    peek::{LEAST, Limit, shoot},
+    peek::{LEAST, Limit, Shot, shoot},
     target::{Destination, Link, Spotlight},
     text::PageText,
     watch::{self, Watch},
@@ -92,8 +92,7 @@ pub enum Event {
         tab: TabId,
         to: Destination,
         image: ColorImage,
-        /// 画像の中で、参照先のある所。
-        target: Option<Rect>,
+        shot: Shot,
     },
     /// 飛び先の範囲。
     Found {
@@ -414,7 +413,7 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
                 tab,
                 to,
                 image: ColorImage::from_rgba_premultiplied(size, &raster.rgba),
-                target: shot.target,
+                shot,
             })
         }
         Ask::Outline => {
