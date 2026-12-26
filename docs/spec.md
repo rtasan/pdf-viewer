@@ -63,7 +63,7 @@
 
 ## 技術
 
-- 画面: Rust + egui（試作で確認してから確定）。タブと分割は自作する（[理由](decisions/0002-tabs.md)）
+- 画面: Rust + egui（[理由](decisions/0003-egui.md)）。タブと分割は自作する（[理由](decisions/0002-tabs.md)）
 - PDFエンジン: PDFium（[理由](decisions/0001-pdf-engine.md)）。後から差し替えられるように、画面側と分離する
 
 ## 作る順番
