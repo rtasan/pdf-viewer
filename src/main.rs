@@ -16,6 +16,8 @@ mod renderer;
 mod search;
 mod sidebar;
 mod single;
+#[cfg(test)]
+mod stage;
 mod target;
 mod text;
 mod viewer;
@@ -99,6 +101,19 @@ impl eframe::App for App {
     }
 }
 
+/// 文字の種類と、入力の決まりを整える。
+fn prepare(ctx: &egui::Context) {
+    fonts::install(ctx);
+    ctx.options_mut(|options| {
+        options.input_options.line_scroll_speed = WHEEL_STEP;
+        options.input_options.scroll_zoom_speed = WHEEL_ZOOM.ln() / WHEEL_STEP;
+        // `Ctrl++`などは、画面の部品ではなくページの拡大に使う。
+        options.zoom_with_keyboard = false;
+    });
+    // 上下の端に付く影は、資料の色を変えてしまうので消す。
+    ctx.all_styles_mut(|style| style.spacing.scroll.fade.strength = 0.0);
+}
+
 fn main() -> eframe::Result {
     let mut bench = None;
     let mut wheel_bench = None;
@@ -169,18 +184,9 @@ fn main() -> eframe::Result {
         "pdf-viewer",
         options,
         Box::new(move |cc| {
-            fonts::install(&cc.egui_ctx);
+            prepare(&cc.egui_ctx);
             repaint.attach(cc.egui_ctx.clone());
             clipboard::prepare(&cc.egui_ctx);
-            cc.egui_ctx.options_mut(|options| {
-                options.input_options.line_scroll_speed = WHEEL_STEP;
-                options.input_options.scroll_zoom_speed = WHEEL_ZOOM.ln() / WHEEL_STEP;
-                // `Ctrl++`などは、画面の部品ではなくページの拡大に使う。
-                options.zoom_with_keyboard = false;
-            });
-            // 上下の端に付く影は、資料の色を変えてしまうので消す。
-            cc.egui_ctx
-                .all_styles_mut(|style| style.spacing.scroll.fade.strength = 0.0);
             Ok(Box::new(App {
                 workspace,
                 incoming,
