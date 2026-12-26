@@ -949,7 +949,11 @@ impl Workspace {
     /// 参照用区画に出した参照先を、押したリンクと線でつなぐ。
     fn show_tie(&self, ui: &egui::Ui, places: &[&Place]) {
         if let Some((link, target, spotlight)) = self.tied(places, ui.pixels_per_point()) {
-            tie::show(ui.painter(), link, target, !spotlight.band);
+            // 参照先の中での割合から、画面での高さに直す。
+            let Area { top, bottom, .. } = spotlight.area;
+            let part = (spotlight.gap - top) / (bottom - top).max(0.1);
+            let at = target.mark.min.y + target.mark.height() * part;
+            tie::show(ui.painter(), link, target, at, !spotlight.band);
         }
     }
 
@@ -1898,8 +1902,12 @@ mod tests {
         screen.button(pos, egui::PointerButton::Primary, false, ctrl);
         // 描画スレッドの代わりに、飛び先を答える。
         if let Some(tab) = screen.workspace.reference {
-            let (page, band) = (5, false);
-            let spotlight = Spotlight { page, area, band };
+            let spotlight = Spotlight {
+                page: 5,
+                area,
+                band: false,
+                gap: area.top,
+            };
             let found = Event::Found { tab, to, spotlight };
             screen.workspace.handle(&screen.ctx, found);
         }
