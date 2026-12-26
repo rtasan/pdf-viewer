@@ -618,6 +618,8 @@ impl Document {
     pub fn spotlight(&self, to: Destination) -> Option<Spotlight> {
         /// 横帯の、飛び先より上と下の高さ（ポイント）。
         const BAND: (f32, f32) = (2.0, 16.0);
+        /// 行の書き出しとして読む、文字のかたまりの数。
+        const PARTS: usize = 6;
         let page = self.page(to.page)?;
         let point = page.point(to.x.unwrap_or(0.0).into(), to.y.unwrap_or(0.0).into());
         let x = to.x.map(|_| point.0.clamp(0.0, page.size.width));
@@ -627,7 +629,7 @@ impl Document {
             let rects = text.rects();
             let areas = page.areas(&rects);
             let boxes = text.boxes();
-            // 推定では行にまとめた範囲を渡されるので、その中で最初のかたまりから読む。
+            // 推定では行にまとめた範囲を渡されるので、その中のかたまりを左から順に読む。
             let read = |line: Area| {
                 let inside = rects.iter().zip(&areas).filter(|(_, area)| {
                     line.contains(
@@ -635,8 +637,11 @@ impl Document {
                         (area.top + area.bottom) / 2.0,
                     )
                 });
-                let first = inside.min_by(|a, b| a.1.left.total_cmp(&b.1.left));
-                first.map_or_else(String::new, |(rect, _)| read(&boxes, *rect))
+                let mut inside: Vec<_> = inside.collect();
+                inside.sort_by(|a, b| a.1.left.total_cmp(&b.1.left));
+                let parts = inside.iter().take(PARTS);
+                let parts: Vec<_> = parts.map(|(rect, _)| read(&boxes, **rect)).collect();
+                parts.join(" ")
             };
             estimate(x, y, &areas, &page.shapes(), read)
         });
