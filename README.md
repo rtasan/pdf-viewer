@@ -6,7 +6,7 @@ Windows用の、自分専用の軽いPDF閲覧アプリ。1つのウィンドウ
 - 重い資料でもスクロールが滑らか
 - 最近開いたPDFをフォルダ別に表示する
 
-現在は設計段階で、動くものはまだない。仕様は[docs/spec.md](docs/spec.md)を参照。
+現在は試作の段階で、PDFを1つ開いてスクロールできるだけ。仕様は[docs/spec.md](docs/spec.md)を参照。
 
 ## 開発
 
@@ -14,5 +14,11 @@ Windows用の、自分専用の軽いPDF閲覧アプリ。1つのウィンドウ
 - やったことの記録: [Pull requests](https://github.com/rtasan/pdf-viewer/pulls?q=is%3Apr)
 - 大きな決定の理由: [docs/decisions](docs/decisions/)
 - AIに守らせるルール: [CLAUDE.md](CLAUDE.md)
+
+最初に1回だけ`pwsh scripts/get-pdfium.ps1`でPDFiumを取得する。その後は次のコマンドで動かす。
+
+```powershell
+cargo run --release -- "PDFの場所"
+```
 
 チェックは`pwsh scripts/check.ps1`で実行する。GitHub Actionsでも同じものが動く。

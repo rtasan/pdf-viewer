@@ -7,3 +7,7 @@ publish = false
 [workspace]
 members = ["tools/testpdf"]
 exclude = ["tools/enginebench"]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+libloading = "0.9.1"
