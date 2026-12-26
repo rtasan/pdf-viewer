@@ -158,6 +158,21 @@ pub fn estimate(
     Some(entry(line, &lines))
 }
 
+/// `area`を、すぐ下に続く同じ段の文章の、左右の端まで広げる。`down`は、上端から調べる高さ。
+pub fn column(area: Area, down: f32, texts: &[Area]) -> Area {
+    let bottom = area.bottom.max(area.top + down);
+    let near = |text: &&Area| text.bottom > area.top && text.top < bottom;
+    let lines = lines(texts.iter().filter(near).copied().collect(), |_| {
+        String::new()
+    });
+    let own = lines.into_iter().filter(|line| line.beside(area) > 0.0);
+    own.fold(area, |whole, line| Area {
+        left: whole.left.min(line.left),
+        right: whole.right.max(line.right),
+        ..whole
+    })
+}
+
 fn above_only(shapes: &[Area], bottom: f32) -> Vec<Area> {
     let above = |shape: &&Area| shape.bottom <= bottom + 2.0;
     shapes.iter().filter(above).copied().collect()
@@ -486,6 +501,23 @@ mod tests {
         let shapes = [area(80.0, 102.0, 280.0, 200.0)];
         let found = estimate(Some(72.0), 100.0, &texts, &shapes, caption(text));
         assert_eq!(found, Some(area(80.0, 102.0, 280.0, 220.0)));
+    }
+
+    #[test]
+    fn 見出しは下に続く文章の幅まで広げ隣の段は含めない() {
+        let heading = area(308.0, 100.0, 360.0, 112.0);
+        let texts = [
+            heading,
+            area(308.0, 130.0, 340.0, 140.0),
+            area(343.0, 130.0, 520.0, 140.0),
+            area(308.0, 146.0, 518.0, 156.0),
+            // 左の段と、離れた下にある幅の広い文章。
+            area(72.0, 130.0, 298.0, 140.0),
+            area(72.0, 300.0, 520.0, 310.0),
+        ];
+        let own = column(heading, 90.0, &texts);
+        assert_eq!(own, area(308.0, 100.0, 520.0, 112.0));
+        assert_eq!(column(heading, 90.0, &[]), heading);
     }
 
     #[test]

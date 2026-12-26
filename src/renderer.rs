@@ -12,13 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{ColorImage, Context};
+use eframe::egui::{ColorImage, Context, Rect};
 
 use crate::{
     layout::{Region, Span, page_height},
     outline::Heading,
     panes::TabId,
     pdfium::{Document, PageSize, Raster},
+    peek::{LEAST, Limit, shoot},
     target::{Destination, Link, Spotlight},
     text::PageText,
     watch::{self, Watch},
@@ -80,6 +81,13 @@ pub enum Event {
         doc: DocId,
         headings: Vec<Heading>,
     },
+    Peeked {
+        tab: TabId,
+        to: Destination,
+        image: ColorImage,
+        /// 画像の中で、参照先のある所。
+        target: Option<Rect>,
+    },
     /// 飛び先の範囲。
     Found {
         tab: TabId,
@@ -100,6 +108,8 @@ pub enum Ask {
     Outline,
     /// 目次の見出しで光らせる範囲。
     Heading(usize),
+    /// 参照先の周りの、小窓に出す画像。
+    Peek(Destination, Limit),
 }
 
 #[derive(Debug)]
@@ -370,6 +380,21 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
         Ask::Spotlight(to) => {
             let spotlight = document.spotlight(to)?;
             Some(Event::Found { tab, spotlight })
+        }
+        Ask::Peek(to, limit) => {
+            let spotlight = document.spotlight(to)?;
+            let size = document.sizes()[to.page];
+            let column = document.column(spotlight, LEAST.y);
+            let shot = shoot(spotlight.area, column, size, limit);
+            let height = page_height(size, shot.width);
+            let raster = document.render(to.page, shot.width, height, shot.region);
+            let size = [shot.region.x.len(), shot.region.y.len()];
+            Some(Event::Peeked {
+                tab,
+                to,
+                image: ColorImage::from_rgba_premultiplied(size, &raster.rgba),
+                target: shot.target,
+            })
         }
         Ask::Outline => {
             let headings = document.outline();

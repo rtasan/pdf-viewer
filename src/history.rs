@@ -58,6 +58,8 @@ pub type Session = Saved<Tab>;
 struct Settings {
     /// 前回のタブと分割を復元するか。
     restore: bool,
+    /// リンクに触れたら、参照先を小窓に出すか。
+    peek: bool,
     sidebar: SidebarState,
 }
 
@@ -65,6 +67,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             restore: true,
+            peek: false,
             sidebar: SidebarState::default(),
         }
     }
@@ -271,6 +274,18 @@ impl History {
     pub fn set_restores(&mut self, restore: bool) {
         if self.record.settings.restore != restore {
             self.record.settings.restore = restore;
+            self.changed();
+        }
+    }
+
+    /// リンクに触れたら、参照先を小窓に出すか。
+    pub fn peeks(&self) -> bool {
+        self.record.settings.peek
+    }
+
+    pub fn set_peeks(&mut self, peek: bool) {
+        if self.record.settings.peek != peek {
+            self.record.settings.peek = peek;
             self.changed();
         }
     }
@@ -544,12 +559,14 @@ mod tests {
         history.remove(a);
         assert!(history.pinned().is_empty());
         history.set_restores(false);
+        assert!(!history.peeks());
+        history.set_peeks(true);
         history.toggle_collapsed(r"C:\資料\Out");
         history.finish();
 
         let history = History::load(&folder.0);
         assert_eq!(history.files().collect::<Vec<_>>(), ["b.pdf", "c.pdf"]);
-        assert!(!history.restores());
+        assert!(!history.restores() && history.peeks());
         assert!(history.is_collapsed(r"c:\資料\out"));
     }
 

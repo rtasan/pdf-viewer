@@ -94,7 +94,7 @@ impl Sidebar {
         let ui = &mut ui;
         let (split, setting) = (rect.min.y + SWITCH_HEIGHT, rect.max.y - SETTING_HEIGHT);
         show_switch(ui, rect.with_max_y(split), history);
-        show_setting(ui, rect.with_min_y(setting), history);
+        show_settings(ui, rect.with_min_y(setting), history);
         let top = rect.min.y + LIST_TOP;
         let filter = Rect::from_x_y_ranges(rect.x_range(), split..=top);
         let list = Rect::from_x_y_ranges(rect.x_range(), top..=setting);
@@ -464,21 +464,40 @@ fn show_menu(ui: &mut egui::Ui, history: &mut History, path: &str, pinned: bool)
     }
 }
 
-fn show_setting(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
-    let line = ui.visuals().widgets.noninteractive.bg_stroke;
-    ui.painter().hline(rect.x_range(), rect.min.y, line);
-    let rect = rect.shrink2(Vec2::new(PADDING, 0.0));
-    let mut ui = ui.new_child(
-        UiBuilder::new()
-            .id_salt("setting")
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    let mut restore = history.restores();
-    let text = egui::RichText::new("前回のタブと分割を復元").size(FOLDER_FONT);
-    if ui.checkbox(&mut restore, text).changed() {
-        history.set_restores(restore);
+/// 一番下の「設定」。押すと、項目を上に出す。
+fn show_settings(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
+    let visuals = ui.visuals().clone();
+    let line = visuals.widgets.noninteractive.bg_stroke;
+    let response = ui.interact(rect, egui::Id::unique("settings"), Sense::click());
+    let popup = egui::Popup::menu(&response)
+        .align(egui::RectAlign::TOP_START)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if response.hovered() || popup.is_open() {
+        ui.painter().rect_filled(rect, 0.0, line.color);
     }
+    ui.painter().hline(rect.x_range(), rect.min.y, line);
+    let left = rect.left_center() + Vec2::new(PADDING, 0.0);
+    let font = FontId::proportional(FOLDER_FONT);
+    let color = visuals.text_color();
+    ui.painter()
+        .text(left, egui::Align2::LEFT_CENTER, "設定", font, color);
+    popup.show(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let mut check = |text, mut on: bool| {
+            let text = egui::RichText::new(text).size(FONT);
+            ui.checkbox(&mut on, text).changed().then_some(on)
+        };
+        if let Some(on) = check(
+            "起動したとき、前回のタブと分割を復元する",
+            history.restores(),
+        ) {
+            history.set_restores(on);
+        }
+        if let Some(on) = check("リンクに触れたら、参照先を小窓に出す", history.peeks())
+        {
+            history.set_peeks(on);
+        }
+    });
 }
 
 /// 触れている行の説明。下の行を隠さないように、右側に出す。
