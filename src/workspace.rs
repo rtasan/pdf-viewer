@@ -638,6 +638,8 @@ impl Workspace {
             self.toggle_sidebar();
         }
         let (find, number) = (pressed(Key::F), pressed(Key::G));
+        // 文字の欄やメニューを出していれば、`Esc`はそれを閉じるために残しておく。
+        let front = self.typing || egui::Popup::is_any_open(ui.ctx());
         let active = self.active().and_then(|tab| self.viewers.get_mut(&tab));
         let mut searching = false;
         if let Some(viewer) = active {
@@ -648,11 +650,11 @@ impl Workspace {
             }
             if find || (!searching && pressed(Key::F3)) {
                 viewer.open_search();
-            } else if searching && !self.typing && pressed(Key::Escape) {
+            } else if searching && !front && pressed(Key::Escape) {
                 viewer.close_search();
             }
         }
-        if let Some(tab) = self.reference.filter(|_| !self.typing && !searching)
+        if let Some(tab) = self.reference.filter(|_| !front && !searching)
             && self.dragging.is_none()
             && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         {
@@ -1488,6 +1490,34 @@ mod tests {
             screen.press(Key::T, REOPEN);
         }
         assert_eq!(screen.names(), ["a.pdf c.pdf *b.pdf"]);
+    }
+
+    #[test]
+    fn メニューを開いているときのescはメニューだけを閉じる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        refer(&mut screen, "a.pdf", 300.0);
+        let pos = screen.tab("a.pdf");
+        screen.click(pos, egui::PointerButton::Secondary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        assert!(egui::Popup::is_any_open(&screen.ctx));
+        escape(&mut screen);
+        assert!(!egui::Popup::is_any_open(&screen.ctx));
+        assert!(screen.workspace.reference.is_some());
+        escape(&mut screen);
+        assert!(screen.workspace.reference.is_none());
+
+        screen.key(Key::F);
+        screen.click(Pos2::new(300.0, 400.0), egui::PointerButton::Primary);
+        screen.click(pos, egui::PointerButton::Secondary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let is_searching = |screen: &Screen| {
+            let mut viewers = screen.workspace.viewers.values();
+            viewers.any(Viewer::is_searching)
+        };
+        escape(&mut screen);
+        assert!(is_searching(&screen));
+        escape(&mut screen);
+        assert!(!is_searching(&screen));
     }
 
     #[test]
