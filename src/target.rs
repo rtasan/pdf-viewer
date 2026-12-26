@@ -80,6 +80,8 @@ const REACH: f32 = 60.0;
 const FIGURE_GAP: f32 = 24.0;
 /// 同じ高さに並んだ図は、横にこれだけ空いていても1つの図とみなす。
 const SIDE_GAP: f32 = 48.0;
+/// 軸の名前など、図の外側に書かれた文字までの最大の間。段の間より狭くする。
+const LABEL_GAP: f32 = 8.0;
 /// 図とみなす最小の高さ。罫線や下線と区別する。
 const FIGURE_HEIGHT: f32 = 20.0;
 /// 文献やキャプションの最大の行数と、行の間隔の上限（行の高さに対する割合）。
@@ -127,6 +129,7 @@ pub fn estimate(
     if let Some(start) = shapes.iter().copied().find(|shape| starts_here(&shape)) {
         let figure = grow(start, None, shapes, &captions);
         if figure.height() >= FIGURE_HEIGHT {
+            let figure = with_labels(figure, texts, &captions, &read);
             let caption = captions.iter().copied().find(|line| {
                 let gap = line.top - figure.bottom;
                 (-2.0..FIGURE_GAP).contains(&gap) && line.beside(figure) > 0.0
@@ -147,6 +150,7 @@ pub fn estimate(
         let figure =
             figure.map(|start| grow(start, Some(line), &above_only(shapes, line.top), &captions));
         let figure = figure.filter(|figure| figure.height() >= FIGURE_HEIGHT);
+        let figure = figure.map(|figure| with_labels(figure, texts, &captions, &read));
         let caption = whole_caption(line, &lines);
         return Some(figure.map_or(caption, |figure| figure.union(caption)));
     }
@@ -200,6 +204,36 @@ fn grow(start: Area, own: Option<Area>, shapes: &[Area], captions: &[Area]) -> A
     }
 }
 
+/// 図のすぐ外にある、軸の名前や目盛りなどの短い文字を含める。
+fn with_labels(
+    figure: Area,
+    texts: &[Area],
+    captions: &[Area],
+    read: impl Fn(Area) -> String,
+) -> Area {
+    // 図の中の文字は、数が多いことがあり、範囲も変えないので除く。
+    let outside = |text: &&Area| {
+        let inside = figure.union(**text) == figure;
+        !inside && text.overlap(figure) > -REACH
+    };
+    let lines = lines(texts.iter().filter(outside).copied().collect(), read);
+    let mut whole = figure;
+    loop {
+        let label = |line: &Area| {
+            let (beside, overlap) = (line.beside(whole), line.overlap(whole));
+            let level = overlap > line.height() * 0.5 && beside > -LABEL_GAP;
+            let stacked = beside > 0.0 && overlap > -LABEL_GAP;
+            line.width() < figure.width() * 0.5 && (level || stacked) && !captions.contains(line)
+        };
+        let labels = lines.iter().copied().filter(label);
+        let next = labels.fold(whole, Area::union);
+        if next == whole {
+            return whole;
+        }
+        whole = next;
+    }
+}
+
 /// 同じ行の文字をまとめる。2段組の、隣の段とはまとめない。
 fn lines(parts: Vec<Area>, read: impl Fn(Area) -> String) -> Vec<Area> {
     // 段の間は10ポイントほどしかないので、普通は語の間より広くは空けない。
@@ -207,12 +241,14 @@ fn lines(parts: Vec<Area>, read: impl Fn(Area) -> String) -> Vec<Area> {
         let large = left.height().max(right.height());
         -left.beside(right) < (large * 0.6).min(8.0)
     };
-    // 見出しの番号と題名の間は、段の間より広いことがある。行の端の式番号とは区別する。
+    // 見出しや文献の番号と本文の間は、段の間より広いことがある。行の端の式番号とは区別する。
     let heading = |left: Area, right: Area| {
         let large = left.height().max(right.height());
         -left.beside(right) < large * 1.3
             && is_short(left)
-            && read(left).trim_start().starts_with(char::is_alphanumeric)
+            && read(left)
+                .trim_start()
+                .starts_with(|c: char| c.is_alphanumeric() || c == '[')
     };
     let mut lines = join(join(parts, words), heading);
     lines.sort_by(|a, b| a.top.total_cmp(&b.top));
@@ -354,6 +390,50 @@ mod tests {
         // 前の文献の最後の行に少しかかる高さを指すことがある。
         let found = estimate(Some(72.0), 96.0, &texts, &[], plain);
         assert_eq!(found, Some(area(72.0, 107.0, 520.0, 140.0)));
+    }
+
+    #[test]
+    fn 番号と本文の間が広い文献でも1件分になる() {
+        // LuaLaTeXの`ltjsarticle`で組んだ文献の値。
+        let texts = [
+            area(308.0, 340.6, 316.2, 350.6),
+            area(322.3, 340.3, 520.0, 349.0),
+            area(322.3, 356.4, 520.0, 365.1),
+            area(322.3, 372.5, 370.0, 381.2),
+            area(308.0, 388.4, 316.2, 398.5),
+            area(322.3, 388.7, 518.5, 398.0),
+        ];
+        let read = |line: Area| {
+            let label = line.left == 308.0;
+            if label { "[1]" } else { "本文" }.to_owned()
+        };
+        let found = estimate(Some(308.0), 338.0, &texts, &[], read);
+        assert_eq!(found, Some(area(308.0, 340.3, 520.0, 381.2)));
+    }
+
+    #[test]
+    fn 図のすぐ外にある軸の名前も含める() {
+        let text = area(235.0, 511.0, 360.0, 519.0);
+        let texts = [
+            // 縦軸と横軸の名前。
+            area(80.0, 339.0, 96.0, 347.0),
+            area(499.0, 488.0, 516.0, 496.0),
+            text,
+            // 図の前の文章の最後の行と、図のすぐ横まである隣の段の文章。
+            area(72.0, 318.0, 130.0, 328.0),
+            area(500.0, 400.0, 760.0, 410.0),
+        ];
+        let shapes = [
+            area(88.0, 491.0, 495.0, 494.0),
+            area(87.0, 351.0, 91.0, 492.0),
+            area(110.0, 380.0, 473.0, 492.0),
+        ];
+        let whole = Some(area(80.0, 339.0, 516.0, 519.0));
+        let found = estimate(Some(72.0), 348.0, &texts, &shapes, caption(text));
+        assert_eq!(found, whole);
+        // キャプションを指していても同じ。
+        let found = estimate(Some(235.0), 508.0, &texts, &shapes, caption(text));
+        assert_eq!(found, whole);
     }
 
     #[test]
