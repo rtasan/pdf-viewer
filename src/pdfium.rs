@@ -10,7 +10,10 @@ use std::{
 
 use libloading::Library;
 
-use crate::layout::Region;
+use crate::{
+    layout::Region,
+    target::{Area, Destination, Link, Spotlight, Target, estimate},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSize {
@@ -32,6 +35,15 @@ struct SizeF {
     height: f32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct RectF {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
 /// 使う関数だけを集めた表。`_lib`より長く使ってはいけない。
 struct Api {
     load_page: unsafe extern "C" fn(Handle, c_int) -> Handle,
@@ -40,6 +52,45 @@ struct Api {
     destroy_bitmap: unsafe extern "C" fn(Handle),
     render: unsafe extern "C" fn(Handle, Handle, c_int, c_int, c_int, c_int, c_int, c_int),
     close_document: unsafe extern "C" fn(Handle),
+    to_device: unsafe extern "C" fn(
+        Handle,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f64,
+        f64,
+        *mut c_int,
+        *mut c_int,
+    ) -> c_int,
+    load_text: unsafe extern "C" fn(Handle) -> Handle,
+    close_text: unsafe extern "C" fn(Handle),
+    count_rects: unsafe extern "C" fn(Handle, c_int, c_int) -> c_int,
+    get_rect: unsafe extern "C" fn(Handle, c_int, *mut f64, *mut f64, *mut f64, *mut f64) -> c_int,
+    bounded_text: unsafe extern "C" fn(Handle, f64, f64, f64, f64, *mut u16, c_int) -> c_int,
+    count_objects: unsafe extern "C" fn(Handle) -> c_int,
+    get_object: unsafe extern "C" fn(Handle, c_int) -> Handle,
+    object_type: unsafe extern "C" fn(Handle) -> c_int,
+    object_bounds: unsafe extern "C" fn(Handle, *mut f32, *mut f32, *mut f32, *mut f32) -> c_int,
+    next_link: unsafe extern "C" fn(Handle, *mut c_int, *mut Handle) -> c_int,
+    link_rect: unsafe extern "C" fn(Handle, *mut RectF) -> c_int,
+    link_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
+    link_action: unsafe extern "C" fn(Handle) -> Handle,
+    action_type: unsafe extern "C" fn(Handle) -> u32,
+    action_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
+    action_url: unsafe extern "C" fn(Handle, Handle, *mut c_void, u32) -> u32,
+    dest_page: unsafe extern "C" fn(Handle, Handle) -> c_int,
+    dest_view: unsafe extern "C" fn(Handle, *mut u32, *mut f32) -> u32,
+    dest_location: unsafe extern "C" fn(
+        Handle,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+    ) -> c_int,
     _lib: Library,
 }
 
@@ -79,6 +130,26 @@ impl Document {
                 destroy_bitmap: symbol!(b"FPDFBitmap_Destroy\0"),
                 render: symbol!(b"FPDF_RenderPageBitmap\0"),
                 close_document: symbol!(b"FPDF_CloseDocument\0"),
+                to_device: symbol!(b"FPDF_PageToDevice\0"),
+                load_text: symbol!(b"FPDFText_LoadPage\0"),
+                close_text: symbol!(b"FPDFText_ClosePage\0"),
+                count_rects: symbol!(b"FPDFText_CountRects\0"),
+                get_rect: symbol!(b"FPDFText_GetRect\0"),
+                bounded_text: symbol!(b"FPDFText_GetBoundedText\0"),
+                count_objects: symbol!(b"FPDFPage_CountObjects\0"),
+                get_object: symbol!(b"FPDFPage_GetObject\0"),
+                object_type: symbol!(b"FPDFPageObj_GetType\0"),
+                object_bounds: symbol!(b"FPDFPageObj_GetBounds\0"),
+                next_link: symbol!(b"FPDFLink_Enumerate\0"),
+                link_rect: symbol!(b"FPDFLink_GetAnnotRect\0"),
+                link_dest: symbol!(b"FPDFLink_GetDest\0"),
+                link_action: symbol!(b"FPDFLink_GetAction\0"),
+                action_type: symbol!(b"FPDFAction_GetType\0"),
+                action_dest: symbol!(b"FPDFAction_GetDest\0"),
+                action_url: symbol!(b"FPDFAction_GetURIPath\0"),
+                dest_page: symbol!(b"FPDFDest_GetDestPageIndex\0"),
+                dest_view: symbol!(b"FPDFDest_GetView\0"),
+                dest_location: symbol!(b"FPDFDest_GetLocationInPage\0"),
                 _lib: lib,
             };
 
@@ -148,6 +219,252 @@ impl Document {
             width: region.x.len(),
             rgba,
         }
+    }
+}
+
+/// 開いているページ。使い終わると閉じる。
+struct Page<'a> {
+    api: &'a Api,
+    handle: Handle,
+    size: PageSize,
+}
+
+impl Drop for Page<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.api.close_page)(self.handle) }
+    }
+}
+
+/// ページの文字。使い終わると閉じる。
+struct Text<'a> {
+    api: &'a Api,
+    handle: Handle,
+}
+
+impl Drop for Text<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.api.close_text)(self.handle) }
+    }
+}
+
+impl Page<'_> {
+    /// PDFの座標を、左上を原点としたポイントに直す。回転や余白の切り取りも反映する。
+    fn point(&self, x: f64, y: f64) -> (f32, f32) {
+        // 結果が整数で返るので、細かくしてから戻す。
+        const FINE: f32 = 64.0;
+        let size = |length: f32| (length * FINE) as c_int;
+        let (width, height) = (size(self.size.width), size(self.size.height));
+        let (mut right, mut down) = (0, 0);
+        unsafe {
+            let page = self.handle;
+            (self.api.to_device)(page, 0, 0, width, height, 0, x, y, &mut right, &mut down);
+        }
+        (right as f32 / FINE, down as f32 / FINE)
+    }
+
+    fn area(&self, left: f64, top: f64, right: f64, bottom: f64) -> Area {
+        let (a, b) = (self.point(left, top), self.point(right, bottom));
+        Area {
+            left: a.0.min(b.0),
+            top: a.1.min(b.1),
+            right: a.0.max(b.0),
+            bottom: a.1.max(b.1),
+        }
+    }
+
+    fn text(&self) -> Option<Text<'_>> {
+        let handle = unsafe { (self.api.load_text)(self.handle) };
+        (!handle.is_null()).then_some(Text {
+            api: self.api,
+            handle,
+        })
+    }
+
+    /// 文字以外（画像、線、埋め込んだ図）の範囲。
+    fn shapes(&self) -> Vec<Area> {
+        const TEXT: c_int = 1;
+        let count = unsafe { (self.api.count_objects)(self.handle) };
+        let shape = |index| unsafe {
+            let object = (self.api.get_object)(self.handle, index);
+            if object.is_null() || (self.api.object_type)(object) == TEXT {
+                return None;
+            }
+            let (mut l, mut b, mut r, mut t) = (0.0, 0.0, 0.0, 0.0);
+            let found = (self.api.object_bounds)(object, &mut l, &mut b, &mut r, &mut t);
+            (found != 0).then(|| self.area(l.into(), t.into(), r.into(), b.into()))
+        };
+        (0..count).filter_map(shape).collect()
+    }
+}
+
+impl Text<'_> {
+    /// 文字のかたまりの範囲。PDFの座標のまま、左、上、右、下の順で返す。
+    fn rects(&self) -> Vec<[f64; 4]> {
+        let count = unsafe { (self.api.count_rects)(self.handle, 0, -1) };
+        let rect = |index| unsafe {
+            let [mut l, mut t, mut r, mut b] = [0.0; 4];
+            let found = (self.api.get_rect)(self.handle, index, &mut l, &mut t, &mut r, &mut b);
+            (found != 0).then_some([l, t, r, b])
+        };
+        (0..count).filter_map(rect).collect()
+    }
+
+    fn read(&self, [l, t, r, b]: [f64; 4]) -> String {
+        const LIMIT: usize = 64;
+        // 端の文字が落ちないように、少し広げる。
+        let [l, t, r, b] = [l - 0.5, t + 0.5, r + 0.5, b - 0.5];
+        let mut buffer = [0; LIMIT];
+        let length = unsafe {
+            let buffer = buffer.as_mut_ptr();
+            (self.api.bounded_text)(self.handle, l, t, r, b, buffer, LIMIT as c_int)
+        };
+        let length = usize::try_from(length).unwrap_or(0).min(LIMIT);
+        let text = String::from_utf16_lossy(&buffer[..length]);
+        // 最後に0が付くことがある。
+        text.trim_end_matches('\0').to_owned()
+    }
+}
+
+/// リンクの飛び先と、参照先の範囲。
+impl Document {
+    fn page(&self, index: usize) -> Option<Page<'_>> {
+        let size = *self.sizes.get(index)?;
+        let handle = unsafe { (self.api.load_page)(self.handle, index as c_int) };
+        (!handle.is_null()).then_some(Page {
+            api: &self.api,
+            handle,
+            size,
+        })
+    }
+
+    /// ページにあるリンク。
+    pub fn links(&self, page: usize) -> Vec<Link> {
+        let Some(page) = self.page(page) else {
+            return Vec::new();
+        };
+        let mut links = Vec::new();
+        let (mut position, mut link) = (0, ptr::null_mut());
+        unsafe {
+            while (self.api.next_link)(page.handle, &mut position, &mut link) != 0 {
+                let mut rect = RectF::default();
+                if (self.api.link_rect)(link, &mut rect) == 0 {
+                    continue;
+                }
+                if let Some(target) = self.target(link) {
+                    let [l, t, r, b] =
+                        [rect.left, rect.top, rect.right, rect.bottom].map(f64::from);
+                    let area = page.area(l, t, r, b);
+                    links.push(Link { area, target });
+                }
+            }
+        }
+        links
+    }
+
+    unsafe fn target(&self, link: Handle) -> Option<Target> {
+        const GOTO: u32 = 1;
+        const URI: u32 = 3;
+        unsafe {
+            let mut dest = (self.api.link_dest)(self.handle, link);
+            let action = (self.api.link_action)(link);
+            if dest.is_null() && !action.is_null() {
+                match (self.api.action_type)(action) {
+                    GOTO => dest = (self.api.action_dest)(self.handle, action),
+                    URI => return self.url(action).map(Target::Url),
+                    _ => {}
+                }
+            }
+            if dest.is_null() {
+                return None;
+            }
+            self.destination(dest).map(Target::Place)
+        }
+    }
+
+    unsafe fn url(&self, action: Handle) -> Option<String> {
+        unsafe {
+            let read = self.api.action_url;
+            let length = read(self.handle, action, ptr::null_mut(), 0);
+            let mut bytes = vec![0; length as usize];
+            read(self.handle, action, bytes.as_mut_ptr().cast(), length);
+            // 最後の0を除く。
+            bytes.pop();
+            String::from_utf8(bytes).ok()
+        }
+    }
+
+    unsafe fn destination(&self, dest: Handle) -> Option<Destination> {
+        const FIT_H: u32 = 3;
+        const FIT_R: u32 = 5;
+        const FIT_BH: u32 = 7;
+        unsafe {
+            let index = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
+            let page = self.page(index)?;
+            let (mut count, mut view) = (0, [0.0; 4]);
+            let (x, y) = match (self.api.dest_view)(dest, &mut count, view.as_mut_ptr()) {
+                FIT_H | FIT_BH if count > 0 => (None, Some(view[0])),
+                FIT_R => (Some(view[0]), Some(view[3])),
+                _ => {
+                    let (mut has_x, mut has_y, mut has_zoom) = (0, 0, 0);
+                    let (mut x, mut y, mut zoom) = (0.0, 0.0, 0.0);
+                    (self.api.dest_location)(
+                        dest,
+                        &mut has_x,
+                        &mut has_y,
+                        &mut has_zoom,
+                        &mut x,
+                        &mut y,
+                        &mut zoom,
+                    );
+                    ((has_x != 0).then_some(x), (has_y != 0).then_some(y))
+                }
+            };
+            let point = page.point(x.unwrap_or(0.0).into(), y.unwrap_or(0.0).into());
+            Some(Destination {
+                page: index,
+                x: x.map(|_| point.0.clamp(0.0, page.size.width)),
+                y: y.map(|_| point.1.clamp(0.0, page.size.height)),
+            })
+        }
+    }
+
+    /// 飛び先で光らせる範囲。推定できなければ、その高さの横帯にする。
+    pub fn spotlight(&self, to: Destination) -> Option<Spotlight> {
+        /// 横帯の、飛び先より上と下の高さ（ポイント）。
+        const BAND: (f32, f32) = (2.0, 16.0);
+        let page = self.page(to.page)?;
+        let y = to.y.unwrap_or(0.0);
+        let found = to.y.and_then(|y| {
+            let text = page.text()?;
+            let rects = text.rects();
+            let areas: Vec<_> = rects
+                .iter()
+                .map(|[l, t, r, b]| page.area(*l, *t, *r, *b))
+                .collect();
+            // 推定では行にまとめた範囲を渡されるので、その中で最初のかたまりから読む。
+            let read = |line: Area| {
+                let inside = rects.iter().zip(&areas).filter(|(_, area)| {
+                    line.contains(
+                        (area.left + area.right) / 2.0,
+                        (area.top + area.bottom) / 2.0,
+                    )
+                });
+                let first = inside.min_by(|a, b| a.1.left.total_cmp(&b.1.left));
+                first.map_or_else(String::new, |(rect, _)| text.read(*rect))
+            };
+            estimate(to.x, y, &areas, &page.shapes(), read)
+        });
+        let band = Area {
+            left: 0.0,
+            top: (y - BAND.0).max(0.0),
+            right: page.size.width,
+            bottom: (y + BAND.1).min(page.size.height),
+        };
+        Some(Spotlight {
+            page: to.page,
+            area: found.unwrap_or(band),
+            band: found.is_none(),
+        })
     }
 }
 
