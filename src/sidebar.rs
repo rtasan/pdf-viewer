@@ -497,6 +497,10 @@ fn show_settings(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
         {
             history.set_peeks(on);
         }
+        if let Some(on) = check("横に出した参照先を、リンクと線でつなぐ", history.ties())
+        {
+            history.set_ties(on);
+        }
     });
 }
 
