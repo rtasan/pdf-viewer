@@ -5,7 +5,10 @@
 
 use std::ops::Range;
 
-use crate::target::{Area, gap};
+use crate::{
+    origins::{self, Label},
+    target::{Area, gap},
+};
 
 /// PDFiumが、行末で語を分けたハイフンの代わりに返す文字。
 const HYPHEN: char = '\u{2}';
@@ -213,6 +216,23 @@ impl PageText {
         let end = glyphs[at..].iter().position(differs);
         let end = end.map_or(glyphs.len(), |length| at + length);
         line.glyphs.start + start..line.glyphs.start + end
+    }
+
+    /// 図、表、式、文献の番号。
+    pub fn labels(&self) -> Vec<Label> {
+        let of = |line: &Line| {
+            let glyphs = &self.glyphs[line.glyphs.clone()];
+            let chars: Vec<_> = glyphs.iter().map(|glyph| glyph.char).collect();
+            let label = |(own, equation): (Range<usize>, bool)| {
+                let areas = glyphs[own].iter().map(|glyph| glyph.area);
+                let area = areas.reduce(Area::union)?;
+                Some(Label { area, equation })
+            };
+            origins::labels(&chars)
+                .filter_map(label)
+                .collect::<Vec<_>>()
+        };
+        self.lines.iter().flat_map(of).collect()
     }
 
     /// 文字の上か。カーソルの形を変えるのに使う。

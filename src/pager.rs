@@ -71,15 +71,7 @@ impl Pager {
         let Some(typed) = &mut self.typed else {
             let alpha = self.alpha(ui);
             if alpha > 0.0 {
-                let white = Color32::WHITE.gamma_multiply(alpha);
-                let text = caption(&pages, count, labels);
-                let text = ui.painter().layout_no_wrap(text, font, white);
-                let rect = Align2::RIGHT_BOTTOM
-                    .anchor_size(corner, text.size() + 2.0 * Vec2::new(MARGIN, 4.0));
-                let fill = Color32::from_black_alpha(180).gamma_multiply(alpha);
-                ui.painter().rect_filled(rect, 4.0, fill);
-                let place = rect.min + Vec2::new(MARGIN, 4.0);
-                ui.painter().galley(place, text, white);
+                badge(ui.painter(), corner, caption(&pages, count, labels), alpha);
             }
             return None;
         };
@@ -133,6 +125,17 @@ impl Pager {
         }
         (left / FADE).clamp(0.0, 1.0) as f32
     }
+}
+
+/// 右下の角が`corner`に来るように、番号を黒い札に書く。
+pub fn badge(painter: &egui::Painter, corner: egui::Pos2, text: String, alpha: f32) {
+    let white = Color32::WHITE.gamma_multiply(alpha);
+    let text = painter.layout_no_wrap(text, FontId::proportional(FONT), white);
+    let size = text.size() + 2.0 * Vec2::new(MARGIN, 4.0);
+    let rect = Align2::RIGHT_BOTTOM.anchor_size(corner, size);
+    let fill = Color32::from_black_alpha(180).gamma_multiply(alpha);
+    painter.rect_filled(rect, 4.0, fill);
+    painter.galley(rect.min + Vec2::new(MARGIN, 4.0), text, white);
 }
 
 /// 見えているページの番号。印刷された番号が違えば、先に書く。

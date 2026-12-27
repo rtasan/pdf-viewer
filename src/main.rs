@@ -9,6 +9,7 @@ mod fonts;
 mod history;
 mod layout;
 mod menu;
+mod origins;
 mod outline;
 mod pacing;
 mod pager;

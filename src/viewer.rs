@@ -16,10 +16,11 @@ use crate::{
     history::Spot,
     layout::{Anchor, Layout, Region, Span, page_height},
     menu,
+    origins::{Label, Origin, Origins},
     pager::Pager,
     panes::TabId,
     pdfium::{PageSize, Trouble},
-    peek::{Peek, Shot},
+    peek::{Goal, Peek, Shot},
     renderer::{Ask, DocId, Job},
     search::{self, CURRENT_COLOR, FOUND_COLOR, Search},
     slides::{self, Swipe},
@@ -59,6 +60,8 @@ const LIGHT_FADE: f64 = 0.4;
 /// 色が書かれていないリンクの枠。文書の中の参照と、URL。
 const PLACE_COLOR: Color32 = Color32::from_rgb(0xE0, 0x20, 0x20);
 const URL_COLOR: Color32 = Color32::from_rgb(0x20, 0x60, 0xE0);
+/// 参照している本文をたどれる番号の枠の色。リンクによく使われる赤、緑、青、水色と区別する。
+const ORIGIN_COLOR: Color32 = Color32::from_rgb(0x8A, 0x3C, 0xC8);
 const LIGHT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x00);
 /// 飛んだ先を、区画の上からどれだけ下に出すか（区画の高さに対する割合）。
 const JUMP_PART: f32 = 0.25;
@@ -257,8 +260,13 @@ pub struct Viewer {
     /// 入力されたパスワード。
     pub password: Option<String>,
     pub coverage: Coverage,
-    /// 読み終えたページのリンク。頼んだだけのページは空にしておく。
-    links: HashMap<usize, Vec<Link>>,
+    /// 読み終えたページのリンク。頼んだだけのページは`None`。
+    links: HashMap<usize, Option<Vec<Link>>>,
+    /// 描画スレッドに、合間にリンクを読んでほしいページ。
+    pub link_reads: Option<Vec<usize>>,
+    /// 文字を読み終えたページにある、図や式の番号。
+    numbers: HashMap<usize, Vec<Label>>,
+    origins: Origins,
     /// 読み終えたページの文字。頼んだだけのページは`None`。
     texts: HashMap<usize, Option<PageText>>,
     selection: Option<Selection>,
@@ -339,6 +347,9 @@ impl Viewer {
             password: None,
             coverage: Coverage::default(),
             links: HashMap::new(),
+            link_reads: None,
+            numbers: HashMap::new(),
+            origins: Origins::default(),
             texts: HashMap::new(),
             selection: None,
             motion: Motion::default(),
@@ -402,6 +413,9 @@ impl Viewer {
             password: None,
             coverage: Coverage::default(),
             links: HashMap::new(),
+            link_reads: None,
+            numbers: HashMap::new(),
+            origins: Origins::default(),
             texts: HashMap::new(),
             selection: None,
             motion: Motion::default(),
@@ -451,6 +465,8 @@ impl Viewer {
                 self.sizes = sizes;
                 self.decide_slides();
                 self.links.clear();
+                self.origins.clear();
+                self.numbers.clear();
                 self.peek = None;
                 self.texts.clear();
                 self.asks.push(Ask::Labels);
@@ -557,35 +573,42 @@ impl Viewer {
     }
 
     pub fn linked(&mut self, page: usize, links: Vec<Link>) {
-        self.links.insert(page, links);
+        self.links.insert(page, Some(links));
+    }
+
+    /// 番号の近くを指す飛び先の、範囲が分かった。
+    pub fn reached(&mut self, to: Destination, area: Option<Area>) {
+        self.origins.reached(to, area);
     }
 
     pub fn read(&mut self, page: usize, text: PageText) {
+        self.numbers.insert(page, text.labels());
         self.texts.insert(page, Some(text));
     }
 
     /// 小窓に出す画像が描けた。
-    pub fn peeked(&mut self, ctx: &egui::Context, to: Destination, image: ColorImage, shot: Shot) {
-        if self.peek.as_ref().is_none_or(|peek| peek.to != to) {
+    pub fn peeked(&mut self, ctx: &egui::Context, goal: Goal, image: ColorImage, shot: Shot) {
+        if self.peek.as_ref().is_none_or(|peek| peek.goal() != goal) {
             return;
         }
         let scale = ctx.pixels_per_point();
         let size = Vec2::new(image.width() as f32, image.height() as f32) / scale;
+        let page = goal.page();
         let mut inset = self.duplicate(self.tab | INSET);
         inset.untouched = true;
         inset.slides = false;
         inset.layout = Layout::new(&self.sizes, self.layout.width);
-        let height = page_height(self.sizes[to.page], shot.width) as f32;
+        let height = page_height(self.sizes[page], shot.width) as f32;
         inset.restore(Spot {
             top: Anchor {
-                page: to.page,
+                page,
                 part: shot.region.y.start as f32 / height,
                 gap: 0.0,
             },
             left: shot.region.x.start as f32 / shot.width as f32,
             width: Some(shot.width as f32 / scale),
         });
-        inset.pages[to.page].detail = Some(Picture {
+        inset.pages[page].detail = Some(Picture {
             width: shot.width,
             region: Some(shot.region),
             stale: false,
@@ -887,7 +910,7 @@ impl Viewer {
     /// ページのリンクを、まだなら頼む。
     fn want_links(&mut self, page: usize) {
         if let Entry::Vacant(links) = self.links.entry(page) {
-            links.insert(Vec::new());
+            links.insert(None);
             self.asks.push(Ask::Links(page));
         }
     }
@@ -898,7 +921,65 @@ impl Viewer {
             Target::Place(_) => true,
             Target::Url(url) => web::is_safe(url),
         };
-        self.links.get(&page).into_iter().flatten().filter(usable)
+        let links = self.links.get(&page).into_iter().flatten().flatten();
+        links.filter(usable)
+    }
+
+    /// 番号に触れていれば、番号の範囲と、それを参照している所を返す。
+    fn origins_at(&mut self, at: Point) -> Option<(Area, Vec<Goal>)> {
+        // 動いている間と、小窓を出さない設定では、全ページのリンクを読まない。
+        if !self.peeks || !self.still {
+            return None;
+        }
+        let labels = self.numbers.get(&at.page)?.iter();
+        let label = *labels.clone().find(|own| own.area.contains(at.x, at.y))?;
+        if !self.read_all_links() {
+            return None;
+        }
+        let origins = self.origins_of(at.page, label)?;
+        let goals = origins.iter().map(|(page, area)| Goal::From(*page, *area));
+        let goals: Vec<_> = goals.collect();
+        (!goals.is_empty()).then_some((label.area, goals))
+    }
+
+    /// 全ページのリンクを、まだなら頼む。読み終えていれば`true`を返す。
+    fn read_all_links(&mut self) -> bool {
+        let pages = 0..self.sizes.len();
+        let unread = pages.clone().filter(|page| !self.links.contains_key(page));
+        let unread: Vec<_> = unread.collect();
+        if !unread.is_empty() {
+            self.links.extend(unread.iter().map(|page| (*page, None)));
+            self.link_reads = Some(unread);
+        }
+        let read = |page| self.links.get(&page).is_some_and(Option::is_some);
+        pages.clone().all(read)
+    }
+
+    /// 番号を参照している所。`read_all_links`の後に使う。まだ分からなければ`None`。
+    fn origins_of(&mut self, page: usize, label: Label) -> Option<&[Origin]> {
+        let on = |page| {
+            let links = self.links.get(&page).into_iter().flatten().flatten();
+            links.map(move |own| (page, own))
+        };
+        let links = (0..self.sizes.len()).flat_map(on);
+        let ask = |to| self.asks.push(Ask::Reach(to));
+        let (labels, height) = (self.numbers.get(&page)?, self.sizes[page].height);
+        self.origins.of(page, label, labels, height, links, ask)
+    }
+
+    /// 枠を付けるために、`pages`の中の番号が参照されているかを調べる。
+    fn mark_numbers(&mut self, pages: Range<usize>) {
+        pages.clone().for_each(|page| self.want_text(page));
+        // 開くときやスクロールしている間は、描く方を先にする。
+        let drawn = self.coverage.preview == 0 && self.coverage.blank == 0;
+        if !self.still || !drawn || !self.read_all_links() {
+            return;
+        }
+        for page in pages {
+            for label in self.numbers.get(&page).cloned().unwrap_or_default() {
+                self.origins_of(page, label);
+            }
+        }
     }
 
     /// ページの文字を、まだなら頼む。
@@ -1087,23 +1168,23 @@ impl Viewer {
         let touched = touched.filter(|_| self.peeks && self.still);
         let mut old = self.peek.take().filter(|_| self.peeks && self.still);
         if let Some(peek) = &mut old {
-            let same = touched == Some((peek.page, peek.area, peek.to));
+            let same = matches!(&touched, Some((page, area, _)) if (*page, *area) == (peek.page, peek.area));
             if peek.stays(ui.ctx(), same, touched.is_some() && !same) {
                 self.peek = old;
                 return;
             }
         }
         let now = ui.input(|input| input.time);
-        self.peek = touched.map(|(page, area, to)| Peek::new(page, area, to, now));
+        self.peek = touched.map(|(page, area, goals)| Peek::new(page, area, goals, now));
     }
 
-    /// 触れているリンクの、ページと範囲と参照先を返す。押した瞬間は返さない。
+    /// 触れているリンクか番号の、ページと範囲と、小窓に出すものを返す。押した瞬間は返さない。
     fn touch(
         &mut self,
         ui: &egui::Ui,
         origin: Pos2,
         scale: f32,
-    ) -> Option<(usize, Area, Destination)> {
+    ) -> Option<(usize, Area, Vec<Goal>)> {
         let id = egui::Id::unique(("page", self.tab));
         let response = ui.interact(ui.clip_rect(), id, Sense::click_and_drag());
         self.show_menu(&response);
@@ -1123,7 +1204,8 @@ impl Viewer {
             {
                 ui.ctx().set_cursor_icon(CursorIcon::Text);
             }
-            return None;
+            let (area, goals) = self.origins_at(at)?;
+            return Some((at.page, area, goals));
         };
         let (area, target) = (link.area, link.target.clone());
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1136,7 +1218,7 @@ impl Viewer {
             Target::Url(url) => {
                 response.on_hover_text_at_pointer(url);
             }
-            Target::Place(to) => return Some((at.page, area, to)),
+            Target::Place(to) => return Some((at.page, area, vec![Goal::To(to)])),
         }
         None
     }
@@ -1167,7 +1249,7 @@ impl Viewer {
         };
         let unit = self.layout.width as f32 / self.sizes[peek.page].width;
         if let Some(limit) = peek.wants(ui.ctx(), unit / scale) {
-            self.asks.push(Ask::Peek(peek.to, limit));
+            self.asks.push(Ask::Peek(peek.goal(), limit));
         }
         let (page, area) = (peek.page, peek.area);
         let link = self.on_screen(page, area, scale);
@@ -1374,7 +1456,9 @@ impl Viewer {
         }
         let mut delta = Vec2::ZERO;
         let touched = ui.rect_contains_pointer(ui.max_rect());
-        if self.turning {
+        if touched && self.turn_peek(ui, now, scale) {
+            // 本文は動かさない。
+        } else if self.turning {
             let mut turns = 0;
             if touched {
                 ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
@@ -1398,6 +1482,29 @@ impl Viewer {
         }
         let moves = delta != Vec2::ZERO;
         moves.then(|| (self.offset + delta).clamp(Vec2::ZERO, self.limit(scale)))
+    }
+
+    /// 番号に触れて小窓が出ている間は、ホイールで次か前の参照に送る。送れるなら`true`を返す。
+    fn turn_peek(&mut self, ui: &egui::Ui, now: f64, scale: f32) -> bool {
+        let Some(peek) = self.peek.as_ref().filter(|peek| peek.turns()) else {
+            return false;
+        };
+        let label = self.on_screen(peek.page, peek.area, scale);
+        let pointer = ui.input(|input| input.pointer.latest_pos());
+        if !label
+            .zip(pointer)
+            .is_some_and(|(label, at)| label.contains(at))
+        {
+            return false;
+        }
+        ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+        let turns = self.swipe.step(now, wheel::take(ui.ctx()));
+        if let Some(peek) = &mut self.peek
+            && turns != 0
+        {
+            peek.turn(turns);
+        }
+        true
     }
 
     /// 一番右下まで動かしたときの位置。
@@ -1604,6 +1711,9 @@ impl Viewer {
         }
         if !self.fast && self.frames {
             visible.clone().for_each(|page| self.want_links(page));
+            if self.peeks {
+                self.mark_numbers(visible.clone());
+            }
         }
         self.show_search(ui, &visible, focused);
         self.show_pager(ui, view.y, scale);
@@ -1712,6 +1822,20 @@ impl Viewer {
                     };
                     let line = egui::Stroke::new(1.0, own);
                     painter.rect_stroke(place(link.area), 0.0, line, egui::StrokeKind::Outside);
+                }
+                let line = egui::Stroke::new(1.0, ORIGIN_COLOR);
+                for area in self.origins.known(index).filter(|_| self.peeks) {
+                    // 番号がリンクでもあれば、触れたときと同じくリンクを優先する。
+                    let (x, y) = (
+                        area.left.midpoint(area.right),
+                        area.top.midpoint(area.bottom),
+                    );
+                    if !self
+                        .usable_links(index)
+                        .any(|link| link.area.contains(x, y))
+                    {
+                        painter.rect_stroke(place(area), 0.0, line, egui::StrokeKind::Outside);
+                    }
                 }
             }
             let text = self.texts.get(&index).and_then(Option::as_ref);
@@ -2311,7 +2435,8 @@ mod tests {
                 mark: None,
             };
             let image = ColorImage::filled([400, 200], Color32::WHITE);
-            self.viewer.peeked(&self.ctx.clone(), to, image, shot);
+            self.viewer
+                .peeked(&self.ctx.clone(), Goal::To(to), image, shot);
         }
 
         fn settle(&mut self) {
@@ -3420,5 +3545,175 @@ mod tests {
         assert_eq!(asked(&mut pane), [Ask::Links(0)]);
         pane.scroll(Modifiers::NONE, Key::PageDown, 1);
         assert_eq!(asked(&mut pane), [Ask::Links(1)]);
+    }
+
+    /// 1ページ目の「図2」を、3か所から参照しているPDFで、「図2」に触れ続ける。
+    fn on_label(origins: usize) -> (Pane, Vec<Goal>, Pos2) {
+        let mut pane = Pane::new();
+        pane.viewer.peeks = true;
+        let label = on_page(105.0, 105.0);
+        pane.viewer.read(0, page_text(100.0, &["図2 title"]));
+        pane.point(label);
+        pane.settle();
+        // 触れて初めて、全ページのリンクを読む。
+        let pages = pane.viewer.link_reads.take().unwrap();
+        assert_eq!(pages, (1..10).collect::<Vec<_>>());
+        let to = Destination {
+            page: 0,
+            x: None,
+            y: Some(740.0),
+        };
+        let area = Area {
+            left: 100.0,
+            top: 300.0,
+            right: 120.0,
+            bottom: 310.0,
+        };
+        for page in 0..10 {
+            let link = Link {
+                area,
+                target: Target::Place(to),
+                color: None,
+            };
+            let here = page > 0 && page <= origins;
+            pane.viewer
+                .linked(page, here.then_some(link).into_iter().collect());
+        }
+        pane.settle();
+        let reach = pane
+            .viewer
+            .asks
+            .iter()
+            .filter(|ask| **ask == Ask::Reach(to));
+        assert_eq!(reach.count(), usize::from(origins > 0));
+        pane.viewer.asks.clear();
+        let own = Area {
+            left: 100.0,
+            top: 50.0,
+            right: 300.0,
+            bottom: 112.0,
+        };
+        pane.viewer.reached(to, Some(own));
+        for _ in 0..3 {
+            pane.settle();
+        }
+        let goals = (1..=origins).map(|page| Goal::From(page, area)).collect();
+        (pane, goals, label)
+    }
+
+    impl Pane {
+        /// 頼まれた小窓の中身を取り出し、画像を届ける。
+        fn draw_peek(&mut self) -> Vec<Goal> {
+            let asks = std::mem::take(&mut self.viewer.asks);
+            let goal = |ask| match ask {
+                Ask::Peek(goal, _) => Some(goal),
+                _ => None,
+            };
+            let goals: Vec<_> = asks.into_iter().filter_map(goal).collect();
+            let span = |start: usize, length: usize| Span {
+                start,
+                end: start + length,
+            };
+            for goal in &goals {
+                let shot = Shot {
+                    width: 1000,
+                    region: Region {
+                        x: span(100, 400),
+                        y: span(566, 200),
+                    },
+                    mark: None,
+                };
+                let image = ColorImage::filled([400, 200], Color32::WHITE);
+                self.viewer.peeked(&self.ctx.clone(), *goal, image, shot);
+            }
+            self.settle();
+            goals
+        }
+
+        /// `pos`の上で、本物のホイールと同じように回す。
+        fn notch(&mut self, pos: Pos2, notches: f32) {
+            wheel::leave(&self.ctx, slides::Rolled { notches, fine: 0.0 });
+            self.roll(pos, Vec2::new(0.0, notches * 100.0), Modifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn 番号に触れてホイールを回すと参照を順に送る() {
+        let (mut pane, goals, label) = on_label(3);
+        assert_eq!(pane.draw_peek(), goals[..1]);
+        for (notches, expected) in [
+            (-1.0, vec![goals[1]]),
+            (-1.0, vec![goals[2]]),
+            // 最後まで来たら止まり、本文も動かない。
+            (-1.0, vec![]),
+            (1.0, vec![goals[1]]),
+            (5.0, vec![goals[0]]),
+        ] {
+            pane.notch(label, notches);
+            assert_eq!(pane.draw_peek(), expected);
+            assert_eq!(pane.viewer.offset, Vec2::ZERO);
+        }
+        // 番号から外れれば、本文が動く。
+        pane.notch(on_page(400.0, 400.0), -1.0);
+        assert!(pane.viewer.offset.y > 0.0);
+        assert!(pane.viewer.peek.is_none());
+    }
+
+    #[test]
+    fn 参照が1か所ならホイールで本文を動かす() {
+        let (mut pane, goals, label) = on_label(1);
+        assert_eq!(pane.draw_peek(), goals);
+        pane.notch(label, -1.0);
+        assert!(pane.viewer.offset.y > 0.0);
+        let (mut pane, _, _) = on_label(0);
+        assert_eq!(pane.draw_peek(), []);
+    }
+
+    #[test]
+    fn 枠を出すなら触れなくても参照のある番号が分かる() {
+        for (frames, peeks) in [(true, true), (true, false), (false, true)] {
+            let mut pane = Pane::new();
+            (pane.viewer.frames, pane.viewer.peeks) = (frames, peeks);
+            pane.settle();
+            // 見えているページを描き終えるまでは、調べない。
+            assert!(pane.viewer.link_reads.is_none());
+            pane.viewer.pages[0].full = Some(Picture {
+                width: pane.viewer.layout.width,
+                region: None,
+                stale: false,
+                strips: Vec::new(),
+            });
+            pane.viewer
+                .read(0, page_text(100.0, &["図2 title", "", "図3 title"]));
+            pane.settle();
+            let on = frames && peeks;
+            assert_eq!(pane.viewer.link_reads.take().is_some(), on);
+            let to = |y| Destination {
+                page: 0,
+                x: None,
+                y: Some(y),
+            };
+            let area = |top, bottom| Area {
+                left: 100.0,
+                top,
+                right: 300.0,
+                bottom,
+            };
+            for page in 0..10 {
+                let link = Link {
+                    area: area(300.0, 310.0),
+                    target: Target::Place(to(740.0)),
+                    color: None,
+                };
+                let links = (page == 5).then_some(link);
+                pane.viewer.linked(page, links.into_iter().collect());
+            }
+            pane.settle();
+            pane.viewer.reached(to(740.0), Some(area(50.0, 112.0)));
+            pane.settle();
+            // 「図3」は、どこからも参照されていない。
+            let known: Vec<_> = pane.viewer.origins.known(0).map(|own| own.top).collect();
+            assert_eq!(known, if on { vec![100.0] } else { vec![] });
+        }
     }
 }
