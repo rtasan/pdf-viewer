@@ -1,4 +1,5 @@
-# 配るためのzipを`target/package/`に作る。先に`scripts/get-pdfium.ps1`でPDFiumを取得しておく。
+# 配るためのzipとインストーラーを`target/package/`に作る。先に`scripts/get-pdfium.ps1`でPDFiumを取得しておく。
+# インストーラーを作るにはInno Setup 6が要る。なければzipだけを作る。
 # 手元で作ると、実行ファイルの中に、このPCのユーザー名を含む場所が残る。配るものは、GitHub Actionsで作る。
 $ErrorActionPreference = 'Stop'
 # cargoはUTF-8で書き出す。日本語のWindowsの初期値のまま読むと、文字が化ける。
@@ -60,4 +61,13 @@ $parts = $texts.GetEnumerator() | ForEach-Object { "$line`n$($_.Value -join "`n"
 
 $zip = "$out/$name.zip"
 Compress-Archive $dir $zip -Force
+$iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+if (Test-Path $iscc) {
+    & $iscc /Qp "/DVersion=$version" "/DSource=$dir" "/O$out" "$PSScriptRoot/installer.iss"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} elseif ($env:GITHUB_ACTIONS) {
+    throw 'Inno Setupがない'
+} else {
+    Write-Host 'Inno Setupがないので、インストーラーは作らない'
+}
 Write-Host "$zip を作った（$([math]::Round((Get-Item $zip).Length / 1MB, 1)) MB、部品 $($used.Count - 1) 個）"
