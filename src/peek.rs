@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, Rect, Stroke, StrokeKind, UiBuilder, Vec2};
 
 use crate::{
     layout::{Region, Span, page_height},
+    pager,
     pdfium::PageSize,
     target::{Area, Destination},
     viewer::{Viewer, Wanted},
@@ -23,6 +24,34 @@ const LEAST_ZOOM: f32 = 1.3;
 const MOST: Vec2 = Vec2::new(0.6, 0.42);
 /// リンクやウィンドウの端との間。
 const GAP: f32 = 8.0;
+
+/// 小窓に出すもの。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Goal {
+    /// リンクの参照先。
+    To(Destination),
+    /// 参照している所の、ページと範囲。
+    From(usize, Area),
+}
+
+impl Goal {
+    pub fn page(self) -> usize {
+        match self {
+            Self::To(to) => to.page,
+            Self::From(page, _) => page,
+        }
+    }
+}
+
+/// 参照している所`own`の、前後の文章まで広げた範囲。
+pub fn around(own: Area, size: PageSize) -> Area {
+    const LINES: (f32, f32) = (32.0, 44.0);
+    Area {
+        top: (own.top - LINES.0).max(0.0),
+        bottom: (own.bottom + LINES.1).min(size.height),
+        ..own
+    }
+}
 
 /// 小窓の大きさの決まり（物理ピクセル）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,7 +107,9 @@ pub fn shoot(own: Area, column: Area, size: PageSize, limit: Limit) -> Shot {
 pub struct Peek {
     pub page: usize,
     pub area: Area,
-    pub to: Destination,
+    /// 出せるもの。参照している所は、いくつもあることがある。
+    goals: Vec<Goal>,
+    at: usize,
     since: f64,
     asked: bool,
     /// リンクと小窓のどちらからも離れた時刻。
@@ -89,6 +120,7 @@ pub struct Peek {
 /// 出ている小窓。中身は、本文と同じように動かせる。
 struct Window {
     viewer: Box<Viewer>,
+    page: usize,
     size: Vec2,
     mark: Option<Area>,
     /// 最後に出した所と、そのときのリンクの場所。
@@ -97,15 +129,36 @@ struct Window {
 }
 
 impl Peek {
-    pub fn new(page: usize, area: Area, to: Destination, now: f64) -> Self {
+    pub fn new(page: usize, area: Area, goals: Vec<Goal>, now: f64) -> Self {
         Self {
             page,
             area,
-            to,
+            goals,
+            at: 0,
             since: now,
             asked: false,
             left: None,
             window: None,
+        }
+    }
+
+    /// 今出しているか、頼んでいるもの。
+    pub fn goal(&self) -> Goal {
+        self.goals[self.at]
+    }
+
+    /// 出ていて、ほかの参照に送れるか。
+    pub fn turns(&self) -> bool {
+        self.window.is_some() && self.goals.len() > 1
+    }
+
+    /// `turns`だけ先の参照に送る。端まで来たら止まる。描けるまでは、前のものを出しておく。
+    pub fn turn(&mut self, turns: i32) {
+        let at = self.at.saturating_add_signed(turns as isize);
+        let at = at.min(self.goals.len() - 1);
+        if std::mem::replace(&mut self.at, at) != at {
+            self.asked = false;
+            self.since = f64::NEG_INFINITY;
         }
     }
 
@@ -153,7 +206,9 @@ impl Peek {
 
     /// 描けたので、次のフレームから出す。`size`は小窓の大きさ（ポイント）。
     pub fn drawn(&mut self, viewer: Viewer, size: Vec2, mark: Option<Area>) {
+        let page = self.goal().page();
         self.window = Some(Window {
+            page,
             viewer: Box::new(viewer),
             size,
             mark,
@@ -202,8 +257,12 @@ impl Peek {
             let viewer = &mut window.viewer;
             let wanted = viewer.show(&mut inner, false, budget);
             let mark = window.mark;
-            if let Some(mark) = mark.and_then(|own| viewer.on_screen(self.to.page, own, scale)) {
+            if let Some(mark) = mark.and_then(|own| viewer.on_screen(window.page, own, scale)) {
                 inner.painter().rect_filled(mark.expand(2.0), 2.0, light);
+            }
+            if self.goals.len() > 1 {
+                let text = format!("{} / {}", self.at + 1, self.goals.len());
+                pager::badge(ui.painter(), rect.max - Vec2::splat(GAP), text, 1.0);
             }
             let border = Stroke::new(1.0, Color32::from_gray(0x60));
             ui.painter()

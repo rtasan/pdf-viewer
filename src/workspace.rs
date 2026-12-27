@@ -645,14 +645,19 @@ impl Workspace {
                     }
                 }
             }
+            Event::Reached { tab, to, area } => {
+                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                    viewer.reached(to, area);
+                }
+            }
             Event::Peeked {
                 tab,
-                to,
+                goal,
                 image,
                 shot,
             } => {
                 if let Some(viewer) = self.viewers.get_mut(&tab) {
-                    viewer.peeked(ctx, to, image, shot);
+                    viewer.peeked(ctx, goal, image, shot);
                 }
             }
             Event::Found { tab, to, spotlight } => {
@@ -933,6 +938,9 @@ impl Workspace {
                     }
                     if let Some(password) = viewer.password.take() {
                         self.renderer.unlock(viewer.doc, password);
+                    }
+                    if let Some(pages) = viewer.link_reads.take() {
+                        self.renderer.read_links(viewer.doc, viewer.tab, pages);
                     }
                     if let Some(pages) = viewer.reads.take() {
                         self.renderer.read(viewer.doc, viewer.tab, pages);

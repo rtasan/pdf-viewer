@@ -692,25 +692,26 @@ impl Document {
         let page = if let Some(at) = pages.iter().position(|page| page.index == index) {
             pages.remove(at)
         } else {
-            let size = *self.sizes.get(index)?;
-            let handle = unsafe { (self.api.load_page)(self.handle, index as c_int) };
-            if handle.is_null() {
-                return None;
-            }
+            let page = self.load(index)?;
             if pages.len() >= KEEP {
                 pages.remove(0);
             }
-            let api = Rc::clone(&self.api);
-            Rc::new(Page {
-                api,
-                index,
-                handle,
-                size,
-                seen: OnceCell::new(),
-            })
+            Rc::new(page)
         };
         pages.push(Rc::clone(&page));
         Some(page)
+    }
+
+    fn load(&self, index: usize) -> Option<Page> {
+        let size = *self.sizes.get(index)?;
+        let handle = unsafe { (self.api.load_page)(self.handle, index as c_int) };
+        (!handle.is_null()).then(|| Page {
+            api: Rc::clone(&self.api),
+            index,
+            handle,
+            size,
+            seen: OnceCell::new(),
+        })
     }
 
     /// 開いたままのページを閉じて、メモリを返す。
@@ -729,9 +730,21 @@ impl Document {
 
     /// ページにあるリンク。
     pub fn links(&self, page: usize) -> Vec<Link> {
-        let Some(page) = self.page(page) else {
-            return Vec::new();
-        };
+        self.page(page)
+            .map_or_else(Vec::new, |page| self.links_on(&page))
+    }
+
+    /// `links`と同じ。見ているページを開いたままにしておくために、読んだらすぐ閉じる。
+    pub fn links_aside(&self, page: usize) -> Vec<Link> {
+        let open = self.pages.borrow().iter().any(|own| own.index == page);
+        if open {
+            return self.links(page);
+        }
+        self.load(page)
+            .map_or_else(Vec::new, |page| self.links_on(&page))
+    }
+
+    fn links_on(&self, page: &Page) -> Vec<Link> {
         let mut links = Vec::new();
         let (mut position, mut link) = (0, ptr::null_mut());
         unsafe {
@@ -964,11 +977,11 @@ impl Document {
     }
 
     /// 参照先の範囲を、同じ段の文章の左右の端まで広げる。`down`は、上端から調べる高さ。
-    pub fn column(&self, spotlight: Spotlight, down: f32) -> Area {
+    pub fn column(&self, page: usize, area: Area, down: f32) -> Area {
         let texts = self
-            .page(spotlight.page)
+            .page(page)
             .and_then(|page| Some(page.areas(&page.text()?.rects())));
-        column(spotlight.area, down, &texts.unwrap_or_default())
+        column(area, down, &texts.unwrap_or_default())
     }
 }
 

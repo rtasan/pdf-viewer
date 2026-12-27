@@ -19,8 +19,8 @@ use crate::{
     outline::Heading,
     panes::TabId,
     pdfium::{Document, PageSize, Raster, Trouble},
-    peek::{LEAST, Limit, Shot, shoot},
-    target::{Destination, Link, Spotlight},
+    peek::{Goal, LEAST, Limit, Shot, around, shoot},
+    target::{Area, Destination, Link, Spotlight},
     text::PageText,
     watch::{self, Watch},
 };
@@ -29,6 +29,9 @@ use crate::{
 const STRIP_HEIGHT: usize = 256;
 /// 頼まれることがなくなってから、開いたままのページを閉じるまでの時間。
 const REST: Duration = Duration::from_secs(5);
+
+/// 描くものがあるときに、1つ描くごとにリンクを読むページの数。スクロールを待たせないため、少なくする。
+const LINKS_PER_JOB: usize = 4;
 
 pub type DocId = u64;
 
@@ -90,11 +93,17 @@ pub enum Event {
     },
     Peeked {
         tab: TabId,
-        to: Destination,
+        goal: Goal,
         image: ColorImage,
         shot: Shot,
     },
-    /// 飛び先の範囲。
+    /// 飛び先の範囲。推定できなければ`None`。
+    Reached {
+        tab: TabId,
+        to: Destination,
+        area: Option<Area>,
+    },
+    /// 光らせる、飛び先の範囲。
     Found {
         tab: TabId,
         to: Destination,
@@ -113,12 +122,14 @@ pub enum Ask {
     Labels,
     /// 飛び先で光らせる範囲。
     Spotlight(Destination),
+    /// 飛び先の範囲。飛ばずに、何を指しているかを調べる。
+    Reach(Destination),
     /// 目次。
     Outline,
     /// 目次の見出しで光らせる範囲。
     Heading(usize),
-    /// 参照先の周りの、小窓に出す画像。
-    Peek(Destination, Limit),
+    /// 参照先か、参照している所の周りの、小窓に出す画像。
+    Peek(Goal, Limit),
 }
 
 #[derive(Debug)]
@@ -138,6 +149,10 @@ struct Inbox {
     jobs: Vec<Job>,
     /// 検索のために文章を読むページ。描くものがないときに進める。
     reads: VecDeque<(DocId, TabId, usize)>,
+    /// リンクを読むページ。番号に触れて待っているので、先の準備を描く合間に進める。
+    links: VecDeque<(DocId, TabId, usize)>,
+    /// 続けてリンクを読んだページの数。
+    run: usize,
 }
 
 /// 次にすること。
@@ -146,14 +161,22 @@ enum Work {
     Command(Command),
     Draw(Job),
     Read(DocId, TabId, usize),
+    Links(DocId, TabId, usize),
 }
 
 impl Inbox {
-    /// 操作への返事、見える画像、検索の準備の順に取り出す。
+    /// 操作への返事、見える画像、検索の準備の順に取り出す。リンクは、画像と交互に読む。
     fn take(&mut self) -> Option<Work> {
         if let Some(command) = self.commands.pop_front() {
             return Some(Work::Command(command));
         }
+        if (self.jobs.is_empty() || self.run < LINKS_PER_JOB)
+            && let Some((doc, tab, page)) = self.links.pop_front()
+        {
+            self.run += 1;
+            return Some(Work::Links(doc, tab, page));
+        }
+        self.run = 0;
         if !self.jobs.is_empty() {
             return Some(Work::Draw(self.jobs.remove(0)));
         }
@@ -226,6 +249,12 @@ impl Renderer {
             let reads = pages.into_iter().map(|page| (doc, tab, page));
             inbox.reads.extend(reads);
         });
+    }
+
+    /// ページのリンクを、描く合間に読む。
+    pub fn read_links(&self, doc: DocId, tab: TabId, pages: Vec<usize>) {
+        let pages = pages.into_iter().map(|page| (doc, tab, page));
+        self.tell(|inbox| inbox.links.extend(pages));
     }
 
     fn tell(&self, change: impl FnOnce(&mut Inbox)) {
@@ -341,7 +370,10 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
             let inbox = inbox.lock().expect("画面側が異常終了した");
             let (mut inbox, _) = changed
                 .wait_timeout_while(inbox, watch::INTERVAL, |inbox| {
-                    inbox.commands.is_empty() && inbox.jobs.is_empty() && inbox.reads.is_empty()
+                    inbox.commands.is_empty()
+                        && inbox.jobs.is_empty()
+                        && inbox.links.is_empty()
+                        && inbox.reads.is_empty()
                 })
                 .expect("画面側が異常終了した");
             inbox.take()
@@ -391,6 +423,11 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                 page,
                 text: document.text(page).plain().text,
             }),
+            Some(Work::Links(doc, tab, page)) => open(doc).map(|document| Event::Links {
+                tab,
+                page,
+                links: document.links_aside(page),
+            }),
             None => None,
         };
         let Some(event) = event else {
@@ -420,17 +457,36 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
             let spotlight = document.spotlight(to)?;
             Some(Event::Found { tab, to, spotlight })
         }
-        Ask::Peek(to, limit) => {
-            let spotlight = document.spotlight(to)?;
-            let size = document.sizes()[to.page];
-            let column = document.column(spotlight, LEAST.y);
-            let shot = shoot(spotlight.area, column, size, limit);
+        Ask::Reach(to) => {
+            let spotlight = document.spotlight(to).filter(|own| !own.band);
+            let area = spotlight.map(|own| own.area);
+            Some(Event::Reached { tab, to, area })
+        }
+        Ask::Peek(goal, limit) => {
+            let page = goal.page();
+            let size = *document.sizes().get(page)?;
+            let shot = match goal {
+                Goal::To(to) => {
+                    let area = document.spotlight(to)?.area;
+                    let column = document.column(page, area, LEAST.y);
+                    shoot(area, column, size, limit)
+                }
+                Goal::From(_, own) => {
+                    let area = around(own, size);
+                    let column = document.column(page, area, area.height());
+                    let shot = shoot(area, column, size, limit);
+                    Shot {
+                        mark: Some(own),
+                        ..shot
+                    }
+                }
+            };
             let height = page_height(size, shot.width);
-            let raster = document.render(to.page, shot.width, height, shot.region);
+            let raster = document.render(page, shot.width, height, shot.region);
             let size = [shot.region.x.len(), shot.region.y.len()];
             Some(Event::Peeked {
                 tab,
-                to,
+                goal,
                 image: ColorImage::from_rgba_premultiplied(size, &raster.rgba),
                 shot,
             })
@@ -513,6 +569,29 @@ mod tests {
         assert_eq!(take(), "Some(Read(1, 3, 7))");
         assert_eq!(take(), "Some(Read(1, 2, 8))");
         assert_eq!(take(), "None");
+    }
+
+    #[test]
+    fn 番号のリンクは描画と交互に読む() {
+        let renderer = Renderer::fake();
+        let job = |page| Job {
+            doc: 1,
+            tab: 2,
+            page,
+            width: 100,
+            region: None,
+        };
+        renderer.read(1, 2, vec![0]);
+        renderer.read_links(1, 2, (0..6).collect());
+        renderer.request(vec![job(0), job(1), job(2)]);
+        let mut inbox = renderer.inbox.0.lock().unwrap();
+        let order = std::iter::from_fn(|| inbox.take()).map(|work| match work {
+            Work::Links(..) => 'L',
+            Work::Draw(_) => 'D',
+            Work::Read(..) => 'R',
+            Work::Command(_) => 'C',
+        });
+        assert_eq!(order.collect::<String>(), "LLLLDLLDDR");
     }
 
     #[test]
