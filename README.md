@@ -37,13 +37,14 @@
 
 ## 使い始める
 
-1. [Releases](https://github.com/rtasan/pdf-viewer/releases/latest)から、`pdf-viewer-…-windows-x64.zip`をダウンロードする。
-2. 好きな場所に展開し、`pdf-viewer.exe`を開く。
-3. PDFを、ウィンドウにドラッグする。
+1. [Releases](https://github.com/rtasan/pdf-viewer/releases/latest)から、`pdf-viewer-…-setup.exe`をダウンロードして開く。
+2. PDFを右クリックし、「プログラムから開く」で「pdf-viewer」を選ぶ。スタートメニューから開いて、PDFをドラッグしてもよい。
 
-ダブルクリックで開きたいときは、PDFを右クリックし、「プログラムから開く」→「別のプログラムを選択」で`pdf-viewer.exe`を選ぶ。
+ダブルクリックで開きたいときは、「プログラムから開く」→「別のプログラムを選択」で「pdf-viewer」を選び、「常に使う」を押す。
 
-動作は、Windows 11（64ビット）で確かめている。やめるときは、展開したフォルダを消す。履歴と設定は`%APPDATA%\pdf-viewer`にある。
+動作は、Windows 11（64ビット）で確かめている。やめるときは、Windowsの設定の「アプリ」から取り除く。履歴と設定は`%APPDATA%\pdf-viewer`に残る。
+
+入れずに使うなら、`pdf-viewer-…-windows-x64.zip`を展開して、中の`pdf-viewer.exe`を開く。
 
 ## 主な操作
 
@@ -90,8 +91,8 @@ pwsh scripts/install.ps1
 
 チェックは`pwsh scripts/check.ps1`で実行する。GitHub Actionsでも同じものが動く。
 
-新しい版を配るときは、`Cargo.toml`の`version`を上げてmainに入れ、同じ番号のタグ（`v0.1.0`など）を付ける。GitHub Actionsが、zipを付けたリリースの下書きを作る。中身を確かめてから公開する。
+新しい版を配るときは、`Cargo.toml`の`version`を上げてmainに入れ、同じ番号のタグ（`v0.1.0`など）を付ける。GitHub Actionsが、インストーラーとzipを付けたリリースの下書きを作る。中身を確かめてから公開する。
 
 ## ライセンス
 
-[MIT](LICENSE)。使っている部品のライセンス文は、zipの`licenses`フォルダに入れている。PDFの表示には[PDFium](https://pdfium.googlesource.com/pdfium/)、画面には[egui](https://github.com/emilk/egui)を使っている。
+[MIT](LICENSE)。使っている部品のライセンス文は、アプリと同じ場所の`licenses`フォルダに入れている。PDFの表示には[PDFium](https://pdfium.googlesource.com/pdfium/)、画面には[egui](https://github.com/emilk/egui)を使っている。

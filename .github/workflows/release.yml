@@ -1,16 +1,19 @@
-# `v0.1.0`のようなタグで、zipを付けたリリースの下書きを作る。公開は、中身を見てから人が行う。
+# `v0.1.0`のようなタグで、インストーラーとzipを付けたリリースの下書きを作る。公開は、中身を見てから人が行う。
 name: release
 
 on:
   push:
     tags: ['v*']
-  # 配り方を変えるPRでは、zipを作れることだけを確かめる。
+  # 配り方を変えるPRでは、作れることと、入れて取り除けることだけを確かめる。
   pull_request:
     paths:
       - .cargo/**
       - .github/workflows/release.yml
       - licenses/**
+      - docs/usage.txt
+      - scripts/installer.iss
       - scripts/package.ps1
+      - scripts/test-installer.ps1
       - scripts/get-pdfium.ps1
 
 permissions:
@@ -38,18 +41,22 @@ jobs:
         run: ./scripts/get-pdfium.ps1
       - name: チェック
         run: ./scripts/check.ps1
-      - name: zipを作る
+      - name: インストーラーとzipを作る
         run: ./scripts/package.ps1
+      - name: 入れて、取り除く
+        run: ./scripts/test-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: package
-          path: target/package/*.zip
+          path: |
+            target/package/*.zip
+            target/package/*-setup.exe
           if-no-files-found: error
       - name: リリースの下書きを作る
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = Get-Item target/package/*.zip
-          gh release create $env:GITHUB_REF_NAME $zip --verify-tag --draft --generate-notes --title $env:GITHUB_REF_NAME
+          $files = Get-Item target/package/*-setup.exe, target/package/*.zip
+          gh release create $env:GITHUB_REF_NAME @files --verify-tag --draft --generate-notes --title $env:GITHUB_REF_NAME
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
