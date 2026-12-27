@@ -67,6 +67,8 @@ struct Settings {
     tie: bool,
     /// リンクを枠で囲むか。
     frame: bool,
+    /// スクロールバーに乗せたら、ページの縮小版を出すか。
+    overview: bool,
     sidebar: SidebarState,
 }
 
@@ -77,6 +79,7 @@ impl Default for Settings {
             peek: true,
             tie: true,
             frame: false,
+            overview: true,
             sidebar: SidebarState::default(),
         }
     }
@@ -349,6 +352,18 @@ impl History {
     pub fn set_frames(&mut self, frame: bool) {
         if self.record.settings.frame != frame {
             self.record.settings.frame = frame;
+            self.changed();
+        }
+    }
+
+    /// スクロールバーに乗せたら、ページの縮小版を出すか。
+    pub fn overviews(&self) -> bool {
+        self.record.settings.overview
+    }
+
+    pub fn set_overviews(&mut self, overview: bool) {
+        if self.record.settings.overview != overview {
+            self.record.settings.overview = overview;
             self.changed();
         }
     }
@@ -633,13 +648,15 @@ mod tests {
         history.set_peeks(false);
         history.set_ties(false);
         history.set_frames(true);
+        assert!(history.overviews());
+        history.set_overviews(false);
         history.toggle_collapsed(r"C:\資料\Out");
         history.finish();
 
         let history = History::load(&folder.0);
         assert_eq!(history.files().collect::<Vec<_>>(), ["b.pdf", "c.pdf"]);
         assert!(!history.restores() && !history.peeks() && !history.ties());
-        assert!(history.frames());
+        assert!(history.frames() && !history.overviews());
         assert!(history.is_collapsed(r"c:\資料\out"));
     }
 

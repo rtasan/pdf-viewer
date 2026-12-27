@@ -540,6 +540,10 @@ fn show_settings(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
         if let Some(on) = check("リンクを枠で囲む", history.frames()) {
             history.set_frames(on);
         }
+        let text = "スクロールバーに乗せたら、ページの縮小版を出す";
+        if let Some(on) = check(text, history.overviews()) {
+            history.set_overviews(on);
+        }
     });
 }
 
