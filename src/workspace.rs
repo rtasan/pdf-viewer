@@ -17,7 +17,7 @@ use crate::{
     menu,
     outline::Outline,
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
-    pdfium::PageSize,
+    pdfium::{PageSize, Trouble},
     renderer::{Ask, DocId, Event, Job, Renderer},
     sidebar::{Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     target::{Area, Destination, Spotlight},
@@ -49,7 +49,7 @@ struct Document {
     /// 読めたら、開いた日時を記録するか。復元や読み直しでは記録しない。
     opening: bool,
     /// 読み終わるまでは`None`。
-    sizes: Option<Result<Arc<[PageSize]>, String>>,
+    sizes: Option<Result<Arc<[PageSize]>, Trouble>>,
     /// 最後に記録した場所。
     place: Option<Spot>,
     /// 目次。サイドバーに出すときに読む。
@@ -901,6 +901,9 @@ impl Workspace {
                     for ask in viewer.asks.drain(..) {
                         self.renderer.ask(viewer.doc, viewer.tab, ask);
                     }
+                    if let Some(password) = viewer.password.take() {
+                        self.renderer.unlock(viewer.doc, password);
+                    }
                     if let Some(pages) = viewer.reads.take() {
                         self.renderer.read(viewer.doc, viewer.tab, pages);
                     }
@@ -1685,7 +1688,7 @@ mod tests {
             screen = screen.restart();
             let tab = screen.workspace.active().unwrap();
             let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
-            viewer.opened(Err("読めない".to_owned()));
+            viewer.opened(Err("読めない".to_owned().into()));
             screen.frame(Vec::new(), Modifiers::NONE);
             assert_eq!(screen.names(), ["a.pdf *b.pdf"]);
             assert_eq!(screen.workspace.viewers[&tab].place, place);

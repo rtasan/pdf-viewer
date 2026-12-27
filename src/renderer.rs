@@ -18,7 +18,7 @@ use crate::{
     layout::{Region, Span, page_height},
     outline::Heading,
     panes::TabId,
-    pdfium::{Document, PageSize, Raster},
+    pdfium::{Document, PageSize, Raster, Trouble},
     peek::{LEAST, Limit, Shot, shoot},
     target::{Destination, Link, Spotlight},
     text::PageText,
@@ -55,7 +55,7 @@ pub enum Event {
     /// 開いた。書き換えられて読み直したときも、もう一度届く。
     Opened {
         doc: DocId,
-        sizes: Result<Vec<PageSize>, String>,
+        sizes: Result<Vec<PageSize>, Trouble>,
     },
     Rendered {
         job: Job,
@@ -124,6 +124,8 @@ pub enum Ask {
 #[derive(Debug)]
 enum Command {
     Open(DocId, PathBuf),
+    /// パスワードを渡して、もう一度開く。
+    Unlock(DocId, String),
     Close(DocId),
     Ask(DocId, TabId, Ask),
 }
@@ -195,6 +197,10 @@ impl Renderer {
 
     pub fn open(&self, doc: DocId, path: PathBuf) {
         self.tell(|inbox| inbox.commands.push_back(Command::Open(doc, path)));
+    }
+
+    pub fn unlock(&self, doc: DocId, password: String) {
+        self.tell(|inbox| inbox.commands.push_back(Command::Unlock(doc, password)));
     }
 
     pub fn close(&self, doc: DocId) {
@@ -273,21 +279,28 @@ struct Entry {
     /// 一度も開けていなければ`None`。
     document: Option<Document>,
     watch: Watch,
+    /// 読み直すときのために、開いている間だけ持つ。ファイルには書かない。
+    password: Option<String>,
 }
 
 impl Entry {
     /// 読み込む。`stable`は、ファイルの変化が止まってからの時間。初めて開くときは`None`。
     ///
     /// 失敗したら、前に開いたものをそのまま残す。
-    fn load(&mut self, stable: Option<Duration>) -> Result<Vec<PageSize>, String> {
+    fn load(&mut self, stable: Option<Duration>) -> Result<Vec<PageSize>, Trouble> {
         let stamp = watch::stamp(&self.path);
         // Windowsの`fs::read`は、ほかのアプリの書き込みと削除を許す共有モードで開き、すぐ閉じる。
         let data =
             fs::read(&self.path).map_err(|e| format!("{}を読めない: {e}", self.path.display()))?;
         if stable.is_some_and(|stable| !watch::is_complete(&data, stable)) {
-            return Err("書きかけ".to_owned());
+            return Err("書きかけ".to_owned().into());
         }
-        let document = Document::open(data)?;
+        let document = Document::open(data, self.password.as_deref());
+        if matches!(document, Err(Trouble::Locked)) {
+            // パスワードを入れるまでは、何度読んでも同じ。
+            self.watch.loaded(stamp);
+        }
+        let document = document?;
         let sizes = document.sizes().to_vec();
         self.document = Some(document);
         self.watch.loaded(stamp);
@@ -301,12 +314,10 @@ fn reload(entries: &mut HashMap<DocId, Entry>) -> Vec<Event> {
     for (doc, entry) in entries {
         let stamp = watch::stamp(&entry.path);
         if let Some(stable) = entry.watch.poll(stamp, Instant::now())
-            && let Ok(sizes) = entry.load(Some(stable))
+            && let sizes = entry.load(Some(stable))
+            && matches!(sizes, Ok(_) | Err(Trouble::Locked))
         {
-            events.push(Event::Opened {
-                doc: *doc,
-                sizes: Ok(sizes),
-            });
+            events.push(Event::Opened { doc: *doc, sizes });
         }
     }
     events
@@ -348,10 +359,18 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                     path,
                     document: None,
                     watch: Watch::default(),
+                    password: None,
                 };
                 let sizes = entry.load(None);
                 entries.insert(doc, entry);
                 Some(Event::Opened { doc, sizes })
+            }
+            Some(Work::Command(Command::Unlock(doc, password))) => {
+                entries.get_mut(&doc).map(|entry| {
+                    entry.password = Some(password);
+                    let sizes = entry.load(None);
+                    Event::Opened { doc, sizes }
+                })
             }
             Some(Work::Command(Command::Close(doc))) => {
                 entries.remove(&doc);
