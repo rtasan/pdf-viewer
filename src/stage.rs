@@ -157,7 +157,7 @@ impl Stage {
         };
         let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
         viewport.native_pixels_per_point = Some(self.scale);
-        if self.wheel.apply(&mut input, WHEEL_STEP) {
+        if self.wheel.apply(&self.ctx, &mut input, WHEEL_STEP) {
             self.ctx.request_repaint();
         }
         let workspace = &mut self.workspace;

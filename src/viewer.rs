@@ -22,11 +22,12 @@ use crate::{
     peek::{Peek, Shot},
     renderer::{Ask, DocId, Job},
     search::{self, CURRENT_COLOR, FOUND_COLOR, Search},
+    slides::{self, Swipe},
     target::{Area, Destination, Link, Spotlight, Target},
     text::PageText,
     unlock::Unlock,
     web,
-    wheel::Motion,
+    wheel::{self, Motion},
 };
 
 /// 描画が間に合わないときに出す、低解像度版の幅。
@@ -220,6 +221,15 @@ pub struct Viewer {
     pane: Vec2,
     /// ページの幅（ポイント）。`None`なら区画の幅に合わせる。
     page_width: Option<f32>,
+    /// スライド表示か。1枚の全体を区画に入れ、1枚ずつ送る。
+    slides: bool,
+    /// スライド表示にするかを、本人が決めたもの。`None`なら、ページの形で決める。
+    slides_choice: Option<bool>,
+    /// 右クリックで、今選んだもの。
+    pub slides_chosen: Option<bool>,
+    /// 1枚ずつ送っているか。拡大してはみ出している間は、スライド表示でも普通に動かす。
+    turning: bool,
+    swipe: Swipe,
     /// 大きさを変えるときに動かさない、区画の中の点（ポイント）。
     focus: Vec2,
     /// 最後に大きさが変わった時刻（秒）。
@@ -304,6 +314,11 @@ impl Viewer {
             offset: Vec2::ZERO,
             pane: Vec2::ZERO,
             page_width: None,
+            slides: false,
+            slides_choice: None,
+            slides_chosen: None,
+            turning: false,
+            swipe: Swipe::default(),
             focus: Vec2::ZERO,
             resized_at: f64::NEG_INFINITY,
             settled: true,
@@ -354,13 +369,18 @@ impl Viewer {
             doc: self.doc,
             shown: true,
             sizes: Arc::clone(&self.sizes),
-            layout: Layout::new(&self.sizes, self.layout.width),
+            layout: self.layout.clone(),
             pages: self.pages.clone(),
             uploads: VecDeque::new(),
             finished: Vec::new(),
             offset: self.offset,
             pane: self.pane,
             page_width: self.page_width,
+            slides: self.slides,
+            slides_choice: self.slides_choice,
+            slides_chosen: None,
+            turning: self.turning,
+            swipe: Swipe::default(),
             focus: Vec2::ZERO,
             resized_at: f64::NEG_INFINITY,
             settled: true,
@@ -422,6 +442,7 @@ impl Viewer {
                 self.uploads.clear();
                 self.finished.clear();
                 self.sizes = sizes;
+                self.decide_slides();
                 self.links.clear();
                 self.peek = None;
                 self.texts.clear();
@@ -443,6 +464,28 @@ impl Viewer {
                 self.unlock.refused();
                 self.error = Some(error);
             }
+        }
+    }
+
+    /// スライド表示にするかを決める。`None`なら、ページの形で決める。
+    pub fn choose_slides(&mut self, choice: Option<bool>) {
+        self.slides_choice = choice;
+        self.decide_slides();
+    }
+
+    #[cfg(test)]
+    pub fn is_slides(&self) -> bool {
+        self.slides
+    }
+
+    fn decide_slides(&mut self) {
+        let deck = || slides::is_deck(&self.sizes);
+        let slides = self.slides_choice.unwrap_or_else(deck);
+        if std::mem::replace(&mut self.slides, slides) != slides && self.layout.width > 0 {
+            self.page_width = None;
+            self.focus = self.pane / 2.0;
+            // 幅が同じでも、余白が変わる。
+            self.reloaded = true;
         }
     }
 
@@ -523,6 +566,8 @@ impl Viewer {
         let size = Vec2::new(image.width() as f32, image.height() as f32) / scale;
         let mut inset = self.duplicate(self.tab | INSET);
         inset.untouched = true;
+        inset.slides = false;
+        inset.layout = Layout::new(&self.sizes, self.layout.width);
         let height = page_height(self.sizes[to.page], shot.width) as f32;
         inset.restore(Spot {
             top: Anchor {
@@ -610,6 +655,9 @@ impl Viewer {
 
     /// `area`を見やすい高さに出す位置。`across`なら、横も見える所まで動かす。
     fn target(&self, page: usize, area: Area, across: bool, scale: f32) -> Vec2 {
+        if self.turning {
+            return self.center(page, scale);
+        }
         let pane = self.pane * scale;
         let place = self.place_of(page, area, scale);
         // 大きい図は、下端が切れないように上へ寄せる。
@@ -780,12 +828,21 @@ impl Viewer {
 
     /// ページ番号を出す。番号を入れたら、そのページの上端を見せる。
     fn show_pager(&mut self, ui: &mut egui::Ui, view: Span, scale: f32) {
-        let pages = self.layout.main(view.start..view.end);
+        let pages = if self.turning {
+            let page = self.nearest(self.offset.y, scale);
+            page..page + 1
+        } else {
+            self.layout.main(view.start..view.end)
+        };
         let id = egui::Id::unique(("pager", self.tab));
         let count = self.layout.len();
         if let Some(page) = self.pager.show(ui, id, pages, count, &self.labels) {
             let top = self.layout.page(page).start as f32 / scale;
-            self.go_to(Vec2::new(self.offset.x, top.min(self.limit(scale).y)));
+            self.go_to(if self.turning {
+                self.center(page, scale)
+            } else {
+                Vec2::new(self.offset.x, top.min(self.limit(scale).y))
+            });
         }
     }
 
@@ -926,6 +983,10 @@ impl Viewer {
 
     /// 選んでいる間、ポインターが区画の端にあれば、その先が見えるように動かす。
     fn scroll_at_edge(&mut self, ui: &egui::Ui, pointer: Pos2, scale: f32) {
+        // 全体が見えているので、端の文字を選ぶだけで動いてしまわないようにする。
+        if self.turning {
+            return;
+        }
         let pane = ui.clip_rect().shrink(EDGE);
         let speed = (pointer - pane.clamp(pointer)) * EDGE_SPEED;
         let speed = speed.clamp(Vec2::splat(-EDGE_MAX), Vec2::splat(EDGE_MAX));
@@ -938,17 +999,25 @@ impl Viewer {
         }
     }
 
-    /// 文字を選んでいれば、右クリックでコピーの仕方を選べる。
+    /// 右クリックで、スライド表示を切り替える。文字を選んでいれば、コピーの仕方も選べる。
     fn show_menu(&mut self, response: &egui::Response) {
-        if self.selected().is_none() {
-            return;
-        }
         response.context_menu(|ui| {
-            if menu::item(ui, "コピー", "Ctrl+C") {
-                self.copying = Some(CopyStyle::Plain);
+            if self.selected().is_some() {
+                if menu::item(ui, "コピー", "Ctrl+C") {
+                    self.copying = Some(CopyStyle::Plain);
+                }
+                if menu::item(ui, "場所を付けてコピー", "Ctrl+Shift+C") {
+                    self.copying = Some(CopyStyle::Cited);
+                }
+                ui.separator();
             }
-            if menu::item(ui, "場所を付けてコピー", "Ctrl+Shift+C") {
-                self.copying = Some(CopyStyle::Cited);
+            let text = if self.slides {
+                "スライド表示をやめる"
+            } else {
+                "スライド表示にする"
+            };
+            if menu::item(ui, text, "") {
+                self.slides_chosen = Some(!self.slides);
             }
         });
     }
@@ -1186,21 +1255,74 @@ impl Viewer {
         }
     }
 
+    /// 倍率を決めていないときの、ページの幅（ポイント）。
+    fn fit(&self, pane: Vec2) -> f32 {
+        if !self.slides {
+            return pane.x;
+        }
+        let shapes = self.sizes.iter().map(|size| size.width / size.height);
+        shapes.fold(pane.x, |width, shape| width.min(pane.y * shape))
+    }
+
+    /// スライド表示で、`page`を区画の中央に出す位置。
+    fn center(&self, page: usize, scale: f32) -> Vec2 {
+        let own = self.layout.page(page);
+        let y = (own.start + own.end) as f32 / 2.0 - self.pane.y * scale / 2.0;
+        Vec2::new(0.0, (y.round() / scale).clamp(0.0, self.limit(scale).y))
+    }
+
+    /// 縦の位置が`y`（ポイント）のときに、中央に一番近いページ。
+    fn nearest(&self, y: f32, scale: f32) -> usize {
+        self.layout.nearest((y + self.pane.y / 2.0) * scale)
+    }
+
+    /// `turns`枚先のスライドへ動かす。動いている途中なら、行き先から数える。
+    fn turn(&mut self, turns: i32, now: f64, scale: f32) {
+        let aim = self.offset + self.motion.left();
+        let page = self.nearest(aim.y, scale) as i32 + turns;
+        let page = page.clamp(0, self.layout.len() as i32 - 1);
+        let more = self.center(page as usize, scale) - aim;
+        if more.length() >= 1.0 {
+            self.motion.add(now, more);
+        }
+    }
+
     /// 幅が変わったら並べ直し、`focus`の下に同じ場所が来るようにする。
     fn relayout(&mut self, pane: Vec2, scale: f32, now: f64) {
-        let width = self.page_width.unwrap_or(pane.x) * scale;
+        let width = self.page_width.unwrap_or_else(|| self.fit(pane)) * scale;
         // 0.1未満の誤差で1ピクセル狭くならないようにする。
         let width = ((width + 0.1).floor() as usize).clamp(MIN_WIDTH, MAX_WIDTH);
         let old_pane = std::mem::replace(&mut self.pane, pane);
         let focus = std::mem::take(&mut self.focus) * scale;
         let reloaded = std::mem::take(&mut self.reloaded);
         let place = self.restore.take();
-        let resized = width != self.layout.width || reloaded;
+        let taller = self.slides && pane.y != old_pane.y;
+        let resized = width != self.layout.width || reloaded || taller;
         if !resized && place.is_none() {
             return;
         }
-        let layout = Layout::new(&self.sizes, width);
+        let mut layout = Layout::new(&self.sizes, width);
+        if self.slides {
+            layout = layout.centered((pane.y * scale) as usize);
+        }
+        // 端数の分は、はみ出しても入っているとみなす。
+        let fits = |size: usize, pane: f32| size as f32 <= pane * scale + 1.0;
+        self.turning = self.slides && fits(width, pane.x) && fits(layout.tallest(), pane.y);
         let old = std::mem::replace(&mut self.layout, layout);
+        if self.turning {
+            let page = if let Some(Spot { top, .. }) = place {
+                top.page + usize::from(top.part > 0.5)
+            } else {
+                let offset = self.scroll_to.unwrap_or(self.offset) * scale;
+                old.nearest(offset.y + old_pane.y * scale / 2.0)
+            };
+            let page = page.min(self.layout.len() - 1);
+            self.scroll_to = Some(self.center(page, scale));
+            if resized {
+                self.resized_at = now;
+            }
+            return;
+        }
         let left = |width: usize, pane: Vec2| margin(width, pane.x * scale);
         let focus = if place.is_some() { Vec2::ZERO } else { focus };
         let (across, anchor) = if let Some(place) = place {
@@ -1233,7 +1355,19 @@ impl Viewer {
             return None;
         }
         let mut delta = Vec2::ZERO;
-        if ui.rect_contains_pointer(ui.max_rect()) {
+        let touched = ui.rect_contains_pointer(ui.max_rect());
+        if self.turning {
+            let mut turns = 0;
+            if touched {
+                ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+                turns = self.swipe.step(now, wheel::take(ui.ctx()));
+            }
+            // スクロールバーで途中まで動かしたときも、離したら一番近い1枚にそろえる。
+            let held = ui.input(|input| input.pointer.any_down());
+            if turns != 0 || !held && !self.motion.is_moving() {
+                self.turn(turns, now, scale);
+            }
+        } else if touched {
             delta -= ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
         }
         if delta != Vec2::ZERO {
@@ -1281,6 +1415,13 @@ impl Viewer {
             return;
         }
         let from = self.offset + self.motion.left();
+        if self.turning {
+            let turns = (next - back + down + aside) as i32;
+            if turns != 0 {
+                self.turn(turns, now, scale);
+            }
+            return;
+        }
         let page = (self.pane.y - OVERLAP).max(self.pane.y * 0.875);
         let mut to = from + Vec2::new(0.0, down * LINE + (next - back) * page);
         if limit.x >= 1.0 {
@@ -1421,6 +1562,20 @@ impl Viewer {
         });
         let below = offset.y + self.pane.y * (JUMP_PART + 0.05);
         self.reading = Some(self.layout.anchor(below * scale));
+        if self.turning {
+            // 上に前のスライドが見えていても、中央の1枚を見ている場所とする。
+            let page = self.nearest(offset.y, scale);
+            let at = |part| Anchor {
+                page,
+                part,
+                gap: 0.0,
+            };
+            self.reading = Some(at(JUMP_PART + 0.05));
+            self.place = self.place.map(|place| Spot {
+                top: at(0.0),
+                ..place
+            });
+        }
 
         let view = output.inner;
         let visible = self.layout.visible(view.y.start..view.y.end);
@@ -2036,6 +2191,8 @@ mod tests {
 
     /// 800×600の区画に、1フレームずつ操作を渡す。
     struct Pane {
+        /// 区画の大きさ。
+        area: Vec2,
         ctx: egui::Context,
         viewer: Viewer,
         time: f64,
@@ -2044,10 +2201,14 @@ mod tests {
 
     impl Pane {
         fn new() -> Self {
-            let size = PageSize {
+            Self::with(PageSize {
                 width: 595.0,
                 height: 842.0,
-            };
+            })
+        }
+
+        /// 同じ大きさのページが10枚あるPDF。
+        fn with(size: PageSize) -> Self {
             let mut viewer = Viewer::new(1, 2);
             viewer.opened(Ok(vec![size; 10].into()));
             let ctx = egui::Context::default();
@@ -2055,6 +2216,7 @@ mod tests {
             let time = 0.0;
             let wanted = Wanted::new();
             let mut pane = Self {
+                area: Vec2::new(800.0, 600.0),
                 ctx,
                 viewer,
                 time,
@@ -2067,7 +2229,7 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) {
             self.time += 1.0 / 60.0;
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.area)),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -3025,5 +3187,167 @@ mod tests {
     fn 端では存在するページだけを並べる() {
         assert_eq!(nearby(&(0..1), 3, 5, false), [1, 2]);
         assert_eq!(nearby(&(2..3), 3, 5, false), [1, 0]);
+    }
+
+    const WIDE: PageSize = PageSize {
+        width: 960.0,
+        height: 540.0,
+    };
+
+    impl Pane {
+        /// 中央に出ているスライドと、中央からのずれ。
+        fn slide(&self) -> (usize, f32) {
+            let page = self.viewer.nearest(self.viewer.offset.y, 1.0);
+            let own = self.viewer.layout.page(page);
+            let middle = (own.start + own.end) as f32 / 2.0;
+            (page, middle - self.viewer.offset.y - self.area.y / 2.0)
+        }
+
+        fn assert_slide(&self, page: usize) {
+            let (shown, gap) = self.slide();
+            assert_eq!(shown, page);
+            assert!(gap.abs() <= 1.0, "{gap}");
+        }
+
+        /// ホイールの、滑らかにする前の動きを渡す。
+        fn turn(&mut self, notches: f32, fine: f32) {
+            wheel::leave(&self.ctx, slides::Rolled { notches, fine });
+            self.frame(vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+        }
+    }
+
+    #[test]
+    fn スライドは全体を出して1枚ずつ送る() {
+        // 800×600では幅いっぱい、横長の区画では高さいっぱいになる。
+        for (area, width) in [
+            (Vec2::new(800.0, 600.0), 800),
+            (Vec2::new(1600.0, 450.0), 800),
+            (Vec2::new(400.0, 900.0), 400),
+        ] {
+            let mut pane = Pane::with(WIDE);
+            pane.area = area;
+            pane.settle();
+            assert_eq!(pane.viewer.layout.width, width);
+            pane.assert_slide(0);
+            pane.point(Pos2::new(200.0, 200.0));
+            pane.turn(-1.0, 0.0);
+            pane.settle();
+            pane.assert_slide(1);
+            // 動いている途中で続けて回しても、回した分だけ進む。
+            pane.turn(-1.0, 0.0);
+            pane.turn(-2.0, 0.0);
+            pane.settle();
+            pane.assert_slide(4);
+            pane.turn(1.0, 0.0);
+            pane.settle();
+            pane.assert_slide(3);
+            pane.turn(-20.0, 0.0);
+            pane.settle();
+            pane.assert_slide(9);
+        }
+    }
+
+    #[test]
+    fn スライドはタッチパッドとキーでも1枚ずつ送る() {
+        let mut pane = Pane::with(WIDE);
+        for _ in 0..10 {
+            pane.turn(0.0, -0.2);
+        }
+        pane.settle();
+        pane.assert_slide(1);
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        let mut page = 1;
+        for key in [Key::Space, Key::PageDown, Key::ArrowDown, Key::ArrowRight] {
+            pane.scroll(none, key, 1);
+            page += 1;
+            pane.assert_slide(page);
+        }
+        for (modifiers, key) in [
+            (shift, Key::Space),
+            (none, Key::PageUp),
+            (none, Key::ArrowUp),
+            (none, Key::ArrowLeft),
+        ] {
+            pane.scroll(modifiers, key, 1);
+            page -= 1;
+            pane.assert_slide(page);
+        }
+        pane.scroll(none, Key::End, 1);
+        pane.assert_slide(9);
+        pane.scroll(none, Key::Home, 1);
+        pane.assert_slide(0);
+    }
+
+    #[test]
+    fn スライドは大きさを変えても途中で離しても中央に来る() {
+        let mut pane = Pane::with(WIDE);
+        pane.scroll(Modifiers::NONE, Key::Space, 3);
+        for area in [
+            Vec2::new(300.0, 900.0),
+            Vec2::new(1200.0, 500.0),
+            Vec2::new(800.0, 600.0),
+        ] {
+            pane.area = area;
+            pane.settle();
+            pane.assert_slide(3);
+        }
+        pane.viewer.scroll_to = Some(pane.viewer.offset + Vec2::new(0.0, 150.0));
+        pane.settle();
+        pane.assert_slide(3);
+        pane.viewer.found(Spotlight {
+            page: 6,
+            area: Area {
+                left: 10.0,
+                top: 500.0,
+                right: 90.0,
+                bottom: 520.0,
+            },
+            band: false,
+            gap: 0.0,
+        });
+        pane.settle();
+        pane.assert_slide(6);
+        // 記録した場所から、違う大きさの区画に開き直しても、同じスライドが出る。
+        let place = pane.viewer.place.unwrap();
+        let mut again = Pane::with(WIDE);
+        again.area = Vec2::new(300.0, 900.0);
+        again.viewer.restore(place);
+        again.settle();
+        again.assert_slide(6);
+    }
+
+    #[test]
+    fn 拡大している間は普通に動かし戻すと1枚ずつになる() {
+        let mut pane = Pane::with(WIDE);
+        pane.scroll(Modifiers::NONE, Key::Space, 2);
+        pane.scroll(Modifiers::COMMAND, Key::Plus, 3);
+        let before = pane.viewer.offset;
+        pane.roll(
+            Pos2::new(400.0, 300.0),
+            Vec2::new(0.0, -30.0),
+            Modifiers::NONE,
+        );
+        assert_eq!((pane.viewer.offset.y - before.y).round(), 30.0);
+        pane.scroll(Modifiers::NONE, Key::ArrowDown, 1);
+        assert_eq!((pane.viewer.offset.y - before.y).round(), 70.0);
+        pane.scroll(Modifiers::COMMAND, Key::Num0, 1);
+        pane.assert_slide(2);
+    }
+
+    #[test]
+    fn 縦長のページは選んだときだけスライド表示にする() {
+        let mut pane = Pane::new();
+        assert!(!pane.viewer.slides && pane.viewer.layout.width == 800);
+        pane.scroll(Modifiers::NONE, Key::ArrowRight, 2);
+        pane.choose(Pos2::new(300.0, 300.0), 0);
+        assert_eq!(pane.viewer.slides_chosen.take(), Some(true));
+        pane.viewer.choose_slides(Some(true));
+        pane.settle();
+        pane.assert_slide(2);
+        assert_eq!(pane.viewer.layout.width, 424);
+        pane.viewer.choose_slides(Some(false));
+        pane.settle();
+        assert_eq!(pane.viewer.layout.width, 800);
+        assert_eq!(pane.page(), 2);
     }
 }

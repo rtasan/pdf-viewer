@@ -42,6 +42,9 @@ struct Entry {
     /// ピン留めした順の番号。`None`ならピン留めしていない。
     #[serde(default)]
     pinned: Option<u32>,
+    /// スライド表示にするか。`None`なら、ページの形で決める。
+    #[serde(default)]
+    slides: Option<bool>,
 }
 
 /// 開いていたタブ。
@@ -193,7 +196,8 @@ impl History {
             path: name.to_owned(),
             opened: now(),
             place: old.as_ref().and_then(|entry| entry.place),
-            pinned: old.and_then(|entry| entry.pinned),
+            pinned: old.as_ref().and_then(|entry| entry.pinned),
+            slides: old.and_then(|entry| entry.slides),
         };
         self.record.files.insert(0, entry);
         self.files_changed();
@@ -209,6 +213,18 @@ impl History {
             && self.record.files[index].place != Some(place)
         {
             self.record.files[index].place = Some(place);
+            self.changed();
+        }
+    }
+
+    /// スライド表示にするか。決めていなければ`None`。
+    pub fn slides(&self, path: &Path) -> Option<bool> {
+        self.record.files[self.find(path)?].slides
+    }
+
+    pub fn set_slides(&mut self, path: &Path, slides: bool) {
+        if let Some(index) = self.find(path) {
+            self.record.files[index].slides = Some(slides);
             self.changed();
         }
     }

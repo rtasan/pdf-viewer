@@ -21,6 +21,7 @@ mod renderer;
 mod search;
 mod sidebar;
 mod single;
+mod slides;
 #[cfg(test)]
 mod stage;
 mod target;
@@ -105,7 +106,7 @@ impl eframe::App for App {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         clipboard::paste(&mut input.events);
-        if self.wheel.apply(input, WHEEL_STEP) {
+        if self.wheel.apply(ctx, input, WHEEL_STEP) {
             ctx.request_repaint();
         }
     }
