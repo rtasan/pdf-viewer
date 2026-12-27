@@ -1,7 +1,7 @@
 //! タブ1枚分の表示。PDFを1つ、縦に連続して出す。
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     ops::{Range, RangeInclusive},
     sync::Arc,
     time::Duration,
@@ -56,6 +56,9 @@ const MAX_UPLOADS: usize = 3;
 /// 飛び先を光らせる秒数と、そのうち消えていく分。
 const LIGHT_SECONDS: f64 = 1.2;
 const LIGHT_FADE: f64 = 0.4;
+/// 色が書かれていないリンクの枠。文書の中の参照と、URL。
+const PLACE_COLOR: Color32 = Color32::from_rgb(0xE0, 0x20, 0x20);
+const URL_COLOR: Color32 = Color32::from_rgb(0x20, 0x60, 0xE0);
 const LIGHT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x00);
 /// 飛んだ先を、区画の上からどれだけ下に出すか（区画の高さに対する割合）。
 const JUMP_PART: f32 = 0.25;
@@ -289,6 +292,8 @@ pub struct Viewer {
     corner: Pos2,
     /// リンクに触れたら、参照先を小窓に出すか。
     pub peeks: bool,
+    /// リンクを枠で囲むか。
+    pub frames: bool,
     peek: Option<Peek>,
     /// 小窓を出してから、まだ動かしていないか。その間は、出した画像だけで足りる。
     untouched: bool,
@@ -353,6 +358,7 @@ impl Viewer {
             aside: None,
             corner: Pos2::ZERO,
             peeks: false,
+            frames: false,
             peek: None,
             untouched: false,
             jump: None,
@@ -415,6 +421,7 @@ impl Viewer {
             aside: None,
             corner: Pos2::ZERO,
             peeks: false,
+            frames: false,
             peek: None,
             untouched: false,
             jump: None,
@@ -870,17 +877,28 @@ impl Viewer {
 
     /// 点の下のリンク。
     fn link_at(&mut self, at: Point) -> Option<&Link> {
-        let index = at.page;
-        if self.still && !self.links.contains_key(&index) {
-            self.links.insert(index, Vec::new());
-            self.asks.push(Ask::Links(index));
+        if self.still {
+            self.want_links(at.page);
         }
+        let mut links = self.usable_links(at.page);
+        links.find(|link| link.area.contains(at.x, at.y))
+    }
+
+    /// ページのリンクを、まだなら頼む。
+    fn want_links(&mut self, page: usize) {
+        if let Entry::Vacant(links) = self.links.entry(page) {
+            links.insert(Vec::new());
+            self.asks.push(Ask::Links(page));
+        }
+    }
+
+    /// ページのリンクのうち、押せるもの。
+    fn usable_links(&self, page: usize) -> impl Iterator<Item = &Link> {
         let usable = |link: &&Link| match &link.target {
             Target::Place(_) => true,
             Target::Url(url) => web::is_safe(url),
         };
-        let mut links = self.links.get(&index)?.iter().filter(usable);
-        links.find(|link| link.area.contains(at.x, at.y))
+        self.links.get(&page).into_iter().flatten().filter(usable)
     }
 
     /// ページの文字を、まだなら頼む。
@@ -1584,6 +1602,9 @@ impl Viewer {
         if !self.fast && self.search.as_ref().is_some_and(|own| !own.is_empty()) {
             visible.clone().for_each(|page| self.want_text(page));
         }
+        if !self.fast && self.frames {
+            visible.clone().for_each(|page| self.want_links(page));
+        }
         self.show_search(ui, &visible, focused);
         self.show_pager(ui, view.y, scale);
         if self.uploads.len() >= MAX_UPLOADS || self.untouched {
@@ -1682,6 +1703,17 @@ impl Viewer {
                 let max = corner(area.right, area.bottom);
                 to_points(Rect::from_min_max(min, max).intersect(rect))
             };
+            if self.frames {
+                for link in self.usable_links(index) {
+                    let own = match (link.color, &link.target) {
+                        (Some([r, g, b]), _) => Color32::from_rgb(r, g, b),
+                        (None, Target::Place(_)) => PLACE_COLOR,
+                        (None, Target::Url(_)) => URL_COLOR,
+                    };
+                    let line = egui::Stroke::new(1.0, own);
+                    painter.rect_stroke(place(link.area), 0.0, line, egui::StrokeKind::Outside);
+                }
+            }
             let text = self.texts.get(&index).and_then(Option::as_ref);
             if let (Some(search), Some(text)) = (&mut self.search, text)
                 && !search.is_empty()
@@ -2347,6 +2379,7 @@ mod tests {
                 bottom: 110.0,
             },
             target,
+            color: None,
         };
         let to = Destination {
             page: 3,
@@ -2844,7 +2877,14 @@ mod tests {
             y: None,
         };
         let target = Target::Place(to);
-        pane.viewer.linked(0, vec![Link { area, target }]);
+        pane.viewer.linked(
+            0,
+            vec![Link {
+                area,
+                target,
+                color: None,
+            }],
+        );
         pane.viewer.asks.clear();
         pane.drag(on_page(121.0, 105.0), on_page(159.0, 105.0));
         assert_eq!(pane.viewer.asks, []);
@@ -2866,7 +2906,14 @@ mod tests {
             bottom: 110.0,
         };
         let target = Target::Place(to);
-        pane.viewer.linked(0, vec![Link { area, target }]);
+        pane.viewer.linked(
+            0,
+            vec![Link {
+                area,
+                target,
+                color: None,
+            }],
+        );
         let peeks = |pane: &mut Pane, frames: usize| {
             (0..frames).for_each(|_| pane.frame(Vec::new()));
             let asks = std::mem::take(&mut pane.viewer.asks).into_iter();
@@ -2913,7 +2960,14 @@ mod tests {
             bottom: 110.0,
         };
         let target = Target::Place(to);
-        pane.viewer.linked(0, vec![Link { area, target }]);
+        pane.viewer.linked(
+            0,
+            vec![Link {
+                area,
+                target,
+                color: None,
+            }],
+        );
         pane.viewer.peeks = true;
         pane.point(on_page(110.0, 105.0));
         pane.settle();
@@ -3349,5 +3403,22 @@ mod tests {
         pane.settle();
         assert_eq!(pane.viewer.layout.width, 800);
         assert_eq!(pane.page(), 2);
+    }
+
+    #[test]
+    fn 枠を出すときだけ見えているページのリンクを読む() {
+        let mut pane = Pane::new();
+        let asked = |pane: &mut Pane| {
+            let asks = std::mem::take(&mut pane.viewer.asks).into_iter();
+            asks.filter(|ask| matches!(ask, Ask::Links(_)))
+                .collect::<Vec<_>>()
+        };
+        pane.settle();
+        assert_eq!(asked(&mut pane), []);
+        pane.viewer.frames = true;
+        pane.settle();
+        assert_eq!(asked(&mut pane), [Ask::Links(0)]);
+        pane.scroll(Modifiers::NONE, Key::PageDown, 1);
+        assert_eq!(asked(&mut pane), [Ask::Links(1)]);
     }
 }

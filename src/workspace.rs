@@ -926,6 +926,7 @@ impl Workspace {
             match active.and_then(|tab| self.viewers.get_mut(&tab)) {
                 Some(viewer) => {
                     viewer.peeks = self.history.peeks();
+                    viewer.frames = self.history.frames();
                     wanted.extend(viewer.show(&mut ui, place.group == focused, &mut budget));
                     for ask in viewer.asks.drain(..) {
                         self.renderer.ask(viewer.doc, viewer.tab, ask);
@@ -2006,7 +2007,14 @@ mod tests {
         };
         let target = crate::target::Target::Place(to);
         let viewer = screen.workspace.viewers.get_mut(&tab).unwrap();
-        viewer.linked(0, vec![Link { area, target }]);
+        viewer.linked(
+            0,
+            vec![Link {
+                area,
+                target,
+                color: None,
+            }],
+        );
         let pos = Pos2::new(x, 200.0);
         let ctrl = Modifiers::COMMAND;
         screen.frame(vec![egui::Event::PointerMoved(pos)], ctrl);

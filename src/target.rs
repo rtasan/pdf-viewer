@@ -73,6 +73,8 @@ pub struct Destination {
 pub struct Link {
     pub area: Area,
     pub target: Target,
+    /// PDFに書かれた枠の色（赤、緑、青）。
+    pub color: Option<[u8; 3]>,
 }
 
 /// 飛んで光らせる場所。
