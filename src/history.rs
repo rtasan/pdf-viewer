@@ -69,7 +69,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             restore: true,
-            peek: false,
+            peek: true,
             tie: true,
             sidebar: SidebarState::default(),
         }
@@ -574,15 +574,15 @@ mod tests {
         history.remove(a);
         assert!(history.pinned().is_empty());
         history.set_restores(false);
-        assert!(!history.peeks() && history.ties());
-        history.set_peeks(true);
+        assert!(history.peeks() && history.ties());
+        history.set_peeks(false);
         history.set_ties(false);
         history.toggle_collapsed(r"C:\資料\Out");
         history.finish();
 
         let history = History::load(&folder.0);
         assert_eq!(history.files().collect::<Vec<_>>(), ["b.pdf", "c.pdf"]);
-        assert!(!history.restores() && history.peeks() && !history.ties());
+        assert!(!history.restores() && !history.peeks() && !history.ties());
         assert!(history.is_collapsed(r"c:\資料\out"));
     }
 
