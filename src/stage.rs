@@ -29,6 +29,19 @@ use crate::{
 };
 
 const FRAME: Duration = Duration::from_micros(16_667);
+/// 動きを写すときの、画像と画像の間。
+const FILM_FRAME: Duration = Duration::from_millis(66);
+
+/// 後で塗るために取っておく、1枚分の画面。
+struct Still {
+    time: Duration,
+    pointer: Pos2,
+    /// ボタンと`Ctrl`を押しているか。
+    pressed: bool,
+    ctrl: bool,
+    shapes: Vec<ClippedShape>,
+    textures: HashMap<TextureId, Arc<ColorImage>>,
+}
 
 struct Stage {
     ctx: egui::Context,
@@ -48,6 +61,9 @@ struct Stage {
     shapes: Vec<ClippedShape>,
     /// 1フレームの計算にかかった時間。
     spent: Vec<Duration>,
+    pressed: bool,
+    /// 動きを写している間の画面。写していなければ`None`。
+    film: Option<Vec<Still>>,
 }
 
 impl Stage {
@@ -82,7 +98,47 @@ impl Stage {
             freed: Vec::new(),
             shapes: Vec::new(),
             spent: Vec::new(),
+            pressed: false,
+            film: None,
         }
+    }
+
+    /// 塗るのは時間がかかり、動きが飛ぶので、写し終えてから塗る。
+    fn film(&mut self) {
+        let (time, pointer) = (self.start.elapsed(), self.pointer * self.scale);
+        let Some(film) = &mut self.film else {
+            return;
+        };
+        if film
+            .last()
+            .is_none_or(|last| time - last.time >= FILM_FRAME)
+        {
+            film.push(Still {
+                time,
+                pointer,
+                pressed: self.pressed,
+                ctrl: self.modifiers.ctrl,
+                shapes: self.shapes.clone(),
+                textures: self.textures.clone(),
+            });
+        }
+    }
+
+    /// 写した動きを、番号の付いた画像と、時刻（ミリ秒）とポインターの一覧にする。
+    fn develop(&mut self, name: &str, out: &Path) {
+        let mut list = String::new();
+        for (index, still) in self.film.take().into_iter().flatten().enumerate() {
+            let image = self.paint(still.shapes, &still.textures);
+            let file = format!("{name}-{index:03}.bmp");
+            fs::write(out.join(&file), bmp(&image)).unwrap();
+            let Pos2 { x, y } = still.pointer;
+            let (pressed, ctrl) = (u8::from(still.pressed), u8::from(still.ctrl));
+            list += &format!(
+                "{file} {} {x} {y} {pressed} {ctrl}\n",
+                still.time.as_millis()
+            );
+        }
+        fs::write(out.join(name).with_extension("txt"), list).unwrap();
     }
 
     fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) {
@@ -112,6 +168,7 @@ impl Stage {
         });
         self.take(output);
         self.spent.push(began.elapsed());
+        self.film();
         thread::sleep(FRAME.saturating_sub(began.elapsed()));
     }
 
@@ -147,7 +204,8 @@ impl Stage {
         let end = Instant::now() + length;
         while Instant::now() < end {
             let due = *self.due.lock().unwrap();
-            if due.is_some_and(|due| due <= Instant::now()) {
+            // 写している間は、動きがなくても間の時間を残す。
+            if self.film.is_some() || due.is_some_and(|due| due <= Instant::now()) {
                 self.frame(Vec::new(), self.modifiers);
             } else {
                 thread::sleep(Duration::from_millis(1));
@@ -160,7 +218,21 @@ impl Stage {
         self.frame(vec![Event::PointerMoved(self.pointer)], modifiers);
     }
 
+    /// 人が動かすときのように、始めと終わりをゆっくりにして動かす。
+    fn glide(&mut self, to: Pos2, length: Duration, modifiers: Modifiers) {
+        let (from, start) = (self.pointer * self.scale, Instant::now());
+        loop {
+            let part = (start.elapsed().as_secs_f32() / length.as_secs_f32()).min(1.0);
+            let eased = part * part * (3.0 - 2.0 * part);
+            self.move_to(from + (to - from) * eased, modifiers);
+            if part >= 1.0 {
+                break;
+            }
+        }
+    }
+
     fn button(&mut self, button: PointerButton, pressed: bool, modifiers: Modifiers) {
+        self.pressed = pressed;
         let event = Event::PointerButton {
             pos: self.pointer,
             button,
@@ -204,10 +276,17 @@ impl Stage {
     }
 
     fn shot(&self) -> ColorImage {
-        let shapes = self.shapes.clone();
+        self.paint(self.shapes.clone(), &self.textures)
+    }
+
+    fn paint(
+        &self,
+        shapes: Vec<ClippedShape>,
+        textures: &HashMap<TextureId, Arc<ColorImage>>,
+    ) -> ColorImage {
         let mut canvas = Canvas::new([self.size.x as usize, self.size.y as usize]);
         for primitive in self.ctx.tessellate(shapes, self.scale) {
-            canvas.paint(&primitive, &self.textures, self.scale);
+            canvas.paint(&primitive, textures, self.scale);
         }
         canvas.0
     }
@@ -238,7 +317,16 @@ impl Stage {
         match name {
             "open" => self.workspace.open(Path::new(rest)),
             "restore" => self.workspace.restore(),
+            "size" => self.size = pos(0).to_vec2(),
             "move" => self.move_to(pos(0), modifiers),
+            "glide" => {
+                let length = Duration::from_millis(number(2) as u64);
+                self.glide(pos(0), length, modifiers);
+            }
+            "press" => self.button(button, true, modifiers),
+            "release" => self.button(button, false, modifiers),
+            "film" => self.film = Some(Vec::new()),
+            "cut" => self.develop(rest, out),
             "click" => {
                 self.move_to(pos(0), modifiers);
                 // 人が押すときと同じように、リンクを読み終えるくらいの間を空ける。
