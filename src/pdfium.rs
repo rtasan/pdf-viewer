@@ -170,6 +170,11 @@ struct Api {
     link_rect: unsafe extern "C" fn(Handle, *mut RectF) -> c_int,
     link_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
     link_action: unsafe extern "C" fn(Handle) -> Handle,
+    link_annot: unsafe extern "C" fn(Handle, Handle) -> Handle,
+    close_annot: unsafe extern "C" fn(Handle),
+    annot_has: unsafe extern "C" fn(Handle, *const c_char) -> c_int,
+    annot_color:
+        unsafe extern "C" fn(Handle, c_int, *mut u32, *mut u32, *mut u32, *mut u32) -> c_int,
     action_type: unsafe extern "C" fn(Handle) -> u32,
     action_dest: unsafe extern "C" fn(Handle, Handle) -> Handle,
     action_url: unsafe extern "C" fn(Handle, Handle, *mut c_void, u32) -> u32,
@@ -261,6 +266,10 @@ impl Document {
                 link_rect: symbol!(b"FPDFLink_GetAnnotRect\0"),
                 link_dest: symbol!(b"FPDFLink_GetDest\0"),
                 link_action: symbol!(b"FPDFLink_GetAction\0"),
+                link_annot: symbol!(b"FPDFLink_GetAnnot\0"),
+                close_annot: symbol!(b"FPDFPage_CloseAnnot\0"),
+                annot_has: symbol!(b"FPDFAnnot_HasKey\0"),
+                annot_color: symbol!(b"FPDFAnnot_GetColor\0"),
                 action_type: symbol!(b"FPDFAction_GetType\0"),
                 action_dest: symbol!(b"FPDFAction_GetDest\0"),
                 action_url: symbol!(b"FPDFAction_GetURIPath\0"),
@@ -735,7 +744,12 @@ impl Document {
                     let [l, t, r, b] =
                         [rect.left, rect.top, rect.right, rect.bottom].map(f64::from);
                     let area = page.area(l, t, r, b);
-                    links.push(Link { area, target });
+                    let color = self.color(page.handle, link);
+                    links.push(Link {
+                        area,
+                        target,
+                        color,
+                    });
                 }
             }
         }
@@ -815,6 +829,24 @@ impl Document {
         let mut pages = labels.iter().zip(1..);
         let same = pages.all(|(label, page)| label.is_empty() || *label == page.to_string());
         if same { Vec::new() } else { labels }
+    }
+
+    /// リンクの枠の色。書かれていなければ`None`。
+    unsafe fn color(&self, page: Handle, link: Handle) -> Option<[u8; 3]> {
+        const FRAME: c_int = 0;
+        let api = &self.api;
+        unsafe {
+            let annot = (api.link_annot)(page, link);
+            if annot.is_null() {
+                return None;
+            }
+            let [mut r, mut g, mut b, mut a] = [0; 4];
+            // 書かれていないと、PDFiumが決めた色が返るので、先に確かめる。
+            let found = (api.annot_has)(annot, c"C".as_ptr()) != 0
+                && (api.annot_color)(annot, FRAME, &mut r, &mut g, &mut b, &mut a) != 0;
+            (api.close_annot)(annot);
+            found.then_some([r, g, b].map(|part| part.min(255) as u8))
+        }
     }
 
     unsafe fn target(&self, link: Handle) -> Option<Target> {

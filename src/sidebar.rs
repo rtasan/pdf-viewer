@@ -537,6 +537,9 @@ fn show_settings(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
         {
             history.set_ties(on);
         }
+        if let Some(on) = check("リンクを枠で囲む", history.frames()) {
+            history.set_frames(on);
+        }
     });
 }
 

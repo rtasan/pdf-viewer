@@ -65,6 +65,8 @@ struct Settings {
     peek: bool,
     /// 参照用区画に出した参照先を、押したリンクと線でつなぐか。
     tie: bool,
+    /// リンクを枠で囲むか。
+    frame: bool,
     sidebar: SidebarState,
 }
 
@@ -74,6 +76,7 @@ impl Default for Settings {
             restore: true,
             peek: true,
             tie: true,
+            frame: false,
             sidebar: SidebarState::default(),
         }
     }
@@ -336,6 +339,18 @@ impl History {
     /// 参照用区画に出した参照先を、押したリンクと線でつなぐか。
     pub fn ties(&self) -> bool {
         self.record.settings.tie
+    }
+
+    /// リンクを枠で囲むか。
+    pub fn frames(&self) -> bool {
+        self.record.settings.frame
+    }
+
+    pub fn set_frames(&mut self, frame: bool) {
+        if self.record.settings.frame != frame {
+            self.record.settings.frame = frame;
+            self.changed();
+        }
     }
 
     pub fn set_ties(&mut self, tie: bool) {
@@ -614,15 +629,17 @@ mod tests {
         history.remove(a);
         assert!(history.pinned().is_empty());
         history.set_restores(false);
-        assert!(history.peeks() && history.ties());
+        assert!(history.peeks() && history.ties() && !history.frames());
         history.set_peeks(false);
         history.set_ties(false);
+        history.set_frames(true);
         history.toggle_collapsed(r"C:\資料\Out");
         history.finish();
 
         let history = History::load(&folder.0);
         assert_eq!(history.files().collect::<Vec<_>>(), ["b.pdf", "c.pdf"]);
         assert!(!history.restores() && !history.peeks() && !history.ties());
+        assert!(history.frames());
         assert!(history.is_collapsed(r"c:\資料\out"));
     }
 
