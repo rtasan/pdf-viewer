@@ -62,9 +62,11 @@ impl Region {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Layout {
     pub width: usize,
+    /// 最後のページの下の余白。
+    tail: usize,
     /// 各ページの上端と高さ。
     pages: Vec<(usize, usize)>,
 }
@@ -81,7 +83,37 @@ impl Layout {
                 page
             })
             .collect();
-        Self { width, pages }
+        Self {
+            width,
+            tail: 0,
+            pages,
+        }
+    }
+
+    /// 最初と最後のページも高さ`pane`の中央に出せるように、上下に余白を足す。
+    pub fn centered(mut self, pane: usize) -> Self {
+        let spare = |page: Option<&(usize, usize)>| {
+            page.map_or(0, |(_, height)| pane.saturating_sub(*height) / 2)
+        };
+        let lead = spare(self.pages.first());
+        self.tail = spare(self.pages.last());
+        self.pages.iter_mut().for_each(|(top, _)| *top += lead);
+        self
+    }
+
+    /// 一番高いページの高さ。
+    pub fn tallest(&self) -> usize {
+        let heights = self.pages.iter().map(|(_, height)| *height);
+        heights.max().unwrap_or(0)
+    }
+
+    /// 縦の位置`y`に、中央が一番近いページ。
+    pub fn nearest(&self, y: f32) -> usize {
+        let middle = |(top, height): &(usize, usize)| *top as f32 + *height as f32 / 2.0;
+        let next = self.pages.partition_point(|page| middle(page) < y);
+        let far = |page: &usize| (middle(&self.pages[*page]) - y).abs();
+        let near = next.saturating_sub(1)..(next + 1).min(self.pages.len());
+        near.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0)
     }
 
     pub fn len(&self) -> usize {
@@ -94,7 +126,9 @@ impl Layout {
     }
 
     pub fn total_height(&self) -> usize {
-        self.pages.last().map_or(0, |(top, height)| top + height)
+        self.pages
+            .last()
+            .map_or(0, |(top, height)| top + height + self.tail)
     }
 
     /// 縦の位置`y`が、どのページのどのあたりか。
@@ -165,6 +199,20 @@ mod tests {
         let layout = layout();
         assert_eq!(layout.page(1), 212..262);
         assert_eq!(layout.total_height(), 474);
+    }
+
+    #[test]
+    fn 余白を足すと両端のページも中央に出せる() {
+        let layout = layout().centered(300);
+        assert_eq!((layout.page(0), layout.page(1)), (50..250, 262..312));
+        assert_eq!(layout.total_height(), 574);
+        // ページの方が高ければ、余白はいらない。
+        let tight = self::layout().centered(100);
+        assert_eq!((tight.page(0), tight.total_height()), (0..200, 474));
+        // 中央は150、287、424。
+        let near = [0.0, 218.0, 219.0, 355.0, 356.0, 900.0].map(|y| layout.nearest(y));
+        assert_eq!(near, [0, 0, 1, 1, 2, 2]);
+        assert_eq!(Layout::default().nearest(10.0), 0);
     }
 
     #[test]

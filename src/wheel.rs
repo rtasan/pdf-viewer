@@ -8,8 +8,10 @@
 //!   <https://github.com/chromium/chromium/blob/main/cc/animation/scroll_offset_animation_curve.cc>
 
 use eframe::egui::{
-    Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase, Vec2,
+    self, Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase, Vec2,
 };
+
+use crate::slides::Rolled;
 
 /// 細かい動きの後、この秒数は、ちょうど1目盛りの動きもタッチパッドのものとみなす。
 const FINE_SECONDS: f64 = 0.5;
@@ -135,6 +137,17 @@ impl Motion {
     }
 }
 
+/// このフレームの、滑らかにする前の動きを残す。
+pub fn leave(ctx: &egui::Context, rolled: Rolled) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, rolled));
+}
+
+/// 残した動きを受け取る。2回目からは0になる。
+pub fn take(ctx: &egui::Context) -> Rolled {
+    let rolled = ctx.data_mut(|data| data.remove_temp(egui::Id::NULL));
+    rolled.unwrap_or_default()
+}
+
 #[derive(Default)]
 pub struct Wheel {
     motion: Motion,
@@ -145,8 +158,9 @@ pub struct Wheel {
 impl Wheel {
     /// 入力のうちホイールの分を、このフレームで動く量に置き換える。`step`は1目盛りで動く量。
     ///
+    /// 1枚ずつ送る表示のために、置き換える前の動きも`ctx`に残す。
     /// まだ動き続けるなら`true`を返す。
-    pub fn apply(&mut self, input: &mut RawInput, step: f32) -> bool {
+    pub fn apply(&mut self, ctx: &egui::Context, input: &mut RawInput, step: f32) -> bool {
         let now = input.time.unwrap_or_default();
         let mut fine = Vec2::ZERO;
         let mut notches = Vec2::ZERO;
@@ -177,6 +191,13 @@ impl Wheel {
             self.motion.stop();
         }
         self.modifiers = modifiers;
+        // 何か押しながら回したときは、拡大など別の操作になる。
+        let plain = modifiers == Modifiers::NONE;
+        let rolled = Rolled {
+            notches: if plain { notches.y / step } else { 0.0 },
+            fine: if plain { fine.y / step } else { 0.0 },
+        };
+        leave(ctx, rolled);
 
         let mut delta = fine + self.motion.step(now);
         if notches != Vec2::ZERO {
@@ -234,7 +255,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        wheel.apply(&mut input, 100.0);
+        wheel.apply(&egui::Context::default(), &mut input, 100.0);
         match input.events.last() {
             Some(Event::MouseWheel {
                 delta, modifiers, ..
@@ -274,6 +295,26 @@ mod tests {
     fn 逆に回したら引き返す() {
         let moved = run(&[(0, -1.0), (4, 2.0)], 40);
         assert!((moved.iter().sum::<f32>() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn 滑らかにする前の動きを1回だけ渡す() {
+        let ctx = egui::Context::default();
+        let mut wheel = Wheel::default();
+        let mut roll = |time, delta, modifiers| {
+            let mut input = RawInput {
+                time: Some(time),
+                events: vec![line(delta, modifiers)],
+                ..Default::default()
+            };
+            wheel.apply(&ctx, &mut input, 100.0);
+            let Rolled { notches, fine } = take(&ctx);
+            assert_eq!(take(&ctx), Rolled::default());
+            (notches, fine)
+        };
+        assert_eq!(roll(0.0, -2.0, Modifiers::NONE), (-2.0, 0.0));
+        assert_eq!(roll(1.0, -1.0, Modifiers::COMMAND), (0.0, 0.0));
+        assert_eq!(roll(2.0, -0.25, Modifiers::NONE), (0.0, -0.25));
     }
 
     #[test]

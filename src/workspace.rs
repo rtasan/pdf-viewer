@@ -342,6 +342,7 @@ impl Workspace {
 
     fn add_viewer(&mut self, tab: TabId, doc: DocId, place: Option<Spot>) {
         let mut viewer = Viewer::new(tab, doc);
+        viewer.choose_slides(self.history.slides(&self.documents[&doc].path));
         if let Some(place) = place {
             viewer.restore(place);
         }
@@ -525,6 +526,7 @@ impl Workspace {
         self.drag(ui, &places);
         self.typing = ui.ctx().text_edit_focused();
         self.update_title(ui.ctx());
+        self.choose_slides();
         self.remember();
         if let Some(left) = self.history.save_if_due() {
             ui.ctx().request_repaint_after(left);
@@ -532,6 +534,20 @@ impl Workspace {
     }
 
     /// 見ている場所と並びを記録する。同じPDFを並べていたら、最後に使った区画の場所を残す。
+    /// 右クリックで選んだスライド表示を、同じPDFのほかのタブにも使い、記録する。
+    fn choose_slides(&mut self) {
+        let mut viewers = self.viewers.values_mut();
+        let Some((doc, slides)) =
+            viewers.find_map(|viewer| Some((viewer.doc, viewer.slides_chosen.take()?)))
+        else {
+            return;
+        };
+        for viewer in self.viewers.values_mut().filter(|v| v.doc == doc) {
+            viewer.choose_slides(Some(slides));
+        }
+        self.history.set_slides(&self.documents[&doc].path, slides);
+    }
+
     /// 参照用区画は一時的なものなので、記録しない。
     fn remember(&mut self) {
         let kept = |tab: &TabId| self.reference != Some(*tab);
@@ -1498,6 +1514,40 @@ mod tests {
         screen.frame(Vec::new(), Modifiers::NONE);
         let again = screen.workspace.viewers[&tab].place.unwrap();
         assert!(again.top.page > 0, "{again:?}");
+    }
+
+    #[test]
+    fn スライド表示の選択は同じpdfのタブにそろえて次も使う() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        let (a, b) = (screen.id("a.pdf"), screen.id("b.pdf"));
+        let path = |screen: &Screen, tab| {
+            let doc = screen.workspace.viewers[&tab].doc;
+            screen.workspace.documents[&doc].path.clone()
+        };
+        let (first, second) = (path(&screen, a), path(&screen, b));
+        screen.workspace.history.opened(&first);
+        screen.workspace.history.opened(&second);
+        screen.workspace.activate(a);
+        screen.key(Key::Backslash);
+        let copy = screen.workspace.active().unwrap();
+        assert_ne!(copy, a);
+        screen.workspace.viewers.get_mut(&a).unwrap().slides_chosen = Some(true);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let slides = |screen: &Screen, tab| screen.workspace.viewers[&tab].is_slides();
+        assert_eq!(
+            [a, copy, b].map(|tab| slides(&screen, tab)),
+            [true, true, false]
+        );
+
+        // 開き直して日時を記録し直しても、選んだものは残る。
+        screen.workspace.history.opened(&first);
+        assert_eq!(screen.workspace.history.slides(&first), Some(true));
+        assert_eq!(screen.workspace.history.slides(&second), None);
+        screen.workspace.close(a);
+        screen.workspace.close(copy);
+        screen.workspace.open(&first);
+        let again = screen.workspace.active().unwrap();
+        assert!(slides(&screen, again));
     }
 
     const REOPEN: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
