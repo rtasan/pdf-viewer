@@ -1645,11 +1645,11 @@ mod tests {
             screen.frame(Vec::new(), Modifiers::NONE);
             screen.workspace.viewers.values().all(|viewer| viewer.peeks)
         };
-        assert!(!peeks(&mut screen));
-        screen.workspace.history.set_peeks(true);
         assert!(peeks(&mut screen));
         screen.workspace.history.set_peeks(false);
         assert!(!peeks(&mut screen));
+        screen.workspace.history.set_peeks(true);
+        assert!(peeks(&mut screen));
     }
 
     #[test]
