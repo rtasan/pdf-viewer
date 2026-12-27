@@ -28,6 +28,16 @@ pub fn file_items(ui: &mut egui::Ui, path: &Path) {
     }
 }
 
+/// フォルダについての項目。
+pub fn folder_items(ui: &mut egui::Ui, path: &Path) {
+    if item(ui, "エクスプローラーで開く", "") {
+        explore(format!("\"{}\"", path.display()));
+    }
+    if item(ui, "場所をコピー", "") {
+        ui.ctx().copy_text(path.display().to_string());
+    }
+}
+
 /// エクスプローラーで、`path`を選んだ状態で開く。見つからなければ、フォルダだけを開く。
 fn reveal(path: &Path) {
     let argument = if path.exists() {
@@ -37,6 +47,10 @@ fn reveal(path: &Path) {
     } else {
         return;
     };
+    explore(argument);
+}
+
+fn explore(argument: String) {
     if cfg!(test) {
         println!("エクスプローラー: {argument}");
         return;

@@ -76,14 +76,22 @@ impl Default for Settings {
     }
 }
 
+/// サイドバーに出す一覧。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Page {
+    #[default]
+    History,
+    Folder,
+    Outline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidebarState {
     pub shown: bool,
     /// 幅（ポイント）。
     pub width: f32,
-    /// 履歴の代わりに、目次を出しているか。
-    pub outline: bool,
+    pub page: Page,
 }
 
 impl Default for SidebarState {
@@ -91,7 +99,7 @@ impl Default for SidebarState {
         Self {
             shown: true,
             width: 240.0,
-            outline: false,
+            page: Page::History,
         }
     }
 }
@@ -105,6 +113,8 @@ struct Record {
     session: Option<Session>,
     /// サイドバーでたたんだフォルダ。小文字にそろえる。
     collapsed: BTreeSet<String>,
+    /// サイドバーで開いているフォルダ。
+    folder: Option<String>,
     /// 最後に開いた順。
     files: Vec<Entry>,
 }
@@ -262,6 +272,20 @@ impl History {
             self.record.collapsed.insert(folder);
         }
         self.files_changed();
+    }
+
+    /// サイドバーで開いているフォルダ。
+    pub fn folder(&self) -> Option<&str> {
+        self.record.folder.as_deref()
+    }
+
+    /// `None`なら閉じる。UTF-8にできない名前は記録できないので、開かない。
+    pub fn set_folder(&mut self, folder: Option<&Path>) {
+        let name = folder.and_then(Path::to_str).map(str::to_owned);
+        if folder.is_some() == name.is_some() && self.record.folder != name {
+            self.record.folder = name;
+            self.changed();
+        }
     }
 
     fn files_changed(&mut self) {
