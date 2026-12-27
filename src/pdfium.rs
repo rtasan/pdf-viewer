@@ -973,18 +973,24 @@ impl Document {
             area,
             band: found.is_none(),
             gap: gap(area, &areas),
+            lane: None,
+            margin: areas.iter().map(|text| text.left).min_by(f32::total_cmp),
         })
     }
 
     /// 参照している所`area`を、参照先と同じように光らせるための範囲。
     pub fn origin(&self, page: usize, area: Area) -> Option<Spotlight> {
-        let own = self.page(page)?;
-        let texts = own.text().map(|text| own.areas(&text.rects()));
+        self.sizes.get(page)?;
+        // 文の途中なので、同じ行の文字にも重ならないように、行の間から着ける。
+        let text = self.text(page);
+        let track = text.track(area, false);
         Some(Spotlight {
             page,
             area,
             band: false,
-            gap: gap(area, &texts.unwrap_or_default()),
+            gap: track.map_or(area.bottom, |track| track.y),
+            lane: track.and_then(|track| track.lane),
+            margin: text.sides().map(|(left, _)| left),
         })
     }
 

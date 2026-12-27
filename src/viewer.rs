@@ -26,6 +26,7 @@ use crate::{
     slides::{self, Swipe},
     target::{Area, Destination, Link, Spotlight, Target},
     text::PageText,
+    tie::Way,
     trail::Trail,
     unlock::Unlock,
     web,
@@ -744,16 +745,39 @@ impl Viewer {
         inside.then(|| self.in_pages(page, area).translate(self.corner.to_vec2()) / scale)
     }
 
-    /// リンクから右へ進む線が隣の段に入る所の、最後に描いた画面での位置。
-    pub fn lane(&self, page: usize, link: Area, scale: f32) -> Option<Pos2> {
-        let (x, y) = self.text(page)?.lane(link)?;
-        let spot = Area {
-            left: x,
-            top: y,
-            right: x,
-            bottom: y,
+    /// リンクから右へ進む線の道の、最後に描いた画面での位置。
+    pub fn way(&self, page: usize, link: Area, scale: f32) -> Option<Way> {
+        let text = self.text(page)?;
+        let track = text.track(link, true)?;
+        let side = text.sides().map(|(_, right)| right);
+        self.way_at(page, (track.y, track.lane, side), scale)
+    }
+
+    /// 参照先に左から着く線の道の、最後に描いた画面での位置。
+    pub fn way_to(&self, to: Spotlight, scale: f32) -> Option<Way> {
+        self.way_at(to.page, (to.gap, to.lane, to.margin), scale)
+    }
+
+    fn way_at(
+        &self,
+        page: usize,
+        (y, lane, side): (f32, Option<(f32, f32)>, Option<f32>),
+        scale: f32,
+    ) -> Option<Way> {
+        let on_screen = |x: f32, y: f32| {
+            let spot = Area {
+                left: x,
+                top: y,
+                right: x,
+                bottom: y,
+            };
+            Some(self.on_screen(page, spot, scale)?.min)
         };
-        Some(self.on_screen(page, spot, scale)?.min)
+        Some(Way {
+            y: on_screen(0.0, y)?.y,
+            lane: lane.and_then(|(x, y)| on_screen(x, y)),
+            side: side.and_then(|x| Some(on_screen(x, y)?.x)),
+        })
     }
 
     /// 見えている範囲の上端の、ページと、その中の高さ（ポイント）。
@@ -2540,6 +2564,8 @@ mod tests {
                 area,
                 band: false,
                 gap: area.top,
+                lane: None,
+                margin: None,
             });
             self.settle();
         }
@@ -3550,6 +3576,8 @@ mod tests {
             },
             band: false,
             gap: 0.0,
+            lane: None,
+            margin: None,
         });
         pane.settle();
         pane.assert_slide(6);

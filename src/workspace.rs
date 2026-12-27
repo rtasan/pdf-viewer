@@ -1031,16 +1031,15 @@ impl Workspace {
     /// 参照用区画に出した参照先を、押したリンクと線でつなぐ。
     fn show_tie(&self, ui: &egui::Ui, places: &[&Place]) {
         if let Some((link, target, spotlight)) = self.tied(places, ui.pixels_per_point()) {
-            // 参照先の中での割合から、画面での高さに直す。
-            let Area { top, bottom, .. } = spotlight.area;
-            let part = (spotlight.gap - top) / (bottom - top).max(0.1);
-            let at = target.mark.min.y + target.mark.height() * part;
-            let lane = self.tie.as_ref().and_then(|tie| {
+            let scale = ui.pixels_per_point();
+            let ways = self.tie.as_ref().and_then(|tie| {
                 let (page, area) = tie.link;
-                let viewer = self.viewers.get(&tie.from)?;
-                viewer.lane(page, area, ui.pixels_per_point())
+                let out = self.viewers.get(&tie.from)?.way(page, area, scale);
+                let into = self.viewers.get(&tie.tab)?.way_to(spotlight, scale);
+                Some((out, into))
             });
-            tie::show(ui.painter(), link, lane, target, at, !spotlight.band);
+            let (out, into) = ways.unwrap_or_default();
+            tie::show(ui.painter(), (link, out), (target, into), !spotlight.band);
         }
     }
 
@@ -2066,6 +2065,8 @@ mod tests {
                 area,
                 band: false,
                 gap: area.top,
+                lane: None,
+                margin: None,
             };
             let found = Event::Found {
                 tab,
@@ -2441,6 +2442,8 @@ mod tests {
                 area,
                 band: false,
                 gap: area.top,
+                lane: None,
+                margin: None,
             },
         };
         screen.workspace.handle(&screen.ctx, found);
