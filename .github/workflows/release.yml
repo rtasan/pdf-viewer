@@ -1,0 +1,55 @@
+# `v0.1.0`のようなタグで、zipを付けたリリースの下書きを作る。公開は、中身を見てから人が行う。
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  # 配り方を変えるPRでは、zipを作れることだけを確かめる。
+  pull_request:
+    paths:
+      - .cargo/**
+      - .github/workflows/release.yml
+      - licenses/**
+      - scripts/package.ps1
+      - scripts/get-pdfium.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rustを用意
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: タグとCargo.tomlの版をそろえる
+        if: github.ref_type == 'tag'
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -EQ 'pdf-viewer' | ForEach-Object version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.tomlの版は $version" }
+      - name: PDFiumを取得
+        run: ./scripts/get-pdfium.ps1
+      - name: チェック
+        run: ./scripts/check.ps1
+      - name: zipを作る
+        run: ./scripts/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: target/package/*.zip
+          if-no-files-found: error
+      - name: リリースの下書きを作る
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Get-Item target/package/*.zip
+          gh release create $env:GITHUB_REF_NAME $zip --verify-tag --draft --generate-notes --title $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
