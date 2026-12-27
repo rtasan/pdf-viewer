@@ -224,9 +224,15 @@ impl PageText {
             let glyphs = &self.glyphs[line.glyphs.clone()];
             let chars: Vec<_> = glyphs.iter().map(|glyph| glyph.char).collect();
             let label = |(own, equation): (Range<usize>, bool)| {
+                let start = line.glyphs.start;
+                let range = (start + own.start, start + own.end);
                 let areas = glyphs[own].iter().map(|glyph| glyph.area);
                 let area = areas.reduce(Area::union)?;
-                Some(Label { area, equation })
+                Some(Label {
+                    area,
+                    equation,
+                    glyphs: range,
+                })
             };
             origins::labels(&chars)
                 .filter_map(label)

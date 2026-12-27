@@ -21,6 +21,8 @@ pub struct Label {
     pub area: Area,
     /// 式の番号か。「(2020)」のような、ただのかっこのこともある。
     pub equation: bool,
+    /// ページの文字の中での、始まりと終わり。
+    pub glyphs: (usize, usize),
 }
 
 impl Label {
@@ -294,6 +296,7 @@ mod tests {
         Label {
             area,
             equation: false,
+            glyphs: (0, 0),
         }
     }
 
@@ -384,6 +387,7 @@ mod tests {
         let number = Label {
             area: area(270.0, 302.0, 290.0, 312.0),
             equation: true,
+            glyphs: (0, 0),
         };
         for (labels, expected) in [(vec![number], 1), (vec![title, number], 0)] {
             let mut origins = Origins::default();

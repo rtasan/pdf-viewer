@@ -103,10 +103,10 @@ pub enum Event {
         to: Destination,
         area: Option<Area>,
     },
-    /// 光らせる、飛び先の範囲。
+    /// 光らせる範囲。
     Found {
         tab: TabId,
-        to: Destination,
+        goal: Goal,
         spotlight: Spotlight,
     },
 }
@@ -120,8 +120,8 @@ pub enum Ask {
     Text(usize),
     /// 各ページに印刷された番号。
     Labels,
-    /// 飛び先で光らせる範囲。
-    Spotlight(Destination),
+    /// 参照先か、参照している所で光らせる範囲。
+    Spotlight(Goal),
     /// 飛び先の範囲。飛ばずに、何を指しているかを調べる。
     Reach(Destination),
     /// 目次。
@@ -453,9 +453,16 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
             let labels = document.labels();
             Some(Event::Labels { tab, labels })
         }
-        Ask::Spotlight(to) => {
-            let spotlight = document.spotlight(to)?;
-            Some(Event::Found { tab, to, spotlight })
+        Ask::Spotlight(goal) => {
+            let spotlight = match goal {
+                Goal::To(to) => document.spotlight(to)?,
+                Goal::From(page, area) => document.origin(page, area)?,
+            };
+            Some(Event::Found {
+                tab,
+                goal,
+                spotlight,
+            })
         }
         Ask::Reach(to) => {
             let spotlight = document.spotlight(to).filter(|own| !own.band);
@@ -498,7 +505,11 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
         Ask::Heading(index) => {
             let to = document.heading(index)?;
             let spotlight = document.spotlight(to)?;
-            Some(Event::Found { tab, to, spotlight })
+            Some(Event::Found {
+                tab,
+                goal: Goal::To(to),
+                spotlight,
+            })
         }
     }
 }

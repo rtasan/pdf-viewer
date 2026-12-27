@@ -976,6 +976,18 @@ impl Document {
         })
     }
 
+    /// 参照している所`area`を、参照先と同じように光らせるための範囲。
+    pub fn origin(&self, page: usize, area: Area) -> Option<Spotlight> {
+        let own = self.page(page)?;
+        let texts = own.text().map(|text| own.areas(&text.rects()));
+        Some(Spotlight {
+            page,
+            area,
+            band: false,
+            gap: gap(area, &texts.unwrap_or_default()),
+        })
+    }
+
     /// 参照先の範囲を、同じ段の文章の左右の端まで広げる。`down`は、上端から調べる高さ。
     pub fn column(&self, page: usize, area: Area, down: f32) -> Area {
         let texts = self
