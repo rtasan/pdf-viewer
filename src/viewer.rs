@@ -16,7 +16,7 @@ use crate::{
     history::Spot,
     layout::{Anchor, Layout, Region, Span, page_height},
     menu,
-    origins::Origins,
+    origins::{Label, Origin, Origins},
     pager::Pager,
     panes::TabId,
     pdfium::{PageSize, Trouble},
@@ -60,6 +60,8 @@ const LIGHT_FADE: f64 = 0.4;
 /// 色が書かれていないリンクの枠。文書の中の参照と、URL。
 const PLACE_COLOR: Color32 = Color32::from_rgb(0xE0, 0x20, 0x20);
 const URL_COLOR: Color32 = Color32::from_rgb(0x20, 0x60, 0xE0);
+/// 参照している本文をたどれる番号の枠の色。リンクによく使われる赤、緑、青、水色と区別する。
+const ORIGIN_COLOR: Color32 = Color32::from_rgb(0x8A, 0x3C, 0xC8);
 const LIGHT_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x00);
 /// 飛んだ先を、区画の上からどれだけ下に出すか（区画の高さに対する割合）。
 const JUMP_PART: f32 = 0.25;
@@ -262,6 +264,8 @@ pub struct Viewer {
     links: HashMap<usize, Option<Vec<Link>>>,
     /// 描画スレッドに、合間にリンクを読んでほしいページ。
     pub link_reads: Option<Vec<usize>>,
+    /// 文字を読み終えたページにある、図や式の番号。
+    numbers: HashMap<usize, Vec<Label>>,
     origins: Origins,
     /// 読み終えたページの文字。頼んだだけのページは`None`。
     texts: HashMap<usize, Option<PageText>>,
@@ -344,6 +348,7 @@ impl Viewer {
             coverage: Coverage::default(),
             links: HashMap::new(),
             link_reads: None,
+            numbers: HashMap::new(),
             origins: Origins::default(),
             texts: HashMap::new(),
             selection: None,
@@ -409,6 +414,7 @@ impl Viewer {
             coverage: Coverage::default(),
             links: HashMap::new(),
             link_reads: None,
+            numbers: HashMap::new(),
             origins: Origins::default(),
             texts: HashMap::new(),
             selection: None,
@@ -460,6 +466,7 @@ impl Viewer {
                 self.decide_slides();
                 self.links.clear();
                 self.origins.clear();
+                self.numbers.clear();
                 self.peek = None;
                 self.texts.clear();
                 self.asks.push(Ask::Labels);
@@ -575,6 +582,7 @@ impl Viewer {
     }
 
     pub fn read(&mut self, page: usize, text: PageText) {
+        self.numbers.insert(page, text.labels());
         self.texts.insert(page, Some(text));
     }
 
@@ -923,7 +931,19 @@ impl Viewer {
         if !self.peeks || !self.still {
             return None;
         }
-        let label = self.text(at.page)?.label(at.x, at.y)?;
+        let labels = self.numbers.get(&at.page)?.iter();
+        let label = *labels.clone().find(|own| own.area.contains(at.x, at.y))?;
+        if !self.read_all_links() {
+            return None;
+        }
+        let origins = self.origins_of(at.page, label)?;
+        let goals = origins.iter().map(|(page, area)| Goal::From(*page, *area));
+        let goals: Vec<_> = goals.collect();
+        (!goals.is_empty()).then_some((label.area, goals))
+    }
+
+    /// 全ページのリンクを、まだなら頼む。読み終えていれば`true`を返す。
+    fn read_all_links(&mut self) -> bool {
         let pages = 0..self.sizes.len();
         let unread = pages.clone().filter(|page| !self.links.contains_key(page));
         let unread: Vec<_> = unread.collect();
@@ -932,22 +952,34 @@ impl Viewer {
             self.link_reads = Some(unread);
         }
         let read = |page| self.links.get(&page).is_some_and(Option::is_some);
-        if !pages.clone().all(read) {
-            return None;
-        }
+        pages.clone().all(read)
+    }
+
+    /// 番号を参照している所。`read_all_links`の後に使う。まだ分からなければ`None`。
+    fn origins_of(&mut self, page: usize, label: Label) -> Option<&[Origin]> {
         let on = |page| {
-            self.links[&page]
-                .iter()
-                .flatten()
-                .map(move |own| (page, own))
+            let links = self.links.get(&page).into_iter().flatten().flatten();
+            links.map(move |own| (page, own))
         };
+        let links = (0..self.sizes.len()).flat_map(on);
         let ask = |to| self.asks.push(Ask::Reach(to));
-        let height = self.sizes[at.page].height;
-        let links = pages.flat_map(on);
-        let origins = self.origins.of(at.page, label, height, links, ask)?;
-        let goals = origins.iter().map(|(page, area)| Goal::From(*page, *area));
-        let goals: Vec<_> = goals.collect();
-        (!goals.is_empty()).then_some((label, goals))
+        let (labels, height) = (self.numbers.get(&page)?, self.sizes[page].height);
+        self.origins.of(page, label, labels, height, links, ask)
+    }
+
+    /// 枠を付けるために、`pages`の中の番号が参照されているかを調べる。
+    fn mark_numbers(&mut self, pages: Range<usize>) {
+        pages.clone().for_each(|page| self.want_text(page));
+        // 開くときやスクロールしている間は、描く方を先にする。
+        let drawn = self.coverage.preview == 0 && self.coverage.blank == 0;
+        if !self.still || !drawn || !self.read_all_links() {
+            return;
+        }
+        for page in pages {
+            for label in self.numbers.get(&page).cloned().unwrap_or_default() {
+                self.origins_of(page, label);
+            }
+        }
     }
 
     /// ページの文字を、まだなら頼む。
@@ -1679,6 +1711,9 @@ impl Viewer {
         }
         if !self.fast && self.frames {
             visible.clone().for_each(|page| self.want_links(page));
+            if self.peeks {
+                self.mark_numbers(visible.clone());
+            }
         }
         self.show_search(ui, &visible, focused);
         self.show_pager(ui, view.y, scale);
@@ -1787,6 +1822,20 @@ impl Viewer {
                     };
                     let line = egui::Stroke::new(1.0, own);
                     painter.rect_stroke(place(link.area), 0.0, line, egui::StrokeKind::Outside);
+                }
+                let line = egui::Stroke::new(1.0, ORIGIN_COLOR);
+                for area in self.origins.known(index).filter(|_| self.peeks) {
+                    // 番号がリンクでもあれば、触れたときと同じくリンクを優先する。
+                    let (x, y) = (
+                        area.left.midpoint(area.right),
+                        area.top.midpoint(area.bottom),
+                    );
+                    if !self
+                        .usable_links(index)
+                        .any(|link| link.area.contains(x, y))
+                    {
+                        painter.rect_stroke(place(area), 0.0, line, egui::StrokeKind::Outside);
+                    }
                 }
             }
             let text = self.texts.get(&index).and_then(Option::as_ref);
@@ -3618,5 +3667,53 @@ mod tests {
         assert!(pane.viewer.offset.y > 0.0);
         let (mut pane, _, _) = on_label(0);
         assert_eq!(pane.draw_peek(), []);
+    }
+
+    #[test]
+    fn 枠を出すなら触れなくても参照のある番号が分かる() {
+        for (frames, peeks) in [(true, true), (true, false), (false, true)] {
+            let mut pane = Pane::new();
+            (pane.viewer.frames, pane.viewer.peeks) = (frames, peeks);
+            pane.settle();
+            // 見えているページを描き終えるまでは、調べない。
+            assert!(pane.viewer.link_reads.is_none());
+            pane.viewer.pages[0].full = Some(Picture {
+                width: pane.viewer.layout.width,
+                region: None,
+                stale: false,
+                strips: Vec::new(),
+            });
+            pane.viewer
+                .read(0, page_text(100.0, &["図2 title", "", "図3 title"]));
+            pane.settle();
+            let on = frames && peeks;
+            assert_eq!(pane.viewer.link_reads.take().is_some(), on);
+            let to = |y| Destination {
+                page: 0,
+                x: None,
+                y: Some(y),
+            };
+            let area = |top, bottom| Area {
+                left: 100.0,
+                top,
+                right: 300.0,
+                bottom,
+            };
+            for page in 0..10 {
+                let link = Link {
+                    area: area(300.0, 310.0),
+                    target: Target::Place(to(740.0)),
+                    color: None,
+                };
+                let links = (page == 5).then_some(link);
+                pane.viewer.linked(page, links.into_iter().collect());
+            }
+            pane.settle();
+            pane.viewer.reached(to(740.0), Some(area(50.0, 112.0)));
+            pane.settle();
+            // 「図3」は、どこからも参照されていない。
+            let known: Vec<_> = pane.viewer.origins.known(0).map(|own| own.top).collect();
+            assert_eq!(known, if on { vec![100.0] } else { vec![] });
+        }
     }
 }

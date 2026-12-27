@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use crate::{
-    origins,
+    origins::{self, Label},
     target::{Area, gap},
 };
 
@@ -218,15 +218,21 @@ impl PageText {
         line.glyphs.start + start..line.glyphs.start + end
     }
 
-    /// `x`と`y`の下にある、図、表、式、文献の番号の範囲。
-    pub fn label(&self, x: f32, y: f32) -> Option<Area> {
-        let line = self.lines.iter().find(|line| line.area.contains(x, y))?;
-        let glyphs = &self.glyphs[line.glyphs.clone()];
-        let at = glyphs.iter().position(|glyph| x <= glyph.area.right)?;
-        let chars: Vec<_> = glyphs.iter().map(|glyph| glyph.char).collect();
-        let own = origins::label(&chars, at)?;
-        let areas = glyphs[own].iter().map(|glyph| glyph.area);
-        areas.reduce(Area::union)
+    /// 図、表、式、文献の番号。
+    pub fn labels(&self) -> Vec<Label> {
+        let of = |line: &Line| {
+            let glyphs = &self.glyphs[line.glyphs.clone()];
+            let chars: Vec<_> = glyphs.iter().map(|glyph| glyph.char).collect();
+            let label = |(own, equation): (Range<usize>, bool)| {
+                let areas = glyphs[own].iter().map(|glyph| glyph.area);
+                let area = areas.reduce(Area::union)?;
+                Some(Label { area, equation })
+            };
+            origins::labels(&chars)
+                .filter_map(label)
+                .collect::<Vec<_>>()
+        };
+        self.lines.iter().flat_map(of).collect()
     }
 
     /// 文字の上か。カーソルの形を変えるのに使う。

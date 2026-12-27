@@ -3,7 +3,7 @@
 //! PDFには、本文のリンクから参照先への向きしか書かれていない。そこで、全ページのリンクを読み、
 //! 番号を囲む範囲を指しているものを集める。
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use crate::target::{Area, Destination, Link, Target};
 
@@ -15,11 +15,27 @@ const LONGEST: usize = 12;
 /// 参照している所の、ページと範囲。
 pub type Origin = (usize, Area);
 
-/// 行の`at`文字目を含む、図、表、式、文献の番号。
-pub fn label(line: &[char], at: usize) -> Option<Range<usize>> {
-    let found = caption(line).or_else(|| entry(line));
-    let found = found.filter(|own| own.contains(&at));
-    found.or_else(|| equation(line).filter(|own| own.contains(&at)))
+/// ページにある、図、表、式、文献の番号。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Label {
+    pub area: Area,
+    /// 式の番号か。「(2020)」のような、ただのかっこのこともある。
+    pub equation: bool,
+}
+
+impl Label {
+    fn inside(&self, area: Area) -> bool {
+        let own = self.area;
+        area.contains(own.left.midpoint(own.right), own.top.midpoint(own.bottom))
+    }
+}
+
+/// 行にある番号の範囲と、式の番号か。
+pub fn labels(line: &[char]) -> impl Iterator<Item = (Range<usize>, bool)> {
+    let head = caption(line).or_else(|| entry(line));
+    let tail = equation(line).filter(|_| head.is_none());
+    let head = head.map(|own| (own, false));
+    head.into_iter().chain(tail.map(|own| (own, true)))
 }
 
 /// 「図2」「Fig. 3」「TABLE IV」のような、題名の書き出し。
@@ -100,74 +116,88 @@ fn candidates<'a>(
     found
 }
 
-/// 触れた番号と、それを参照している所。
+/// 番号と、それを参照している所。
 struct Mark {
-    page: usize,
-    label: Area,
-    /// 範囲を調べている飛び先。
-    waiting: Vec<Destination>,
-    /// `label`を囲んでいた飛び先と、その範囲。
-    around: Vec<(Destination, Area)>,
+    label: Label,
+    /// `label`を指していそうな飛び先。
+    near: Vec<Destination>,
     origins: Option<Vec<Origin>>,
 }
 
-/// これまでに触れた番号を覚えておく。
+/// これまでに調べた番号を覚えておく。
 #[derive(Default)]
-pub struct Origins(Vec<Mark>);
+pub struct Origins {
+    marks: HashMap<usize, Vec<Mark>>,
+    /// 飛び先の範囲。頼んだだけなら`None`で、推定できなければ`Some(None)`。
+    areas: Vec<(Destination, Option<Option<Area>>)>,
+}
 
 impl Origins {
     pub fn clear(&mut self) {
-        self.0.clear();
+        *self = Self::default();
     }
 
-    /// `label`を参照している所。初めてなら、範囲を調べてほしい飛び先を`ask`に渡し、`None`を返す。
+    /// `label`を参照している所。範囲を調べていない飛び先があれば`ask`に渡し、`None`を返す。
     ///
-    /// `links`は、全ページのリンクを、ページの番号を付けて順に並べたもの。
+    /// `labels`は、そのページのすべての番号。`links`は、全ページのリンクを、ページの番号を付けて
+    /// 順に並べたもの。
     pub fn of<'a>(
         &mut self,
         page: usize,
-        label: Area,
+        label: Label,
+        labels: &[Label],
         height: f32,
         links: impl Iterator<Item = (usize, &'a Link)> + Clone,
-        ask: impl FnMut(Destination),
+        mut ask: impl FnMut(Destination),
     ) -> Option<&[Origin]> {
-        let known = |mark: &Mark| mark.page == page && mark.label == label;
-        let index = self.0.iter().position(known).unwrap_or_else(|| {
+        let marks = self.marks.entry(page).or_default();
+        let index = marks.iter().position(|mark| mark.label == label);
+        let index = index.unwrap_or_else(|| {
             let all = links.clone().map(|(_, link)| link);
-            let waiting = candidates(all, page, label, height);
-            waiting.iter().copied().for_each(ask);
-            self.0.push(Mark {
-                page,
+            let near = candidates(all, page, label.area, height);
+            for to in &near {
+                if !self.areas.iter().any(|(own, _)| own == to) {
+                    self.areas.push((*to, None));
+                    ask(*to);
+                }
+            }
+            marks.push(Mark {
                 label,
-                waiting,
-                around: Vec::new(),
+                near,
                 origins: None,
             });
-            self.0.len() - 1
+            marks.len() - 1
         });
-        let mark = &mut self.0[index];
-        if !mark.waiting.is_empty() {
-            return None;
+        let mark = &mut marks[index];
+        if mark.origins.is_none() {
+            let known = |to: &Destination| self.areas.iter().find(|(own, _)| own == to)?.1;
+            let areas = mark.near.iter().map(|to| Some((*to, known(to)?)));
+            let areas: Option<Vec<_>> = areas.collect();
+            // 図や文献の中の「(3)」は、式の番号ではない。
+            let other = |area: Area| {
+                let mut others = labels.iter().filter(|own| !own.equation);
+                label.equation && others.any(|own| own.inside(area))
+            };
+            let around = areas?.into_iter().filter_map(|(to, area)| {
+                let area = area.filter(|area| label.inside(*area) && !other(*area));
+                Some((to, area?))
+            });
+            mark.origins = Some(collect(links, &around.collect::<Vec<_>>()));
         }
-        let around = &mark.around;
-        let origins = mark.origins.get_or_insert_with(|| collect(links, around));
-        Some(origins)
+        mark.origins.as_deref()
+    }
+
+    /// `page`の中で、参照されていると分かっている番号の範囲。
+    pub fn known(&self, page: usize) -> impl Iterator<Item = Area> {
+        let marks = self.marks.get(&page).into_iter().flatten();
+        let own = marks.filter(|mark| mark.origins.as_ref().is_some_and(|own| !own.is_empty()));
+        own.map(|mark| mark.label.area)
     }
 
     /// 飛び先の範囲が分かった。推定できなければ`area`は`None`。
     pub fn reached(&mut self, to: Destination, area: Option<Area>) {
-        for mark in &mut self.0 {
-            let Some(at) = mark.waiting.iter().position(|own| *own == to) else {
-                continue;
-            };
-            mark.waiting.swap_remove(at);
-            let (x, y) = (
-                mark.label.left.midpoint(mark.label.right),
-                mark.label.top.midpoint(mark.label.bottom),
-            );
-            if let Some(area) = area.filter(|area| area.contains(x, y)) {
-                mark.around.push((to, area));
-            }
+        if let Some(own) = self.areas.iter_mut().find(|(own, _)| *own == to) {
+            own.1 = Some(area);
         }
     }
 }
@@ -216,12 +246,9 @@ mod tests {
 
     fn read(line: &str) -> Vec<String> {
         let chars: Vec<_> = line.chars().collect();
-        let mut found: Vec<String> = Vec::new();
-        for at in 0..chars.len() {
-            let own = label(&chars, at).map(|own| chars[own].iter().collect());
-            found.extend(own.filter(|own| found.last() != Some(own)));
-        }
-        found
+        labels(&chars)
+            .map(|(own, _)| chars[own].iter().collect())
+            .collect()
     }
 
     #[test]
@@ -263,6 +290,13 @@ mod tests {
         }
     }
 
+    fn label(area: Area) -> Label {
+        Label {
+            area,
+            equation: false,
+        }
+    }
+
     fn link(left: f32, top: f32, to: Destination) -> Link {
         Link {
             area: area(left, top, left + 20.0, top + 10.0),
@@ -292,22 +326,36 @@ mod tests {
             (5, link(200.0, 300.0, top)),
         ];
         let all = || links.iter().map(|(page, link)| (*page, link));
-        let label = area(100.0, 290.0, 130.0, 300.0);
+        let label = label(area(100.0, 290.0, 130.0, 300.0));
         let mut origins = Origins::default();
         let mut asked = Vec::new();
         let mut ask = |to| asked.push(to);
-        assert!(origins.of(3, label, 800.0, all(), &mut ask).is_none());
+        assert!(
+            origins
+                .of(3, label, &[label], 800.0, all(), &mut ask)
+                .is_none()
+        );
         // 2回目からは頼まない。
-        assert!(origins.of(3, label, 800.0, all(), &mut ask).is_none());
+        assert!(
+            origins
+                .of(3, label, &[label], 800.0, all(), &mut ask)
+                .is_none()
+        );
         assert_eq!(asked, [title, top, other, outer]);
 
         let figure = area(100.0, 100.0, 300.0, 310.0);
         origins.reached(top, Some(figure));
         origins.reached(title, Some(area(100.0, 100.0, 300.0, 320.0)));
         origins.reached(other, Some(area(100.0, 400.0, 300.0, 600.0)));
-        assert!(origins.of(3, label, 800.0, all(), |_| {}).is_none());
+        assert!(
+            origins
+                .of(3, label, &[label], 800.0, all(), |_| {})
+                .is_none()
+        );
         origins.reached(outer, Some(area(0.0, 0.0, 600.0, 800.0)));
-        let found = origins.of(3, label, 800.0, all(), |_| {}).unwrap();
+        let found = origins
+            .of(3, label, &[label], 800.0, all(), |_| {})
+            .unwrap();
         let expected = [0, 2, 6, 7].map(|at| (links[at].0, links[at].1.area));
         assert_eq!(found, expected);
     }
@@ -315,8 +363,35 @@ mod tests {
     #[test]
     fn 参照がなければ空にする() {
         let mut origins = Origins::default();
-        let label = area(100.0, 290.0, 130.0, 300.0);
+        let label = label(area(100.0, 290.0, 130.0, 300.0));
         let links = std::iter::empty::<(usize, &Link)>();
-        assert_eq!(origins.of(0, label, 800.0, links, |_| {}), Some(&[][..]));
+        assert_eq!(
+            origins.of(0, label, &[], 800.0, links, |_| {}),
+            Some(&[][..])
+        );
+    }
+
+    #[test]
+    fn 図や文献の中のかっこは式の番号にしない() {
+        let to = Destination {
+            page: 0,
+            x: None,
+            y: Some(700.0),
+        };
+        let links = [link(100.0, 600.0, to)];
+        let all = || links.iter().map(|link| (0, link));
+        let title = label(area(100.0, 290.0, 130.0, 300.0));
+        let number = Label {
+            area: area(270.0, 302.0, 290.0, 312.0),
+            equation: true,
+        };
+        for (labels, expected) in [(vec![number], 1), (vec![title, number], 0)] {
+            let mut origins = Origins::default();
+            origins.of(0, number, &labels, 800.0, all(), |_| {});
+            origins.reached(to, Some(area(100.0, 100.0, 300.0, 320.0)));
+            let found = origins.of(0, number, &labels, 800.0, all(), |_| {});
+            assert_eq!(found.unwrap().len(), expected);
+            assert_eq!(origins.known(0).count(), expected);
+        }
     }
 }
