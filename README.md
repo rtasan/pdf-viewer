@@ -1,29 +1,30 @@
-# pdf-viewer（仮名）
+# pdf-viewer
 
-Windows用の、自分専用の軽いPDF閲覧アプリ。1つのウィンドウの中で、VSCodeのようにタブと画面分割を使える。
+論文や資料を読むための、軽いWindows用PDFビューワー。図や文献への参照を、本文の横に並べて見られる。
 
-- TeXのビルド中に開いていてもPDFをロックしない
-- 重い資料でもスクロールが滑らか
-- 図や文献への参照を、本文の横に並べて見られる
-- 最近開いたPDFをフォルダ別に表示する
+![本文の「図1」から線が伸び、右の区画で図1が光っている画面](docs/images/overview.png)
 
-最初に決めた機能は一通り入っている。仕様は[docs/spec.md](docs/spec.md)を参照。「（案）」の項目は、使いながら決める。
+## できること
+
+- **参照先を横に出す**: 「図1」や「[2]」を`Ctrl+クリック`すると、右の区画に参照先を出し、光らせて線でつなぐ。リンクに触れるだけで小窓に出す設定もある。
+- **タブと画面分割**: 1つのウィンドウの中で、VSCodeのようにタブを並べ、上下左右に分けられる。同じPDFの別の場所も並べられる。
+- **TeXの邪魔をしない**: 開いたままでもPDFをロックしない。書き出し直すと、見ていた位置のまま新しい中身になる。
+- **履歴と復元**: 開いたPDFをフォルダ別に並べる。次に起動すると、前回のタブと分割が戻る。
+- **検索、目次、コピー**: 文字を選んで、ファイル名とページを付けてコピーすることもできる。
+
+PDFの編集と印刷はできない。PDFの中身や履歴を、外に送ることもない。
 
 ## 使い始める
 
-最初に1回だけ、PDFを描く部品（PDFium）を取得する。
+1. [Releases](https://github.com/rtasan/pdf-viewer/releases/latest)から、`pdf-viewer-…-windows-x64.zip`をダウンロードする。
+2. 好きな場所に展開し、`pdf-viewer.exe`を開く。
+3. PDFを、ウィンドウにドラッグする。
 
-```powershell
-pwsh scripts/get-pdfium.ps1
-```
+「WindowsによってPCが保護されました」と出たら、「詳細情報」→「実行」を選ぶ。作者の証明書（有料）を付けていないために出る。
 
-組み立てて、普段使う場所に入れる。更新するときも同じ。
+ダブルクリックで開きたいときは、PDFを右クリックし、「プログラムから開く」→「別のプログラムを選択」で`pdf-viewer.exe`を選ぶ。
 
-```powershell
-pwsh scripts/install.ps1
-```
-
-PDFの「プログラムから開く」と、スタートメニューに出る。前の版に戻す方法と、取り除く方法は、[スクリプト](scripts/install.ps1)の先頭にある。
+動作は、Windows 11（64ビット）で確かめている。やめるときは、展開したフォルダを消す。履歴と設定は`%APPDATA%\pdf-viewer`にある。
 
 ## 主な操作
 
@@ -41,17 +42,37 @@ PDFの「プログラムから開く」と、スタートメニューに出る�
 | 履歴と目次を出す、隠す | `Ctrl+B` |
 | 設定を変える | サイドバーの一番下 |
 
-## 開発
+## ソースから組み立てる
 
-- これからやること: [Issues](https://github.com/rtasan/pdf-viewer/issues)
-- やったことの記録: [Pull requests](https://github.com/rtasan/pdf-viewer/pulls?q=is%3Apr)
-- 大きな決定の理由: [docs/decisions](docs/decisions/)
-- AIに守らせるルール: [CLAUDE.md](CLAUDE.md)
+[Rust](https://www.rust-lang.org/ja/tools/install)と[PowerShell 7](https://learn.microsoft.com/ja-jp/powershell/scripting/install/installing-powershell-on-windows)が要る。最初に1回だけ、PDFを描く部品（PDFium）を取得する。
 
-入れずに動かすときは、次のコマンドを使う。
+```powershell
+pwsh scripts/get-pdfium.ps1
+```
+
+入れずに動かす。
 
 ```powershell
 cargo run --release -- "PDFの場所"
 ```
 
+組み立てて、普段使う場所に入れる。「プログラムから開く」とスタートメニューにも出る。更新するときも同じ。前の版に戻す方法と、取り除く方法は、[スクリプト](scripts/install.ps1)の先頭にある。
+
+```powershell
+pwsh scripts/install.ps1
+```
+
+## 開発
+
+- 仕様: [docs/spec.md](docs/spec.md)。「（案）」の項目は、使いながら決める
+- 大きな決定の理由: [docs/decisions](docs/decisions/)
+- これからやること: [Issues](https://github.com/rtasan/pdf-viewer/issues)
+- AIに守らせるルール: [CLAUDE.md](CLAUDE.md)。コードの多くは、AI（Claude Code）と一緒に書いている
+
 チェックは`pwsh scripts/check.ps1`で実行する。GitHub Actionsでも同じものが動く。
+
+新しい版を配るときは、`Cargo.toml`の`version`を上げてmainに入れ、同じ番号のタグ（`v0.1.0`など）を付ける。GitHub Actionsが、zipを付けたリリースの下書きを作る。中身を確かめてから公開する。
+
+## ライセンス
+
+[MIT](LICENSE)。使っている部品のライセンス文は、zipの`licenses`フォルダに入れている。PDFの表示には[PDFium](https://pdfium.googlesource.com/pdfium/)、画面には[egui](https://github.com/emilk/egui)を使っている。
