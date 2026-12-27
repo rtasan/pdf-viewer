@@ -147,6 +147,11 @@ impl Peek {
         self.goals[self.at]
     }
 
+    /// `page`の`area`に触れて出したものなら、今が何番目か。
+    pub fn at(&self, page: usize, area: Area) -> Option<usize> {
+        ((self.page, self.area) == (page, area)).then_some(self.at)
+    }
+
     /// 出ていて、ほかの参照に送れるか。
     pub fn turns(&self) -> bool {
         self.window.is_some() && self.goals.len() > 1

@@ -26,6 +26,8 @@ use crate::{
     slides::{self, Swipe},
     target::{Area, Destination, Link, Spotlight, Target},
     text::PageText,
+    tie::Way,
+    trail::Trail,
     unlock::Unlock,
     web,
     wheel::{self, Motion},
@@ -144,6 +146,18 @@ pub struct Coverage {
     pub full: usize,
     pub preview: usize,
     pub blank: usize,
+}
+
+/// `Ctrl`を押しながらクリックして、横の参照用区画に出すもの。
+pub struct Aside {
+    /// クリックしたリンクか番号の、ページと範囲。
+    pub page: usize,
+    pub area: Area,
+    pub goals: Vec<Goal>,
+    /// `goals`のうち、最初に出すもの。
+    pub at: usize,
+    /// 番号の文字。リンクなら空。
+    pub name: String,
 }
 
 /// 光らせている飛び先。
@@ -295,7 +309,9 @@ pub struct Viewer {
     /// クリックされたURL。
     pub url: Option<String>,
     /// `Ctrl`を押しながらクリックされたリンク（ページと範囲）と、参照先。横の参照用区画に出す。
-    pub aside: Option<(usize, Area, Destination)>,
+    pub aside: Option<Aside>,
+    /// 参照用区画で順に見ている、1つの番号の参照。
+    pub trail: Option<Trail>,
     /// 最後に描いたときの、1ページ目の左上（物理ピクセル）。
     corner: Pos2,
     /// リンクに触れたら、参照先を小窓に出すか。
@@ -367,6 +383,7 @@ impl Viewer {
             asks: Vec::new(),
             url: None,
             aside: None,
+            trail: None,
             corner: Pos2::ZERO,
             peeks: false,
             frames: false,
@@ -433,6 +450,7 @@ impl Viewer {
             asks: Vec::new(),
             url: None,
             aside: None,
+            trail: None,
             corner: Pos2::ZERO,
             peeks: false,
             frames: false,
@@ -466,6 +484,7 @@ impl Viewer {
                 self.decide_slides();
                 self.links.clear();
                 self.origins.clear();
+                self.trail = None;
                 self.numbers.clear();
                 self.peek = None;
                 self.texts.clear();
@@ -726,16 +745,39 @@ impl Viewer {
         inside.then(|| self.in_pages(page, area).translate(self.corner.to_vec2()) / scale)
     }
 
-    /// リンクから右へ進む線が隣の段に入る所の、最後に描いた画面での位置。
-    pub fn lane(&self, page: usize, link: Area, scale: f32) -> Option<Pos2> {
-        let (x, y) = self.text(page)?.lane(link)?;
-        let spot = Area {
-            left: x,
-            top: y,
-            right: x,
-            bottom: y,
+    /// リンクから右へ進む線の道の、最後に描いた画面での位置。
+    pub fn way(&self, page: usize, link: Area, scale: f32) -> Option<Way> {
+        let text = self.text(page)?;
+        let track = text.track(link, true)?;
+        let side = text.sides().map(|(_, right)| right);
+        self.way_at(page, (track.y, track.lane, side), scale)
+    }
+
+    /// 参照先に左から着く線の道の、最後に描いた画面での位置。
+    pub fn way_to(&self, to: Spotlight, scale: f32) -> Option<Way> {
+        self.way_at(to.page, (to.gap, to.lane, to.margin), scale)
+    }
+
+    fn way_at(
+        &self,
+        page: usize,
+        (y, lane, side): (f32, Option<(f32, f32)>, Option<f32>),
+        scale: f32,
+    ) -> Option<Way> {
+        let on_screen = |x: f32, y: f32| {
+            let spot = Area {
+                left: x,
+                top: y,
+                right: x,
+                bottom: y,
+            };
+            Some(self.on_screen(page, spot, scale)?.min)
         };
-        Some(self.on_screen(page, spot, scale)?.min)
+        Some(Way {
+            y: on_screen(0.0, y)?.y,
+            lane: lane.and_then(|(x, y)| on_screen(x, y)),
+            side: side.and_then(|x| Some(on_screen(x, y)?.x)),
+        })
     }
 
     /// 見えている範囲の上端の、ページと、その中の高さ（ポイント）。
@@ -856,6 +898,28 @@ impl Viewer {
         }
     }
 
+    /// 参照を送る欄を出す。検索の欄が出ていれば、その下にする。
+    fn show_trail(&mut self, ui: &egui::Ui) {
+        let Some(trail) = &self.trail else {
+            return;
+        };
+        let lower = if self.search.is_some() {
+            search::HEIGHT + search::MARGIN
+        } else {
+            0.0
+        };
+        let step = trail.show(ui, egui::Id::unique(("trail", self.tab)), lower);
+        self.step_trail(ui.ctx(), step);
+    }
+
+    /// 参照用区画で、`step`だけ先の参照を見せる。
+    pub fn step_trail(&mut self, ctx: &egui::Context, step: i32) {
+        if let Some(goal) = self.trail.as_mut().and_then(|trail| trail.go(step)) {
+            self.asks.push(Ask::Spotlight(goal));
+            ctx.request_repaint();
+        }
+    }
+
     /// ページ番号を出す。番号を入れたら、そのページの上端を見せる。
     fn show_pager(&mut self, ui: &mut egui::Ui, view: Span, scale: f32) {
         let pages = if self.turning {
@@ -925,8 +989,8 @@ impl Viewer {
         links.filter(usable)
     }
 
-    /// 番号に触れていれば、番号の範囲と、それを参照している所を返す。
-    fn origins_at(&mut self, at: Point) -> Option<(Area, Vec<Goal>)> {
+    /// 番号に触れていれば、番号と、それを参照している所を返す。
+    fn origins_at(&mut self, at: Point) -> Option<(Label, Vec<Goal>)> {
         // 動いている間と、小窓を出さない設定では、全ページのリンクを読まない。
         if !self.peeks || !self.still {
             return None;
@@ -939,7 +1003,7 @@ impl Viewer {
         let origins = self.origins_of(at.page, label)?;
         let goals = origins.iter().map(|(page, area)| Goal::From(*page, *area));
         let goals: Vec<_> = goals.collect();
-        (!goals.is_empty()).then_some((label.area, goals))
+        (!goals.is_empty()).then_some((label, goals))
     }
 
     /// 全ページのリンクを、まだなら頼む。読み終えていれば`true`を返す。
@@ -1204,16 +1268,42 @@ impl Viewer {
             {
                 ui.ctx().set_cursor_icon(CursorIcon::Text);
             }
-            let (area, goals) = self.origins_at(at)?;
-            return Some((at.page, area, goals));
+            let (label, goals) = self.origins_at(at)?;
+            let (page, area) = (at.page, label.area);
+            if ui.input(|input| input.modifiers.command) {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                if response.clicked() {
+                    // 小窓で送っていたら、見ていた参照を出す。
+                    let peek = self.peek.as_ref();
+                    let at = peek.and_then(|peek| peek.at(page, area)).unwrap_or(0);
+                    let name = self.text(page)?.copy(label.glyphs.0..label.glyphs.1);
+                    self.aside = Some(Aside {
+                        page,
+                        area,
+                        goals,
+                        at,
+                        name,
+                    });
+                    return None;
+                }
+            }
+            return Some((page, area, goals));
         };
         let (area, target) = (link.area, link.target.clone());
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         let clicked = response.clicked();
         let aside = ui.input(|input| input.modifiers.command);
         match target {
-            Target::Place(to) if clicked && aside => self.aside = Some((at.page, area, to)),
-            Target::Place(to) if clicked => self.asks.push(Ask::Spotlight(to)),
+            Target::Place(to) if clicked && aside => {
+                self.aside = Some(Aside {
+                    page: at.page,
+                    area,
+                    goals: vec![Goal::To(to)],
+                    at: 0,
+                    name: String::new(),
+                });
+            }
+            Target::Place(to) if clicked => self.asks.push(Ask::Spotlight(Goal::To(to))),
             Target::Url(url) if clicked => self.url = Some(url),
             Target::Url(url) => {
                 response.on_hover_text_at_pointer(url);
@@ -1716,6 +1806,7 @@ impl Viewer {
             }
         }
         self.show_search(ui, &visible, focused);
+        self.show_trail(ui);
         self.show_pager(ui, view.y, scale);
         if self.uploads.len() >= MAX_UPLOADS || self.untouched {
             return Wanted::new();
@@ -2473,6 +2564,8 @@ mod tests {
                 area,
                 band: false,
                 gap: area.top,
+                lane: None,
+                margin: None,
             });
             self.settle();
         }
@@ -2518,7 +2611,7 @@ mod tests {
         ];
         pane.viewer.linked(0, links);
         pane.click(inside);
-        assert_eq!(pane.viewer.asks, [Ask::Spotlight(to)]);
+        assert_eq!(pane.viewer.asks, [Ask::Spotlight(Goal::To(to))]);
         pane.viewer.asks.clear();
 
         pane.click(Pos2::new(210.0 * unit, 105.0 * unit));
@@ -3483,6 +3576,8 @@ mod tests {
             },
             band: false,
             gap: 0.0,
+            lane: None,
+            margin: None,
         });
         pane.settle();
         pane.assert_slide(6);

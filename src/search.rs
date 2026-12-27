@@ -403,13 +403,13 @@ pub fn select_all(ctx: &egui::Context, field: Id, typed: &str) {
     state.store(ctx, field);
 }
 
-enum Mark {
+pub enum Mark {
     Up,
     Down,
     Cross,
 }
 
-fn show_button(ui: &egui::Ui, rect: Rect, id: Id, mark: Mark, note: &str) -> bool {
+pub fn show_button(ui: &egui::Ui, rect: Rect, id: Id, mark: Mark, note: &str) -> bool {
     let response = ui.interact(rect, id, Sense::click());
     let visuals = ui.visuals();
     if response.hovered() {

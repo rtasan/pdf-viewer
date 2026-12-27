@@ -19,10 +19,12 @@ use crate::{
     outline::Outline,
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::{PageSize, Trouble},
+    peek::Goal,
     renderer::{Ask, DocId, Event, Job, Renderer},
     sidebar::{Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
-    target::{Area, Destination, Spotlight},
+    target::{Area, Spotlight},
     tie::{self, End},
+    trail::Trail,
     viewer::{Copied, UPLOAD_PIXELS_PER_FRAME, Viewer, owner},
     web,
 };
@@ -97,7 +99,7 @@ struct Tie {
     link: (usize, Area),
     /// 参照用区画のタブと、そこに出した参照先。
     tab: TabId,
-    to: Destination,
+    goal: Goal,
     /// 参照先の範囲。推定が終わるまでは`None`。
     spotlight: Option<Spotlight>,
 }
@@ -431,6 +433,9 @@ impl Workspace {
                 new
             }
         };
+        if let Some(viewer) = self.viewers.get_mut(&tab) {
+            viewer.trail = None;
+        }
         self.reference = Some(tab);
         self.reveal = Some(tab);
         self.panes.focus(source);
@@ -660,8 +665,18 @@ impl Workspace {
                     viewer.peeked(ctx, goal, image, shot);
                 }
             }
-            Event::Found { tab, to, spotlight } => {
-                if let Some(tie) = self.tie.as_mut().filter(|t| (t.tab, t.to) == (tab, to)) {
+            Event::Found {
+                tab,
+                goal,
+                spotlight,
+            } => {
+                // 参照を送ったら、線も新しい所につなぎ直す。
+                let own = |tie: &&mut Tie| {
+                    let from = |goal| matches!(goal, Goal::From(..));
+                    tie.tab == tab && (tie.goal == goal || (from(tie.goal) && from(goal)))
+                };
+                if let Some(tie) = self.tie.as_mut().filter(own) {
+                    tie.goal = goal;
                     tie.spotlight = Some(spotlight);
                 }
                 if let Some(viewer) = self.viewers.get_mut(&tab) {
@@ -692,6 +707,17 @@ impl Workspace {
             } else if searching && !front && pressed(Key::Escape) {
                 viewer.close_search();
             }
+        }
+        // 本文の区画を使ったまま、横に出した参照を送れるようにする。
+        if let Some(tab) = self.reference.filter(|_| !front && !searching)
+            && self.panes.shown().any(|shown| shown == tab)
+            && let Some(viewer) = self.viewers.get_mut(&tab)
+            && viewer.trail.is_some()
+        {
+            let pressed = |keys| ui.input_mut(|input| input.consume_key(keys, Key::Enter));
+            let back = pressed(Modifiers::SHIFT);
+            let step = i32::from(pressed(Modifiers::NONE)) - i32::from(back);
+            viewer.step_trail(ui.ctx(), step);
         }
         if let Some(tab) = self.reference.filter(|_| !front && !searching)
             && self.dragging.is_none()
@@ -984,14 +1010,18 @@ impl Workspace {
             }
         }
         self.renderer.request(jobs);
-        if let Some((from, (page, area, to))) = aside {
-            self.refer(from, Ask::Spotlight(to));
+        if let Some((from, link)) = aside {
+            let goal = link.goals[link.at];
+            self.refer(from, Ask::Spotlight(goal));
+            if let Some(viewer) = self.reference.and_then(|tab| self.viewers.get_mut(&tab)) {
+                viewer.trail = Trail::new(link.name, link.goals, link.at);
+            }
             // 参照用区画の中のリンクなら、つなぐ元が見えなくなるので出さない。
             self.tie = self.reference.filter(|tab| *tab != from).map(|tab| Tie {
                 from,
-                link: (page, area),
+                link: (link.page, link.area),
                 tab,
-                to,
+                goal,
                 spotlight: None,
             });
             ui.ctx().request_repaint();
@@ -1001,16 +1031,15 @@ impl Workspace {
     /// 参照用区画に出した参照先を、押したリンクと線でつなぐ。
     fn show_tie(&self, ui: &egui::Ui, places: &[&Place]) {
         if let Some((link, target, spotlight)) = self.tied(places, ui.pixels_per_point()) {
-            // 参照先の中での割合から、画面での高さに直す。
-            let Area { top, bottom, .. } = spotlight.area;
-            let part = (spotlight.gap - top) / (bottom - top).max(0.1);
-            let at = target.mark.min.y + target.mark.height() * part;
-            let lane = self.tie.as_ref().and_then(|tie| {
+            let scale = ui.pixels_per_point();
+            let ways = self.tie.as_ref().and_then(|tie| {
                 let (page, area) = tie.link;
-                let viewer = self.viewers.get(&tie.from)?;
-                viewer.lane(page, area, ui.pixels_per_point())
+                let out = self.viewers.get(&tie.from)?.way(page, area, scale);
+                let into = self.viewers.get(&tie.tab)?.way_to(spotlight, scale);
+                Some((out, into))
             });
-            tie::show(ui.painter(), link, lane, target, at, !spotlight.band);
+            let (out, into) = ways.unwrap_or_default();
+            tie::show(ui.painter(), (link, out), (target, into), !spotlight.band);
         }
     }
 
@@ -1247,6 +1276,7 @@ mod tests {
         outline::Heading,
         sidebar::LIST_TOP,
         target::{Area, Destination, Link, Spotlight},
+        text::{Glyph, PageText},
     };
 
     const SCREEN: Vec2 = Vec2::new(1000.0, 600.0);
@@ -2035,8 +2065,14 @@ mod tests {
                 area,
                 band: false,
                 gap: area.top,
+                lane: None,
+                margin: None,
             };
-            let found = Event::Found { tab, to, spotlight };
+            let found = Event::Found {
+                tab,
+                goal: Goal::To(to),
+                spotlight,
+            };
             screen.workspace.handle(&screen.ctx, found);
         }
         screen.frame(Vec::new(), Modifiers::NONE);
@@ -2338,5 +2374,123 @@ mod tests {
         assert!(screen.workspace.reference.is_some());
         escape(&mut screen);
         assert!(screen.workspace.reference.is_none());
+    }
+
+    /// 1ページ目の「図2」を、`Ctrl`を押しながらクリックする。3、5、7ページ目から参照されている。
+    fn trace(screen: &mut Screen) -> (TabId, TabId) {
+        let body = screen.workspace.active().unwrap();
+        let glyph = |(index, char)| Glyph {
+            char,
+            area: Area {
+                left: 100.0 + index as f32 * 20.0,
+                top: 100.0,
+                right: 120.0 + index as f32 * 20.0,
+                bottom: 120.0,
+            },
+            generated: false,
+        };
+        let text = PageText::new("図2".chars().enumerate().map(glyph));
+        let label = text.labels()[0].area;
+        let viewer = screen.workspace.viewers.get_mut(&body).unwrap();
+        viewer.read(0, text);
+        let to = Destination {
+            page: 0,
+            x: None,
+            y: Some(740.0),
+        };
+        for page in 0..10 {
+            let link = Link {
+                area: origin(page),
+                target: crate::target::Target::Place(to),
+                color: None,
+            };
+            let links = [2, 4, 6].contains(&page).then_some(link);
+            viewer.linked(page, links.into_iter().collect());
+        }
+        let pos = viewer.on_screen(0, label, 1.0).unwrap().center();
+        let moved = || vec![egui::Event::PointerMoved(pos)];
+        for _ in 0..3 {
+            screen.frame(moved(), Modifiers::NONE);
+        }
+        let viewer = screen.workspace.viewers.get_mut(&body).unwrap();
+        viewer.reached(to, Some(label));
+        let ctrl = Modifiers::COMMAND;
+        screen.frame(moved(), ctrl);
+        screen.button(pos, egui::PointerButton::Primary, true, ctrl);
+        screen.button(pos, egui::PointerButton::Primary, false, ctrl);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        (body, screen.workspace.reference.unwrap())
+    }
+
+    fn origin(page: usize) -> Area {
+        Area {
+            left: 100.0,
+            top: 300.0 + page as f32,
+            right: 110.0,
+            bottom: 310.0 + page as f32,
+        }
+    }
+
+    /// 描画スレッドの代わりに、参照している所を答える。
+    fn answer(screen: &mut Screen, tab: TabId, page: usize) {
+        let area = origin(page);
+        let found = Event::Found {
+            tab,
+            goal: Goal::From(page, area),
+            spotlight: Spotlight {
+                page,
+                area,
+                band: false,
+                gap: area.top,
+                lane: None,
+                margin: None,
+            },
+        };
+        screen.workspace.handle(&screen.ctx, found);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.frame(Vec::new(), Modifiers::NONE);
+    }
+
+    #[test]
+    fn 番号の参照を横に出して順に送る() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        let (body, reference) = trace(&mut screen);
+        assert_eq!(screen.workspace.active(), Some(body));
+        answer(&mut screen, reference, 2);
+        let (label, _) = tied(&screen).unwrap();
+        // 次へ2回、もう1回押しても最後で止まり、前へ1回。
+        let steps = [(false, 4), (false, 6), (false, 6), (true, 4)];
+        let mut last = 2;
+        for (back, page) in steps {
+            let modifiers = if back {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            let enter = egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            screen.frame(vec![enter], modifiers);
+            let trail = screen.workspace.viewers[&reference].trail.as_ref().unwrap();
+            assert_eq!(trail.goal(), Goal::From(page, origin(page)));
+            if page != last {
+                answer(&mut screen, reference, page);
+            }
+            last = page;
+            // 線は番号につながったまま、新しい参照へつなぎ直す。
+            let tie = screen.workspace.tie.as_ref().unwrap();
+            assert_eq!(tie.spotlight.unwrap().page, page);
+            assert_eq!(tied(&screen).unwrap().0.mark, label.mark);
+            assert_eq!(screen.workspace.active(), Some(body));
+        }
+        // ふつうのリンクを横に出すと、欄は消える。
+        refer(&mut screen, "a.pdf", 200.0);
+        assert!(screen.workspace.viewers[&reference].trail.is_none());
+        escape(&mut screen);
+        assert_eq!(screen.names(), ["*a.pdf"]);
     }
 }

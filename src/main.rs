@@ -28,6 +28,7 @@ mod stage;
 mod target;
 mod text;
 mod tie;
+mod trail;
 mod unlock;
 mod viewer;
 mod watch;

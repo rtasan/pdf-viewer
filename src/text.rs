@@ -51,6 +51,15 @@ pub struct PageText {
 }
 
 /// 点から範囲までの、横と縦の距離。中なら0。
+/// 印の付いた所に出入りする線を、文字に重ねずに通す高さ。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Track {
+    /// 印のある段の、行の間の高さ。
+    pub y: f32,
+    /// 途中で隣の段を通るなら、その段の端と、行の間の高さ。
+    pub lane: Option<(f32, f32)>,
+}
+
 fn apart(area: Area, x: f32, y: f32) -> (f32, f32) {
     let outside = |from: f32, to: f32, at: f32| (from - at).max(at - to).max(0.0);
     (
@@ -224,9 +233,15 @@ impl PageText {
             let glyphs = &self.glyphs[line.glyphs.clone()];
             let chars: Vec<_> = glyphs.iter().map(|glyph| glyph.char).collect();
             let label = |(own, equation): (Range<usize>, bool)| {
+                let start = line.glyphs.start;
+                let range = (start + own.start, start + own.end);
                 let areas = glyphs[own].iter().map(|glyph| glyph.area);
                 let area = areas.reduce(Area::union)?;
-                Some(Label { area, equation })
+                Some(Label {
+                    area,
+                    equation,
+                    glyphs: range,
+                })
             };
             origins::labels(&chars)
                 .filter_map(label)
@@ -250,26 +265,59 @@ impl PageText {
         })
     }
 
-    /// `link`の下から右へ進む線が、隣の段に入る所。段の左端と、その段の行の間の高さ。
-    pub fn lane(&self, link: Area) -> Option<(f32, f32)> {
-        /// 線を上下にずらしてよい幅。
+    /// 文字のある範囲の、左端と右端。
+    pub fn sides(&self) -> Option<(f32, f32)> {
+        let lines = self.lines.iter().map(|line| line.area);
+        let whole = lines.reduce(Area::union)?;
+        Some((whole.left, whole.right))
+    }
+
+    /// 行の中の`mark`から、すぐ下の行との間を、右か左へ進む線の高さ。
+    pub fn track(&self, mark: Area, right: bool) -> Option<Track> {
+        /// 隣の段で、線を上下にずらしてよい幅。
         const SHIFT: f32 = 4.0;
-        let center = (
-            link.left.midpoint(link.right),
-            link.top.midpoint(link.bottom),
+        let (x, y) = (
+            mark.left.midpoint(mark.right),
+            mark.top.midpoint(mark.bottom),
         );
-        let mut lines = self.lines.iter().map(|line| line.area);
-        let own = lines.find(|line| line.contains(center.0, center.1))?;
+        let lines = || self.lines.iter().map(|line| line.area);
+        let own = lines().find(|line| line.contains(x, y))?;
+        // 線の通る側にある、すぐ下の行。離れていれば、行のすぐ下を通る。
+        let below = lines().filter(|line| {
+            let ahead = if right {
+                line.right > mark.right
+            } else {
+                line.left < mark.left
+            };
+            let near = line.top - own.bottom < own.height() * 0.5;
+            ahead && near && line.top > y && line.beside(own) > 0.0
+        });
+        let below = below.map(|line| line.top).min_by(f32::total_cmp);
+        let height = own.bottom.midpoint(below.unwrap_or(own.bottom + SHIFT));
+
         let near = Area {
-            top: link.bottom - SHIFT,
-            bottom: link.bottom + SHIFT,
+            top: height - SHIFT,
+            bottom: height + SHIFT,
             ..own
         };
-        let aside = self.lines.iter().map(|line| line.area);
-        let aside = aside.filter(|line| line.left >= own.right && near.overlap(*line) > -SHIFT);
+        let aside = lines().filter(|line| {
+            let beyond = if right {
+                line.left >= own.right
+            } else {
+                line.right <= own.left
+            };
+            beyond && near.overlap(*line) > -SHIFT
+        });
         let aside: Vec<_> = aside.collect();
-        let left = aside.iter().map(|line| line.left).min_by(f32::total_cmp)?;
-        Some((left, gap(near, &aside)))
+        let edge = if right {
+            aside.iter().map(|line| line.left).min_by(f32::total_cmp)
+        } else {
+            aside.iter().map(|line| line.right).max_by(f32::total_cmp)
+        };
+        Some(Track {
+            y: height,
+            lane: edge.map(|x| (x, gap(near, &aside))),
+        })
     }
 
     /// `range`を塗る範囲。1行に1つ。
@@ -700,16 +748,16 @@ mod tests {
             bottom: top + 9.0,
         };
         // 1行目と2行目の下。右の段の行は、5から14、17から26、29から38にある。
-        let (x, y) = text.lane(link(50.0, 0.0)).unwrap();
+        let (x, y) = text.track(link(50.0, 0.0), true).unwrap().lane.unwrap();
         assert_eq!(x, 100.0);
         assert!(y <= 5.0 || (14.0..=17.0).contains(&y), "{y}");
-        let (_, y) = text.lane(link(10.0, 12.0)).unwrap();
+        let (_, y) = text.track(link(10.0, 12.0), true).unwrap().lane.unwrap();
         assert!(
             (14.0..=17.0).contains(&y) || (26.0..=29.0).contains(&y),
             "{y}"
         );
         // 右に段がなければ、ずらさない。
-        assert_eq!(text.lane(link(110.0, 5.0)), None);
+        assert_eq!(text.track(link(110.0, 5.0), true).unwrap().lane, None);
     }
 
     #[test]
@@ -784,5 +832,38 @@ mod tests {
         assert!(text.plain().text.is_empty() && text.find("a").is_empty());
         assert!(text.word(10.0, 10.0).is_empty() && text.line(10.0, 10.0).is_empty());
         assert_eq!(text.copy(0..usize::MAX), "");
+    }
+
+    #[test]
+    fn 参照に着く線は行の文字と隣の段の文字に重ならない() {
+        let rows = "aaaaaaaaaaaaaaaaaaaa\n".repeat(4);
+        // 右の段は、左の段と行の高さが4ずれている。
+        let mut glyphs = column(0.0, 0.0, &rows);
+        glyphs.extend(column(130.0, 4.0, &rows));
+        let text = PageText::new(glyphs);
+        // 右の段の2行目の、途中の1文字。
+        let mark = Area {
+            left: 180.0,
+            top: 16.0,
+            right: 185.0,
+            bottom: 25.0,
+        };
+        let track = text.track(mark, false).unwrap();
+        let clear = |y: f32, first: f32| {
+            let row = |row: f32| first + row * 12.0..=first + row * 12.0 + 9.0;
+            [0.0, 1.0, 2.0, 3.0].iter().all(|at| !row(*at).contains(&y))
+        };
+        assert!(clear(track.y, 4.0), "{track:?}");
+        assert!((25.0..28.0).contains(&track.y), "{track:?}");
+        let (x, y) = track.lane.unwrap();
+        assert!(x == 100.0 && clear(y, 0.0), "{track:?}");
+        // 最後の行なら、そのすぐ下を通る。
+        let last = Area {
+            top: 40.0,
+            bottom: 49.0,
+            ..mark
+        };
+        let track = text.track(last, false).unwrap();
+        assert!((49.0..52.0).contains(&track.y), "{track:?}");
     }
 }
