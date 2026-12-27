@@ -35,6 +35,7 @@ mod workspace;
 
 use std::{
     env,
+    ffi::OsString,
     path::PathBuf,
     sync::mpsc::{self, Receiver},
 };
@@ -123,6 +124,15 @@ fn prepare(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| style.spacing.scroll.fade.strength = 0.0);
 }
 
+/// 渡された場所。`"C:\"`と渡されると、`\"`が文字としての`"`と読まれて`C:"`になるので、元に戻す。
+/// `"`は、ファイルやフォルダの名前には使えない。
+fn given(arg: OsString) -> PathBuf {
+    match arg.to_str().and_then(|text| text.strip_suffix('"')) {
+        Some(drive) => format!("{drive}\\").into(),
+        None => arg.into(),
+    }
+}
+
 fn main() -> eframe::Result {
     let mut bench = None;
     let mut wheel_bench = None;
@@ -137,7 +147,7 @@ fn main() -> eframe::Result {
         } else if arg == "--bench-split" {
             bench = Some(Bench::new(1.0, true));
         } else {
-            paths.push(PathBuf::from(arg));
+            paths.push(given(arg));
         }
     }
     let measuring = bench.is_some() || wheel_bench.is_some();
@@ -214,4 +224,15 @@ fn main() -> eframe::Result {
         &event_loop,
     );
     Ok(event_loop.run_app(&mut Paced(app))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 右クリックで渡されたドライブの直下を開ける() {
+        assert_eq!(given("C:\"".into()).as_os_str(), r"C:\");
+        assert_eq!(given(r"C:\資料".into()).as_os_str(), r"C:\資料");
+    }
 }

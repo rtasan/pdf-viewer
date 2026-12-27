@@ -5,6 +5,7 @@
 #define Exe "pdf-viewer.exe"
 #define Key "Software\Classes\Applications\" + Exe
 #define FolderKey "Software\Classes\Directory\shell\" + Name
+#define InsideKey "Software\Classes\Directory\Background\shell\" + Name
 
 [Setup]
 ; 更新のときに同じアプリだと分かるための番号。アプリの名前を変えても、これは変えない。
@@ -44,6 +45,10 @@ Root: HKCU; Subkey: "{#Key}\SupportedTypes"; ValueType: string; ValueName: ".pdf
 Root: HKCU; Subkey: "{#FolderKey}"; ValueType: string; ValueData: "{#Name}で開く"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "{#FolderKey}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#Exe}"""
 Root: HKCU; Subkey: "{#FolderKey}\command"; ValueType: string; ValueData: """{app}\{#Exe}"" ""%1"""
+; フォルダを開いた中の、何もない所の右クリックのメニュー。
+Root: HKCU; Subkey: "{#InsideKey}"; ValueType: string; ValueData: "{#Name}で開く"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "{#InsideKey}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#Exe}"""
+Root: HKCU; Subkey: "{#InsideKey}\command"; ValueType: string; ValueData: """{app}\{#Exe}"" ""%V"""
 
 [Run]
 Filename: "{app}\{#Exe}"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent
