@@ -23,6 +23,7 @@ mod stage;
 mod target;
 mod text;
 mod tie;
+mod unlock;
 mod viewer;
 mod watch;
 mod web;

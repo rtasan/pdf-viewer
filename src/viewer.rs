@@ -18,12 +18,13 @@ use crate::{
     menu,
     pager::Pager,
     panes::TabId,
-    pdfium::PageSize,
+    pdfium::{PageSize, Trouble},
     peek::{Peek, Shot},
     renderer::{Ask, DocId, Job},
     search::{self, CURRENT_COLOR, FOUND_COLOR, Search},
     target::{Area, Destination, Link, Spotlight, Target},
     text::PageText,
+    unlock::Unlock,
     web,
     wheel::Motion,
 };
@@ -237,7 +238,11 @@ pub struct Viewer {
     pub place: Option<Spot>,
     /// 最後に描いた位置の上端（ポイント）。
     pub drawn: f32,
-    error: Option<String>,
+    error: Option<Trouble>,
+    /// パスワードを入れる欄。
+    unlock: Unlock,
+    /// 入力されたパスワード。
+    pub password: Option<String>,
     pub coverage: Coverage,
     /// 読み終えたページのリンク。頼んだだけのページは空にしておく。
     links: HashMap<usize, Vec<Link>>,
@@ -310,6 +315,8 @@ impl Viewer {
             place: None,
             drawn: 0.0,
             error: None,
+            unlock: Unlock::default(),
+            password: None,
             coverage: Coverage::default(),
             links: HashMap::new(),
             texts: HashMap::new(),
@@ -365,6 +372,8 @@ impl Viewer {
             place: self.place,
             drawn: 0.0,
             error: self.error.clone(),
+            unlock: Unlock::default(),
+            password: None,
             coverage: Coverage::default(),
             links: HashMap::new(),
             texts: HashMap::new(),
@@ -403,7 +412,7 @@ impl Viewer {
     }
 
     /// 開いたか、読み直した。読み直しなら、位置と倍率はそのままにする。
-    pub fn opened(&mut self, sizes: Result<Arc<[PageSize]>, String>) {
+    pub fn opened(&mut self, sizes: Result<Arc<[PageSize]>, Trouble>) {
         match sizes {
             Ok(sizes) => {
                 // 描き直すまで前の画像を出し続け、白くちらつかないようにする。
@@ -428,8 +437,12 @@ impl Viewer {
                 }
                 self.reloaded = true;
                 self.error = None;
+                self.unlock = Unlock::default();
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.unlock.refused();
+                self.error = Some(error);
+            }
         }
     }
 
@@ -1105,6 +1118,7 @@ impl Viewer {
             return;
         }
         self.uploads.clear();
+        self.unlock.hide();
         self.light = None;
         self.peek = None;
         self.pager.hide();
@@ -1301,7 +1315,11 @@ impl Viewer {
     fn show_pages(&mut self, ui: &mut egui::Ui, focused: bool, budget: &mut usize) -> Wanted {
         self.shown = true;
         self.upload(ui.ctx(), budget);
-        if let Some(error) = &self.error {
+        if self.error == Some(Trouble::Locked) {
+            self.password = self.unlock.show(ui, focused);
+            return Wanted::new();
+        }
+        if let Some(Trouble::Other(error)) = &self.error {
             let text = egui::RichText::new(error).size(16.0).color(Color32::WHITE);
             ui.centered_and_justified(|ui| ui.label(text));
             return Wanted::new();
@@ -2748,6 +2766,40 @@ mod tests {
         let inset = pane.viewer.inset().expect("小窓が出ている");
         let place = inset.place.expect("場所が決まっている");
         (place.top.page, place.left, place.top.part)
+    }
+
+    #[test]
+    fn パスワードを入れて違えば入れ直せる() {
+        let mut pane = Pane::new();
+        let sizes = Arc::clone(&pane.viewer.sizes);
+        let enter = |pane: &mut Pane, text: &str| {
+            pane.settle();
+            if !text.is_empty() {
+                pane.frame(vec![egui::Event::Text(text.to_owned())]);
+            }
+            let press = |pressed| egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            pane.frame(vec![press(true)]);
+            let sent = pane.viewer.password.take();
+            pane.frame(vec![press(false)]);
+            sent
+        };
+        pane.viewer.opened(Err(Trouble::Locked));
+        // 空では送らず、クリックしなくても続けて入力できる。
+        assert_eq!(enter(&mut pane, ""), None);
+        assert_eq!(enter(&mut pane, "chigau").as_deref(), Some("chigau"));
+        // 返事を待っている間は、二重に送らない。
+        assert_eq!(enter(&mut pane, "x"), None);
+        pane.viewer.opened(Err(Trouble::Locked));
+        assert_eq!(enter(&mut pane, "himitsu").as_deref(), Some("himitsu"));
+        pane.viewer.opened(Ok(sizes));
+        assert_eq!(enter(&mut pane, "x"), None);
+        assert!(pane.viewer.error.is_none());
     }
 
     #[test]

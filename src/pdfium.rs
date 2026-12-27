@@ -6,7 +6,7 @@ use std::{
     cell::{OnceCell, RefCell},
     collections::HashMap,
     env,
-    ffi::{c_char, c_int, c_void},
+    ffi::{CString, c_char, c_int, c_void},
     ptr,
     rc::Rc,
 };
@@ -204,7 +204,11 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn open(data: Vec<u8>) -> Result<Self, String> {
+    /// `password`は、パスワードが要るPDFのときだけ使われる。
+    pub fn open(data: Vec<u8>, password: Option<&str>) -> Result<Self, Trouble> {
+        // 途中に0を含むパスワードはないので、違っているものとして扱う。
+        let password = password.map(CString::new).transpose();
+        let password = password.map_err(|_| Trouble::Locked)?;
         let path = env::current_exe()
             .map_err(|e| e.to_string())?
             .with_file_name("pdfium.dll");
@@ -273,7 +277,11 @@ impl Document {
             };
 
             init();
-            let handle = load(data.as_ptr(), data.len(), ptr::null());
+            let handle = load(
+                data.as_ptr(),
+                data.len(),
+                password.as_ref().map_or(ptr::null(), |own| own.as_ptr()),
+            );
             if handle.is_null() {
                 return Err(reason(last_error()));
             }
@@ -622,14 +630,29 @@ fn read(boxes: &[(char, Rect)], rect: Rect) -> String {
     chars.take(LIMIT).collect()
 }
 
+/// PDFを開けない理由。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trouble {
+    /// パスワードがないか、違っている。
+    Locked,
+    Other(String),
+}
+
+impl From<String> for Trouble {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
 /// PDFを開けなかった理由。番号は、PDFiumの`fpdfview.h`に合わせてある。
-fn reason(code: u32) -> String {
-    match code {
+fn reason(code: u32) -> Trouble {
+    let text = match code {
+        4 => return Trouble::Locked,
         3 => "PDFとして読めない。壊れているか、書き出しの途中".to_owned(),
-        4 => "パスワードが必要なPDFなので、開けない".to_owned(),
         5 => "対応していない方式で暗号化されているので、開けない".to_owned(),
         _ => format!("PDFを開けない（PDFiumのエラー{code}）"),
-    }
+    };
+    Trouble::Other(text)
 }
 
 /// 2つに分かれた文字（サロゲートペア）を1つにし、部首の記号を漢字に直す。元の番号と一緒に返す。
@@ -944,10 +967,11 @@ mod tests {
 
     #[test]
     fn 開けない理由を言葉で知らせる() {
-        assert!(reason(3).contains("PDFとして読めない"));
-        assert!(reason(4).contains("パスワード"));
-        assert!(reason(5).contains("暗号化"));
-        assert!(reason(1).contains("エラー1"));
+        let says = |code, part| matches!(reason(code), Trouble::Other(text) if text.contains(part));
+        assert!(says(3, "PDFとして読めない"));
+        assert!(says(5, "暗号化"));
+        assert!(says(1, "エラー1"));
+        assert_eq!(reason(4), Trouble::Locked);
     }
 
     /// 元の紙面の、`(20, 20)`から`(120, 80)`までだけを切り抜いて、1ページ目に載せたPDF。
@@ -971,6 +995,25 @@ mod tests {
                 inner.len()
             ),
         ];
+        file(&objects, "")
+    }
+
+    /// `himitsu`で開く、白紙1ページのPDF。
+    fn locked() -> Vec<u8> {
+        const OWNER: &str = "2ecd56a7296fab0bf1687c64aa43f7bee02a7e764e93abf407139654e80916f2";
+        const USER: &str = "f927c014c474d05255d419f58648bbfeffd0be4c58a8c2f5cebc8bd9068d35f2";
+        const ID: &str = "30313233343536373839616263646566";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>".to_owned(),
+            format!("<< /Filter /Standard /V 1 /R 2 /O <{OWNER}> /U <{USER}> /P -4 >>"),
+        ];
+        file(&objects, &format!("/Encrypt 4 0 R /ID [<{ID}> <{ID}>]"))
+    }
+
+    /// 部品を並べて、1つのPDFにする。
+    fn file(objects: &[String], trailer: &str) -> Vec<u8> {
         let mut file = "%PDF-1.7\n".to_owned();
         let mut places = String::new();
         for (index, object) in objects.iter().enumerate() {
@@ -979,22 +1022,51 @@ mod tests {
         }
         let (count, start) = (objects.len() + 1, file.len());
         file += &format!("xref\n0 {count}\n0000000000 65535 f \n{places}");
-        file += &format!("trailer << /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF");
+        file += &format!(
+            "trailer << /Size {count} /Root 1 0 R {trailer} >>\nstartxref\n{start}\n%%EOF"
+        );
         file.into_bytes()
     }
 
+    /// PDFiumを使えるようにする。なければ`false`。
+    fn prepare() -> bool {
+        // 2つのテストが同時にコピーしないようにする。
+        static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *READY.get_or_init(|| {
+            let dll = ".deps/pdfium/bin/pdfium.dll";
+            if !std::path::Path::new(dll).exists() {
+                println!("PDFiumがないので、確かめない");
+                return false;
+            }
+            let beside = env::current_exe().unwrap().with_file_name("pdfium.dll");
+            if !beside.exists() {
+                std::fs::copy(dll, beside).unwrap();
+            }
+            true
+        })
+    }
+
     #[test]
-    fn 切り抜かれて見えない部分は数えない() {
-        let dll = ".deps/pdfium/bin/pdfium.dll";
-        if !std::path::Path::new(dll).exists() {
-            println!("PDFiumがないので、確かめない");
-            return;
+    fn 切り抜かれて見えない部分と正しいパスワード() {
+        // PDFiumは同時に1つしか使えないので、1つのテストにまとめる。
+        if prepare() {
+            hides_clipped();
+            opens_with_password();
         }
-        let beside = env::current_exe().unwrap().with_file_name("pdfium.dll");
-        if !beside.exists() {
-            std::fs::copy(dll, beside).unwrap();
+    }
+
+    fn opens_with_password() {
+        let open = |password| Document::open(locked(), password).map(|own| own.sizes().to_vec());
+        for wrong in [None, Some(""), Some("Himitsu"), Some("himitsu\0")] {
+            assert_eq!(open(wrong).unwrap_err(), Trouble::Locked, "{wrong:?}");
         }
-        let document = Document::open(clipped()).unwrap();
+        assert_eq!(open(Some("himitsu")).unwrap()[0].height, 300.0);
+        // 要らないPDFに渡しても、開ける。
+        assert!(Document::open(clipped(), Some("himitsu")).is_ok());
+    }
+
+    fn hides_clipped() {
+        let document = Document::open(clipped(), None).unwrap();
         assert_eq!(document.text(0).copy(0..usize::MAX), "before\nshown\nafter");
         let page = document.page(0).unwrap();
         let shapes = page.shapes();
