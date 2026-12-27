@@ -1,19 +1,26 @@
-//! 開いたことのあるPDFの一覧と、目次。一覧は、フォルダごとに新しい順で並べる。
+//! 開いたことのあるPDFの一覧と、フォルダ、目次の切り替え。一覧は、フォルダごとに新しい順で並べる。
 
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 
 use eframe::egui::{self, FontId, Pos2, Rect, ScrollArea, Sense, UiBuilder, Vec2, text::LayoutJob};
 
-use crate::{history::History, menu, outline::Outline, presence::Presence};
+use crate::{
+    folder_list::FolderList,
+    history::{History, Page},
+    menu,
+    outline::Outline,
+    presence::Presence,
+};
 
 pub const ROW_HEIGHT: f32 = 24.0;
 pub const FONT: f32 = 13.0;
 const FOLDER_FONT: f32 = 12.0;
 pub const PADDING: f32 = 10.0;
-/// 一番上の、履歴と目次の切り替えの高さ。タブの帯とそろえる。
+/// 一番上の、一覧の切り替えの高さ。タブの帯とそろえる。
 pub const SWITCH_HEIGHT: f32 = 30.0;
 /// 絞り込みの欄と、下の設定の高さ。
 const FILTER_HEIGHT: f32 = 36.0;
@@ -24,7 +31,7 @@ pub const LIST_TOP: f32 = SWITCH_HEIGHT + FILTER_HEIGHT;
 pub const TOGGLE_WIDTH: f32 = 34.0;
 /// 見出しの三角の幅と、フォルダの下のファイル名をさらに右へ寄せる幅。
 pub const ARROW: f32 = 14.0;
-const INDENT: f32 = 10.0;
+pub const INDENT: f32 = 10.0;
 /// ピン留めをたたんだことを、フォルダと同じ所に記録するための名前。フォルダ名には使えない文字にする。
 const PINS: &str = "*pins";
 
@@ -66,16 +73,20 @@ pub struct Sidebar {
     revision: Option<u64>,
     presence: Presence,
     focused: bool,
+    folder: FolderList,
 }
 
 impl Sidebar {
     pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
+        let on_folder = Arc::clone(&notify);
         Self {
             filter: String::new(),
             rows: Vec::new(),
             revision: None,
-            presence: Presence::new(notify),
+            presence: Presence::new(move || notify()),
             focused: false,
+            folder: FolderList::new(on_folder),
         }
     }
 
@@ -88,6 +99,7 @@ impl Sidebar {
         open: Option<Open>,
     ) -> Option<Chosen> {
         self.presence.receive();
+        self.folder.receive(history);
         ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
         let mut ui = ui.new_child(UiBuilder::new().id_salt("sidebar").max_rect(rect));
         ui.shrink_clip_rect(rect);
@@ -98,10 +110,17 @@ impl Sidebar {
         let top = rect.min.y + LIST_TOP;
         let filter = Rect::from_x_y_ranges(rect.x_range(), split..=top);
         let list = Rect::from_x_y_ranges(rect.x_range(), top..=setting);
-        if history.sidebar().outline {
+        let page = history.sidebar().page;
+        if page == Page::Outline {
+            self.folder.hidden();
             return show_outline(ui, filter, list, open);
         }
         let open = open.map(|open| open.path);
+        if page == Page::Folder {
+            let chosen = self.folder.show(ui, filter, list, history, open);
+            return chosen.map(Chosen::File);
+        }
+        self.folder.hidden();
         let (typed, entered) = show_filter(ui, filter, "sidebar filter", &mut self.filter);
 
         let changed = self.revision != Some(history.revision());
@@ -141,14 +160,15 @@ impl Sidebar {
                 let row = &self.rows[index];
                 let path = match row {
                     Row::Pins(collapsed) => {
-                        if show_heading(ui, "ピン留め", None, *collapsed).clicked() {
+                        if show_heading(ui, PADDING, "ピン留め", None, *collapsed).clicked() {
                             history.toggle_collapsed(PINS);
                         }
                         continue;
                     }
                     Row::Folder(path, collapsed) => {
                         let parent = Path::new(path).parent().and_then(Path::to_str);
-                        let response = show_heading(ui, name(path), parent.map(name), *collapsed);
+                        let note = parent.map(name);
+                        let response = show_heading(ui, PADDING, name(path), note, *collapsed);
                         show_note(&response, path);
                         // 絞り込みの間はいつも広げて出すので、たたまない。
                         if response.clicked() && self.filter.is_empty() {
@@ -161,7 +181,14 @@ impl Sidebar {
                 let pinned = matches!(row, Row::Pin(_));
                 let selected = open.is_some_and(|open| open.as_os_str().eq_ignore_ascii_case(path));
                 let missing = self.presence.is_missing(path);
-                let response = show_file(ui, path, pinned, selected, missing);
+                let response = show_file(
+                    ui,
+                    PADDING + ARROW + INDENT,
+                    path,
+                    pinned,
+                    selected,
+                    missing,
+                );
                 if response.clicked() {
                     chosen = Some(path.clone());
                 }
@@ -172,13 +199,18 @@ impl Sidebar {
     }
 }
 
-/// 履歴と目次を切り替える。
+/// 出す一覧を切り替える。
 fn show_switch(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
     let mut state = history.sidebar();
     let visuals = ui.visuals().clone();
     let mut left = rect.min.x + TOGGLE_WIDTH;
-    for (text, outline) in [("履歴", false), ("目次", true)] {
-        let active = state.outline == outline;
+    let pages = [
+        ("履歴", Page::History),
+        ("フォルダ", Page::Folder),
+        ("目次", Page::Outline),
+    ];
+    for (text, page) in pages {
+        let active = state.page == page;
         let color = if active {
             visuals.strong_text_color()
         } else {
@@ -189,7 +221,7 @@ fn show_switch(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
         let width = text.size().x + PADDING * 2.0;
         let button = Rect::from_x_y_ranges(left..=left + width, rect.y_range());
         left += width;
-        let id = egui::Id::unique(("sidebar switch", outline));
+        let id = egui::Id::unique(("sidebar switch", page));
         let response = ui.interact(button, id, Sense::click());
         if active {
             let line = button.shrink2(Vec2::new(PADDING, 0.0));
@@ -204,7 +236,7 @@ fn show_switch(ui: &mut egui::Ui, rect: Rect, history: &mut History) {
         let corner = button.center() - text.size() / 2.0;
         ui.painter().galley(corner, text, color);
         if response.clicked() && !active {
-            state.outline = outline;
+            state.page = page;
             history.set_sidebar(state);
             ui.ctx().request_repaint();
         }
@@ -229,7 +261,7 @@ fn show_outline(ui: &mut egui::Ui, filter: Rect, list: Rect, open: Option<Open>)
 }
 
 /// 絞り込みの欄を出す。文字が変わったかと、`Enter`が押されたかを返す。
-fn show_filter(ui: &mut egui::Ui, rect: Rect, id: &str, filter: &mut String) -> (bool, bool) {
+pub fn show_filter(ui: &mut egui::Ui, rect: Rect, id: &str, filter: &mut String) -> (bool, bool) {
     let edit = egui::TextEdit::singleline(filter)
         .id(egui::Id::unique(id))
         .hint_text("絞り込み")
@@ -305,7 +337,7 @@ fn matches(file: &str, words: &[&str]) -> bool {
 }
 
 /// 最後の部分。`C:\`のように名前がなければ、そのまま返す。
-fn name(path: &str) -> &str {
+pub fn name(path: &str) -> &str {
     let name = Path::new(path).file_name();
     name.and_then(|name| name.to_str()).unwrap_or(path)
 }
@@ -344,8 +376,9 @@ pub fn show_arrow(ui: &egui::Ui, center: Pos2, collapsed: bool) {
 }
 
 /// 見出し。`note`は横に薄く出す。`out`のような同じ名前のフォルダが並んでも見分けるため。
-fn show_heading(
+pub fn show_heading(
     ui: &mut egui::Ui,
+    left: f32,
     text: &str,
     note: Option<&str>,
     collapsed: bool,
@@ -360,13 +393,13 @@ fn show_heading(
         job.append(note, 8.0, weak);
     }
     let background = ui.painter().add(egui::Shape::Noop);
-    let (response, _) = show_row(ui, PADDING + ARROW, Sense::click(), job);
+    let (response, _) = show_row(ui, left + ARROW, Sense::click(), job);
     if response.hovered() {
         let fill = visuals.widgets.noninteractive.bg_stroke.color;
         let shape = egui::Shape::rect_filled(response.rect, 0.0, fill);
         ui.painter().set(background, shape);
     }
-    let center = response.rect.left_center() + Vec2::new(PADDING + 3.0, 0.0);
+    let center = response.rect.left_center() + Vec2::new(left + 3.0, 0.0);
     show_arrow(ui, center, collapsed);
     response
 }
@@ -400,9 +433,10 @@ pub fn show_toggle(ui: &mut egui::Ui, rect: Rect, shown: bool) -> bool {
     response.on_hover_text(text).clicked()
 }
 
-/// PDFの行。`with_folder`なら、フォルダの名前も横に薄く出す。
-fn show_file(
+/// PDFの行。`left`は文字の左端。`with_folder`なら、フォルダの名前も横に薄く出す。
+pub fn show_file(
     ui: &mut egui::Ui,
+    left: f32,
     path: &str,
     with_folder: bool,
     selected: bool,
@@ -426,7 +460,7 @@ fn show_file(
         let weak = egui::TextFormat::simple(font, visuals.weak_text_color());
         job.append(name(folder), 8.0, weak);
     }
-    let (response, _) = show_row(ui, PADDING + ARROW + INDENT, Sense::click(), job);
+    let (response, _) = show_row(ui, left, Sense::click(), job);
     let fill = if selected {
         Some(visuals.widgets.inactive.bg_fill)
     } else if response.hovered() || response.context_menu_opened() {

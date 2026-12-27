@@ -3,6 +3,8 @@
 mod bench;
 mod bench_wheel;
 mod clipboard;
+mod folder;
+mod folder_list;
 mod fonts;
 mod history;
 mod layout;
@@ -13,6 +15,7 @@ mod pager;
 mod panes;
 mod pdfium;
 mod peek;
+mod picker;
 mod presence;
 mod renderer;
 mod search;

@@ -13,7 +13,8 @@ use eframe::egui::{
 };
 
 use crate::{
-    history::{History, Spot, Tab},
+    folder::is_pdf,
+    history::{History, Page, Spot, Tab},
     menu,
     outline::Outline,
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
@@ -152,8 +153,17 @@ impl Workspace {
     }
 
     /// 今使っている区画で開く。その区画ですでに開いていれば、そのタブを表に出す。
+    /// フォルダなら、サイドバーに中のPDFを出す。
     pub fn open(&mut self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        // つながらない場所のPDFで画面を止めないように、名前がPDFなら調べない。
+        if !is_pdf(&path) && path.is_dir() {
+            self.history.set_folder(Some(&path));
+            let mut state = self.history.sidebar();
+            (state.shown, state.page) = (true, Page::Folder);
+            self.history.set_sidebar(state);
+            return;
+        }
         let group = self.panes.focused();
         let doc = self.open_document(path);
         if let Some(tab) = self.tab_of(doc, group) {
@@ -260,7 +270,10 @@ impl Workspace {
             let viewer = &self.viewers[&tab];
             let document = self.documents.get_mut(&viewer.doc)?;
             let ready = matches!(document.sizes, Some(Ok(_)));
-            if state.outline && ready && !std::mem::replace(&mut document.outlining, true) {
+            if state.page == Page::Outline
+                && ready
+                && !std::mem::replace(&mut document.outlining, true)
+            {
                 self.renderer.ask(viewer.doc, tab, Ask::Outline);
             }
             Some(Open {
@@ -1872,6 +1885,36 @@ mod tests {
     }
 
     #[test]
+    fn 落としたフォルダの中のpdfを一覧から開ける() {
+        let root = std::env::temp_dir().join(format!("pdf-viewer-drop-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("講義")).unwrap();
+        for file in ["講義/第1回.pdf", "b.pdf"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.workspace.open(&root);
+        assert_eq!(screen.names(), ["*a.pdf"]);
+        // 裏で探し終わるまで待つ。
+        let row = |index: usize| Pos2::new(60.0, LIST_TOP + 12.0 + 24.0 * index as f32);
+        for _ in 0..100 {
+            screen.frame(Vec::new(), Modifiers::NONE);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        // 上から、開いたフォルダ、講義、第1回、b。
+        let primary = egui::PointerButton::Primary;
+        screen.click(row(2), primary);
+        assert_eq!(screen.names(), ["a.pdf *第1回.pdf"]);
+        // 講義をたたむと、すぐ下がbになる。
+        screen.click(row(1), primary);
+        screen.click(row(2), primary);
+        assert_eq!(screen.names(), ["a.pdf 第1回.pdf *b.pdf"]);
+        let screen = screen.restart();
+        assert_eq!(screen.workspace.history.folder(), root.to_str());
+        assert_eq!(screen.workspace.history.sidebar().page, Page::Folder);
+    }
+
+    #[test]
     fn 閉じたpdfは手放し最後まで閉じても動く() {
         let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
         screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
@@ -1952,7 +1995,7 @@ mod tests {
         screen.key(Key::B);
         let switch = screen
             .ctx
-            .read_response(Id::unique(("sidebar switch", true)));
+            .read_response(Id::unique(("sidebar switch", Page::Outline)));
         let switch = switch.expect("切り替えが出ている").rect.center();
         screen.workspace.renderer.asked();
         screen.click(switch, egui::PointerButton::Primary);
