@@ -1,4 +1,4 @@
-# 普段使う場所に入れ、PDFの「プログラムから開く」とスタートメニューに出す。管理者の権限はいらない。
+# 普段使う場所に入れ、PDFの「プログラムから開く」、フォルダの右クリック、スタートメニューに出す。管理者の権限はいらない。
 #
 #   pwsh scripts/install.ps1                               今のソースを組み立てて入れる
 #   pwsh scripts/install.ps1 -From target/versions/PR43    組み立て済みの版を入れる。前の版に戻すときに使う
@@ -15,6 +15,11 @@ $ErrorActionPreference = 'Stop'
 $files = 'pdf-viewer.exe', 'pdfium.dll'
 $exe = Join-Path $To $files[0]
 $key = "$Classes\Applications\pdf-viewer.exe"
+# フォルダの右クリックと、フォルダを開いた中の何もない所の右クリック。
+$folderKeys = [ordered]@{
+    "$Classes\Directory\shell\pdf-viewer" = '%1'
+    "$Classes\Directory\Background\shell\pdf-viewer" = '%V'
+}
 $link = Join-Path $Menu 'pdf-viewer.lnk'
 
 # 動いている間は、実行ファイルを入れ替えられない。
@@ -24,7 +29,7 @@ if (Get-Process pdf-viewer -ErrorAction Ignore | Where-Object Path -EQ $exe) {
 }
 
 if ($Remove) {
-    $old = @($key, $link) + ($files | ForEach-Object { Join-Path $To $_ })
+    $old = @($key) + $folderKeys.Keys + $link + ($files | ForEach-Object { Join-Path $To $_ })
     $old | Where-Object { Test-Path $_ } | Remove-Item -Recurse
     # ほかのファイルを巻き込まないように、空のときだけ消す。
     if ((Test-Path $To) -and -not (Get-ChildItem $To -Force)) {
@@ -48,6 +53,12 @@ $null = New-Item "$key\shell\open\command" -Force -Value "`"$exe`" `"%1`""
 $null = New-Item "$key\SupportedTypes" -Force
 $null = New-ItemProperty "$key\SupportedTypes" -Name '.pdf' -Value ''
 $null = New-ItemProperty $key -Name FriendlyAppName -Value 'pdf-viewer' -Force
+
+foreach ($folderKey in $folderKeys.Keys) {
+    $null = New-Item "$folderKey\command" -Force -Value "`"$exe`" `"$($folderKeys[$folderKey])`""
+    Set-Item $folderKey -Value 'pdf-viewerで開く'
+    $null = New-ItemProperty $folderKey -Name Icon -Value "`"$exe`"" -Force
+}
 
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
 $shortcut.TargetPath = $exe
