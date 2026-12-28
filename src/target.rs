@@ -235,7 +235,7 @@ impl Aim {
         captions.find(|caption| below(row, *caption) && centered(caption))
     }
 
-    /// `start`から始まる図。`line`は、飛び先が指していそうな行。
+    /// `start`から始まる図と、分かっていればその題名。`line`は、飛び先が指していそうな行。
     fn figure(
         &self,
         start: Area,
@@ -243,16 +243,12 @@ impl Aim {
         texts: &[Area],
         shapes: &[Area],
         captions: &[Area],
-    ) -> Option<Area> {
+    ) -> Option<(Area, Option<Area>)> {
         // 上にあるものは、前の図や、文章の罫線。
         let own = |shape: &&Area| shape.top >= self.y - 6.0;
         let shapes: Vec<_> = shapes.iter().filter(own).copied().collect();
-        let shape = grow(
-            start,
-            self.title(start, &shapes, captions),
-            &shapes,
-            captions,
-        );
+        let title = self.title(start, &shapes, captions);
+        let shape = grow(start, title, &shapes, captions);
         if shape.height() < FIGURE_HEIGHT {
             return None;
         }
@@ -264,7 +260,7 @@ impl Aim {
             let left = line.right < figure.left && line.overlap(figure) > 0.0;
             (line.top < start.top && !title) || (left && self.below(line) < FIGURE_GAP)
         });
-        (!other).then_some(figure)
+        (!other).then_some((figure, title))
     }
 }
 
@@ -323,11 +319,12 @@ pub fn estimate(
                 .filter(|shape| figure.union(**shape) == *figure);
             own.all(|shape| shape.height() < 3.0) && formula.is_some()
         };
-        if let Some(figure) = figure.filter(|figure| !is_formula(figure)) {
+        if let Some((figure, title)) = figure.filter(|(figure, _)| !is_formula(figure)) {
             let caption = captions.iter().copied().find(|line| {
                 let gap = line.top - figure.bottom;
                 (-2.0..FIGURE_GAP).contains(&gap) && line.beside(figure) > 0.0
             });
+            let caption = caption.or(title);
             let caption = caption.map(|caption| whole_caption(caption, &lines));
             return Some(caption.map_or(figure, |caption| figure.union(caption)));
         }
@@ -1338,13 +1335,16 @@ mod tests {
         };
         let shapes = [(0, 330.0), (1, 334.0), (2, 327.0), (3, 332.0)];
         let shapes = shapes.map(|(index, top)| image(index, top));
-        let part = |image: Area| area(image.left + 20.0, 485.0, image.right - 20.0, 495.0);
-        let title = area(216.0, 506.0, 384.0, 516.0);
-        let body = area(72.0, 540.0, 524.0, 550.0);
-        let mut texts = shapes.map(part).to_vec();
-        texts.extend([title, body]);
-        let found = estimate(Some(71.0), 318.0, &texts, &shapes, caption(title));
-        assert_eq!(found, Some(area(72.0, 327.0, 525.0, 516.0)));
+        let body = area(72.0, 550.0, 524.0, 560.0);
+        // 小さい題名は、画像から少し離れていることもある。
+        for top in [485.0, 492.0] {
+            let part = |image: Area| area(image.left + 20.0, top, image.right - 20.0, top + 10.0);
+            let title = area(216.0, top + 21.0, 384.0, top + 31.0);
+            let mut texts = shapes.map(part).to_vec();
+            texts.extend([title, body]);
+            let found = estimate(Some(71.0), 318.0, &texts, &shapes, caption(title));
+            assert_eq!(found, Some(area(72.0, 327.0, 525.0, top + 31.0)));
+        }
 
         // 右の画像にだけ題名があるなら、別の図。
         let shapes = [image(0, 330.0), image(1, 330.0)];
