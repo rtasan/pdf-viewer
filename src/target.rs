@@ -215,6 +215,26 @@ impl Aim {
         shapes.iter().copied().find(starts)
     }
 
+    /// `start`から横に並んだ部品の、真ん中の下にある題名。短いと、`start`の真下までは届かない。
+    fn title(&self, start: Area, shapes: &[Area], captions: &[Area]) -> Option<Area> {
+        let level = |shape: &&Area| {
+            let least = shape.height().min(start.height()) * 0.5;
+            self.in_column(**shape) && shape.overlap(start) > least
+        };
+        let row = shapes.iter().filter(level).copied();
+        let row = row.fold(start, Area::union);
+        let below = |area: Area, caption: Area| {
+            caption.beside(area) > 0.0 && (-2.0..REACH).contains(&(caption.top - area.bottom))
+        };
+        // 真下に題名があれば、隣の部品は別の図かもしれない。
+        if captions.iter().any(|caption| below(start, *caption)) {
+            return None;
+        }
+        let centered = |caption: &Area| (caption.middle() - row.middle()).abs() < 10.0;
+        let mut captions = captions.iter().copied();
+        captions.find(|caption| below(row, *caption) && centered(caption))
+    }
+
     /// `start`から始まる図。`line`は、飛び先が指していそうな行。
     fn figure(
         &self,
@@ -227,7 +247,12 @@ impl Aim {
         // 上にあるものは、前の図や、文章の罫線。
         let own = |shape: &&Area| shape.top >= self.y - 6.0;
         let shapes: Vec<_> = shapes.iter().filter(own).copied().collect();
-        let shape = grow(start, None, &shapes, captions);
+        let shape = grow(
+            start,
+            self.title(start, &shapes, captions),
+            &shapes,
+            captions,
+        );
         if shape.height() < FIGURE_HEIGHT {
             return None;
         }
@@ -254,9 +279,8 @@ pub fn estimate(
     shapes: &[Area],
     read: impl Fn(Area) -> String,
 ) -> Option<Area> {
-    let lines = lines(texts, |area| {
-        area.bottom > y - REACH && area.top < y + 400.0
-    });
+    // 縦に長い図の題名は、飛び先からページの高さ近くまで離れるので、下は限らない。
+    let lines = lines(texts, |area| area.bottom > y - REACH);
     let aim = Aim::new(x, y, &lines);
     let line = aim.line(&lines);
     // 文字を読むのは時間がかかるので、近くに図や表があるときだけ全部の行を調べる。
@@ -1303,6 +1327,40 @@ mod tests {
         let read = |_| "Figure 1".to_owned();
         let found = estimate(Some(180.0), 155.0, &[left, right], &shapes, read);
         assert_eq!(found, Some(area(100.0, 50.0, 280.0, 170.0)));
+    }
+
+    #[test]
+    fn 並んだ画像の真ん中の下にある短い題名も含める() {
+        // 4枚の画像と、それぞれの下の小さい題名。画像の上端は少しずつ違う。
+        let image = |index: usize, top| {
+            let left = 72.0 + index as f32 * 116.0;
+            area(left, top, left + 105.0, 480.0)
+        };
+        let shapes = [(0, 330.0), (1, 334.0), (2, 327.0), (3, 332.0)];
+        let shapes = shapes.map(|(index, top)| image(index, top));
+        let part = |image: Area| area(image.left + 20.0, 485.0, image.right - 20.0, 495.0);
+        let title = area(216.0, 506.0, 384.0, 516.0);
+        let body = area(72.0, 540.0, 524.0, 550.0);
+        let mut texts = shapes.map(part).to_vec();
+        texts.extend([title, body]);
+        let found = estimate(Some(71.0), 318.0, &texts, &shapes, caption(title));
+        assert_eq!(found, Some(area(72.0, 327.0, 525.0, 516.0)));
+
+        // 右の画像にだけ題名があるなら、別の図。
+        let shapes = [image(0, 330.0), image(1, 330.0)];
+        let title = area(195.0, 485.0, 290.0, 495.0);
+        let texts = [title, body];
+        let found = estimate(Some(71.0), 318.0, &texts, &shapes, caption(title));
+        assert_eq!(found, Some(shapes[0]));
+    }
+
+    #[test]
+    fn 縦に長い図の下にある題名も含める() {
+        let title = area(200.0, 720.0, 390.0, 730.0);
+        let texts = [title, area(72.0, 750.0, 524.0, 760.0)];
+        let shapes = [area(90.0, 80.0, 500.0, 710.0)];
+        let found = estimate(Some(71.0), 70.0, &texts, &shapes, caption(title));
+        assert_eq!(found, Some(area(90.0, 80.0, 500.0, 730.0)));
     }
 
     #[test]
