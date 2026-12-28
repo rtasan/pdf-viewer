@@ -18,7 +18,7 @@ use crate::{
     menu,
     origins::{Label, Origin, Origins},
     overview::{Move, Overview, Pointer, Track},
-    pager::Pager,
+    pager::{Pager, Scene},
     panes::TabId,
     pdfium::{PageSize, Trouble},
     peek::{Goal, Peek, Shot},
@@ -933,7 +933,7 @@ impl Viewer {
     }
 
     /// ページ番号を出す。番号を入れたら、そのページの上端を見せる。
-    fn show_pager(&mut self, ui: &mut egui::Ui, view: Span, scale: f32) {
+    fn show_pager(&mut self, ui: &mut egui::Ui, pane: Rect, view: Span, scale: f32) {
         let pages = if self.turning {
             let page = self.nearest(self.offset.y, scale);
             page..page + 1
@@ -942,7 +942,21 @@ impl Viewer {
         };
         let id = egui::Id::unique(("pager", self.tab));
         let count = self.layout.len();
-        if let Some(page) = self.pager.show(ui, id, pages, count, &self.labels) {
+        // 小窓の中では、番号を見せるだけにする。
+        let near = !self.is_inset() && self.pager.is_near(ui, pane);
+        let links = if near {
+            self.links_on(self.layout.visible(view.start..view.end), scale)
+        } else {
+            None
+        };
+        let scene = Scene {
+            pages,
+            count,
+            labels: &self.labels,
+            links: links.as_deref(),
+            hold: self.overview.is_wide(),
+        };
+        if let Some(page) = self.pager.show(ui, id, scene) {
             let top = self.layout.page(page).start as f32 / scale;
             self.go_to(if self.turning {
                 self.center(page, scale)
@@ -989,6 +1003,23 @@ impl Viewer {
             links.insert(None);
             self.asks.push(Ask::Links(page));
         }
+    }
+
+    /// `pages`にある押せるリンクの、画面での範囲。まだ読めていないページがあれば`None`。
+    fn links_on(&mut self, pages: Range<usize>, scale: f32) -> Option<Vec<Rect>> {
+        if self.still {
+            pages.clone().for_each(|page| self.want_links(page));
+        }
+        let known = |page| matches!(self.links.get(&page), Some(Some(_)));
+        if !pages.clone().all(known) {
+            return None;
+        }
+        let own = &*self;
+        let on_page = |page| {
+            let links = own.usable_links(page);
+            links.filter_map(move |link| own.on_screen(page, link.area, scale))
+        };
+        Some(pages.flat_map(on_page).collect())
     }
 
     /// ページのリンクのうち、押せるもの。
@@ -1193,6 +1224,9 @@ impl Viewer {
             };
             if menu::item(ui, text, "") {
                 self.slides_chosen = Some(!self.slides);
+            }
+            if menu::item(ui, "ページ番号で移る", "Ctrl+G") {
+                self.pager.open();
             }
         });
     }
@@ -1980,7 +2014,11 @@ impl Viewer {
         let mut fields = ui.new_child(egui::UiBuilder::new().id_salt("fields").max_rect(rest));
         self.show_search(&mut fields, &visible, focused);
         self.show_trail(&fields);
-        self.show_pager(&mut fields, view.y, scale);
+        let pane = ui.max_rect();
+        let mut rest = pane;
+        rest.max.x -= self.pager.shift(hidden);
+        let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("pager").max_rect(rest));
+        self.show_pager(&mut corner, pane, view.y, scale);
         if self.uploads.len() >= MAX_UPLOADS || self.untouched {
             return Wanted::new();
         }
@@ -3182,6 +3220,58 @@ mod tests {
         pane.write("4");
         let moved = pane.scroll(Modifiers::NONE, Key::Enter, 1);
         assert_eq!(moved, pane.viewer.layout.page(6).start as f32);
+    }
+
+    /// 右下のページ番号の上の点。
+    const BADGE: Pos2 = Pos2::new(765.0, 568.0);
+
+    #[test]
+    fn 右下の番号を押すと入力欄になり下のページには渡さない() {
+        let mut pane = Pane::new();
+        (0..10).for_each(|page| pane.viewer.linked(page, Vec::new()));
+        pane.point(Pos2::new(400.0, 300.0));
+        pane.click(BADGE);
+        pane.settle();
+        assert!(pane.ctx.text_edit_focused());
+        // 読めない番号では欄が残り、続けて打ち直せる。
+        pane.write("x");
+        assert_eq!(pane.scroll(Modifiers::NONE, Key::Enter, 1), 0.0);
+        assert!(pane.ctx.text_edit_focused());
+        pane.write("4");
+        let moved = pane.scroll(Modifiers::NONE, Key::Enter, 1);
+        assert_eq!(moved, pane.viewer.layout.page(3).start as f32);
+        assert!(!pane.ctx.text_edit_focused());
+        assert!(pane.viewer.selection.is_none());
+        assert_eq!(pane.scroll(Modifiers::ALT, Key::ArrowLeft, 1), 0.0);
+    }
+
+    #[test]
+    fn 右下にリンクがあれば番号ではなくリンクを押せる() {
+        let mut pane = Pane::new();
+        let to = Destination {
+            page: 2,
+            x: None,
+            y: None,
+        };
+        let unit = 800.0 / 595.0;
+        let link = Link {
+            area: Area {
+                left: 740.0 / unit,
+                top: 555.0 / unit,
+                right: 780.0 / unit,
+                bottom: 580.0 / unit,
+            },
+            target: Target::Place(to),
+            color: None,
+        };
+        (1..10).for_each(|page| pane.viewer.linked(page, Vec::new()));
+        pane.viewer.linked(0, vec![link]);
+        pane.viewer.asks.clear();
+        pane.point(Pos2::new(400.0, 300.0));
+        pane.click(BADGE);
+        pane.settle();
+        assert!(pane.viewer.asks.contains(&Ask::Spotlight(Goal::To(to))));
+        assert!(!pane.ctx.text_edit_focused());
     }
 
     #[test]

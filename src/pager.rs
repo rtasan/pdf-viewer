@@ -1,8 +1,11 @@
-//! 区画の右下のページ番号。動いている間だけ出し、`Ctrl+G`で番号の入力欄になる。
+//! 区画の右下のページ番号。動いている間と、ポインターを近づけたときに出す。押すか`Ctrl+G`で、
+//! 番号の入力欄になる。
 
 use std::{ops::Range, time::Duration};
 
-use eframe::egui::{self, Align2, Color32, FontId, Id, Key, Rect, Sense, StrokeKind, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, Sense, StrokeKind, Vec2,
+};
 
 use crate::{
     search::{HEIGHT, MARGIN, SCROLL_BAR, select_all},
@@ -14,6 +17,22 @@ const SECONDS: f64 = 1.2;
 const FADE: f64 = 0.3;
 const FONT: f32 = 13.0;
 const FIELD_WIDTH: f32 = 48.0;
+/// 番号を出す、右下の角からの近さ。
+const NEAR: Vec2 = Vec2::new(180.0, 100.0);
+
+/// 番号を出すときの、区画の様子。
+pub struct Scene<'a> {
+    /// 見えているページ。
+    pub pages: Range<usize>,
+    pub count: usize,
+    /// 印刷された番号が先頭から数えた番号と違うときの、各ページの番号。
+    pub labels: &'a [String],
+    /// ポインターが近くにあるときの、見えているリンクの範囲。番号と重なるリンクがあれば、
+    /// リンクを押せるように、番号は押せなくする。
+    pub links: Option<&'a [Rect]>,
+    /// 時間がたっても消さずにおくか。
+    pub hold: bool,
+}
 
 pub struct Pager {
     /// 最後に動いた時刻（秒）。
@@ -22,6 +41,14 @@ pub struct Pager {
     typed: Option<String>,
     /// 次のフレームで、入力欄を出すか。
     opening: bool,
+    /// 入力した番号のページがなかったか。打ち直すまで続く。
+    wrong: bool,
+    /// 時間がたっても消さずにいるか。
+    held: bool,
+    /// 番号に触れているか。
+    touched: bool,
+    /// 区画の右端から、左へ寄せている長さ。
+    shift: f32,
 }
 
 impl Default for Pager {
@@ -30,8 +57,17 @@ impl Default for Pager {
             moved_at: f64::NEG_INFINITY,
             typed: None,
             opening: false,
+            wrong: false,
+            held: false,
+            touched: false,
+            shift: 0.0,
         }
     }
+}
+
+/// 番号に触れている間は、広がったスクロールバーが戻っても、番号を動かさない。
+fn shifted(shift: f32, wanted: f32, using: bool) -> f32 {
+    if using { shift.max(wanted) } else { wanted }
 }
 
 impl Pager {
@@ -49,30 +85,41 @@ impl Pager {
         *self = Self::default();
     }
 
-    /// 見えているページ`pages`の番号を出す。番号で移るなら、そのページを返す。
-    ///
-    /// `labels`は、印刷された番号が先頭から数えた番号と違うときの、各ページの番号。
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        id: Id,
-        pages: Range<usize>,
-        count: usize,
-        labels: &[String],
-    ) -> Option<usize> {
+    /// ポインターが、区画`pane`の右下に近いか。何かをドラッグしている間は、近くないとみなす。
+    pub fn is_near(&self, ui: &egui::Ui, pane: Rect) -> bool {
+        let area = Rect::from_min_max(pane.max - NEAR - Vec2::new(self.shift, 0.0), pane.max);
+        ui.rect_contains_pointer(area) && (self.touched || !ui.input(|own| own.pointer.any_down()))
+    }
+
+    /// 左へ寄せる長さを決める。`hidden`は、広がったスクロールバーに隠れる長さ。
+    pub fn shift(&mut self, hidden: f32) -> f32 {
+        let using = self.touched || self.typed.is_some();
+        self.shift = shifted(self.shift, hidden, using);
+        self.shift
+    }
+
+    /// 見えているページの番号を出す。番号で移るなら、そのページを返す。
+    pub fn show(&mut self, ui: &mut egui::Ui, id: Id, scene: Scene<'_>) -> Option<usize> {
+        let Scene {
+            pages,
+            count,
+            labels,
+            links,
+            hold,
+        } = scene;
         let opening = std::mem::take(&mut self.opening);
         if opening {
             let label = labels.get(pages.start).filter(|label| !label.is_empty());
             let number = || (pages.start + 1).to_string();
             self.typed = Some(label.cloned().unwrap_or_else(number));
+            self.wrong = false;
+            self.touched = false;
         }
         let corner = ui.max_rect().max - Vec2::splat(MARGIN + SCROLL_BAR);
         let font = FontId::proportional(FONT);
         let Some(typed) = &mut self.typed else {
-            let alpha = self.alpha(ui);
-            if alpha > 0.0 {
-                badge(ui.painter(), corner, caption(&pages, count, labels), alpha);
-            }
+            let text = caption(&pages, count, labels);
+            self.show_badge(ui, id, corner, text, links, hold);
             return None;
         };
 
@@ -85,7 +132,11 @@ impl Pager {
         let rect = Align2::RIGHT_BOTTOM.anchor_size(corner, size);
         // 欄の上でのクリックを、下のページに渡さない。
         ui.interact(rect, id.with("box"), Sense::click_and_drag());
-        let border = visuals.widgets.noninteractive.bg_stroke;
+        let border = if self.wrong {
+            egui::Stroke::new(1.5, visuals.error_fg_color)
+        } else {
+            visuals.widgets.noninteractive.bg_stroke
+        };
         let painter = ui.painter();
         painter.rect(rect, 4.0, visuals.panel_fill, border, StrokeKind::Outside);
         let right = rect.max.x - MARGIN - text.size().x;
@@ -105,15 +156,79 @@ impl Pager {
             select_all(ui.ctx(), field, typed);
             return None;
         }
+        if response.changed() {
+            self.wrong = false;
+            ui.ctx().request_repaint();
+        }
         // `Enter`と`Esc`を押すか、ほかの所をクリックすると、入力が終わる。
         if response.has_focus() {
             return None;
         }
-        let page =
-            page(typed, count, labels).filter(|_| ui.input(|input| input.key_pressed(Key::Enter)));
+        let entered = ui.input(|input| input.key_pressed(Key::Enter));
+        let page = page(typed, count, labels).filter(|_| entered);
+        if entered && page.is_none() && !typed.trim().is_empty() {
+            // 打ち直せるように、欄を残す。
+            self.wrong = true;
+            response.request_focus();
+            select_all(ui.ctx(), field, typed);
+            ui.ctx().request_repaint();
+            return None;
+        }
         self.typed = None;
         ui.ctx().request_repaint();
         page
+    }
+
+    /// 番号を出す。押されたら、次のフレームで入力欄にする。
+    fn show_badge(
+        &mut self,
+        ui: &egui::Ui,
+        id: Id,
+        corner: Pos2,
+        text: String,
+        links: Option<&[Rect]>,
+        hold: bool,
+    ) {
+        let now = ui.input(|input| input.time);
+        let rect = badge_area(ui.painter(), corner, &text);
+        let free = links.is_some_and(|links| !links.iter().any(|link| link.intersects(rect)));
+        if free && ui.input(|input| input.pointer.delta() != Vec2::ZERO) {
+            self.moved(now);
+        }
+        // 前のフレームで触れていた番号は、ここでは必ず見えている。
+        self.touched &= free && ui.rect_contains_pointer(rect);
+        let held = hold || self.touched;
+        if held || self.held {
+            self.moved(now);
+        }
+        self.held = held;
+        let alpha = if held { 1.0 } else { self.alpha(ui) };
+        if alpha == 0.0 {
+            self.touched = false;
+            return;
+        }
+        if free {
+            // ドラッグも受け取らないと、押したときに下のページの文字の選択が始まる。
+            let response = ui.interact(rect, id.with("badge"), Sense::click_and_drag());
+            let touched = response.contains_pointer();
+            if touched != self.touched {
+                self.touched = touched;
+                ui.ctx().request_repaint();
+            }
+            if response.clicked() {
+                self.open();
+                ui.ctx().request_repaint();
+            }
+            response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("ページ番号で移る（Ctrl+G）");
+        }
+        let fill = if self.touched {
+            Color32::from_gray(0x50)
+        } else {
+            Color32::from_black_alpha(180)
+        };
+        paint_badge(ui.painter(), corner, text, fill, alpha);
     }
 
     /// 番号の濃さ。消えるまでの間は、描き直しも頼む。
@@ -128,13 +243,23 @@ impl Pager {
 }
 
 /// 右下の角が`corner`に来るように、番号を黒い札に書く。
-pub fn badge(painter: &egui::Painter, corner: egui::Pos2, text: String, alpha: f32) {
+pub fn badge(painter: &egui::Painter, corner: Pos2, text: String, alpha: f32) {
+    paint_badge(painter, corner, text, Color32::from_black_alpha(180), alpha);
+}
+
+/// 札の範囲。
+fn badge_area(painter: &egui::Painter, corner: Pos2, text: &str) -> Rect {
+    let font = FontId::proportional(FONT);
+    let text = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let size = text.size() + 2.0 * Vec2::new(MARGIN, 4.0);
+    Align2::RIGHT_BOTTOM.anchor_size(corner, size)
+}
+
+fn paint_badge(painter: &egui::Painter, corner: Pos2, text: String, fill: Color32, alpha: f32) {
+    let rect = badge_area(painter, corner, &text);
     let white = Color32::WHITE.gamma_multiply(alpha);
     let text = painter.layout_no_wrap(text, FontId::proportional(FONT), white);
-    let size = text.size() + 2.0 * Vec2::new(MARGIN, 4.0);
-    let rect = Align2::RIGHT_BOTTOM.anchor_size(corner, size);
-    let fill = Color32::from_black_alpha(180).gamma_multiply(alpha);
-    painter.rect_filled(rect, 4.0, fill);
+    painter.rect_filled(rect, 4.0, fill.gamma_multiply(alpha));
     painter.galley(rect.min + Vec2::new(MARGIN, 4.0), text, white);
 }
 
@@ -185,6 +310,14 @@ mod tests {
         for typed in ["", "a", "-1", "1.5"] {
             assert_eq!(page(typed, 21, &[]), None, "{typed}");
         }
+    }
+
+    #[test]
+    fn 番号を使っている間は右へ戻さない() {
+        assert_eq!(shifted(0.0, 88.0, false), 88.0);
+        assert_eq!(shifted(88.0, 20.0, false), 20.0);
+        assert_eq!(shifted(88.0, 20.0, true), 88.0);
+        assert_eq!(shifted(20.0, 88.0, true), 88.0);
     }
 
     #[test]
