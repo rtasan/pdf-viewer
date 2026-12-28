@@ -17,6 +17,7 @@ use crate::{
     layout::{Anchor, Layout, Region, Span, page_height},
     menu,
     origins::{Label, Origin, Origins},
+    overview::{Move, Overview, Pointer, Track},
     pager::Pager,
     panes::TabId,
     pdfium::{PageSize, Trouble},
@@ -318,6 +319,11 @@ pub struct Viewer {
     pub peeks: bool,
     /// リンクを枠で囲むか。
     pub frames: bool,
+    /// スクロールバーに乗せたら、ページの縮小版を出すか。
+    pub overviews: bool,
+    overview: Overview,
+    /// 縮小版の列に出ているページ。
+    miniature: Range<usize>,
     peek: Option<Peek>,
     /// 小窓を出してから、まだ動かしていないか。その間は、出した画像だけで足りる。
     untouched: bool,
@@ -387,6 +393,9 @@ impl Viewer {
             corner: Pos2::ZERO,
             peeks: false,
             frames: false,
+            overviews: false,
+            overview: Overview::default(),
+            miniature: 0..0,
             peek: None,
             untouched: false,
             jump: None,
@@ -454,6 +463,9 @@ impl Viewer {
             corner: Pos2::ZERO,
             peeks: false,
             frames: false,
+            overviews: false,
+            overview: Overview::default(),
+            miniature: 0..0,
             peek: None,
             untouched: false,
             jump: None,
@@ -1381,6 +1393,7 @@ impl Viewer {
         self.light = None;
         self.peek = None;
         self.pager.hide();
+        self.overview = Overview::default();
         self.coverage = Coverage::default();
         self.scroll_to = Some(self.offset);
         let top = (self.offset.y * scale) as usize;
@@ -1597,6 +1610,160 @@ impl Viewer {
         true
     }
 
+    /// 今の区画での、縮小版の列の形。出さないなら`None`。
+    fn track(&self, pane: Rect, scale: f32) -> Option<Track> {
+        let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
+        let on = self.overviews && !self.is_inset();
+        on.then(|| Track::new(pane, content / scale))?
+    }
+
+    /// スクロールバーと縮小版の列での操作を、描く前に反映する。
+    fn steer(&mut self, ui: &egui::Ui, now: f64, scale: f32) {
+        let Some(track) = self.track(ui.max_rect(), scale) else {
+            self.overview = Overview::default();
+            return;
+        };
+        let id = egui::Id::unique(("overview", self.tab));
+        let response = ui.ctx().read_response(id);
+        let own = |check: fn(&egui::Response) -> bool| response.as_ref().is_some_and(check);
+        let pointer = ui.input(|input| Pointer {
+            at: input.pointer.latest_pos(),
+            touching: own(egui::Response::contains_pointer),
+            pressed: input.pointer.primary_pressed()
+                && own(egui::Response::is_pointer_button_down_on),
+            held: input.pointer.primary_down(),
+        });
+        let offset = self.offset;
+        let half = self.pane.y / 2.0;
+        match self.overview.step(now, &track, offset.y, pointer) {
+            Some(Move::Follow(y)) if y != offset.y => {
+                self.scroll_to = Some(Vec2::new(offset.x, y));
+            }
+            Some(Move::Jump(y)) => self.go_to(Vec2::new(offset.x, y)),
+            Some(Move::Show(y)) if self.turning => {
+                self.go_to(self.center(self.nearest(y - half, scale), scale));
+            }
+            Some(Move::Show(y)) => {
+                let y = (y - half).clamp(0.0, self.limit(scale).y);
+                self.go_to(Vec2::new(offset.x, y));
+            }
+            Some(Move::Follow(_)) | None => {}
+        }
+        if self.overview.is_grabbed() {
+            self.motion.stop();
+        }
+        if let Some(wait) = self.overview.wait(now) {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(wait));
+        }
+    }
+
+    /// 広がったスクロールバーに、ページの縮小版と、今見えている範囲の枠を出す。
+    ///
+    /// 普段のスクロールバーより左に広がった長さを返す。
+    fn show_overview(&mut self, ui: &egui::Ui, visible: &Range<usize>, scale: f32) -> f32 {
+        const BACK: Color32 = Color32::from_gray(0x38);
+        const FRAME: Color32 = SELECTION_COLOR;
+        /// 縮小版の間が見分けられるように、上下を詰める長さ。
+        const INSET: f32 = 1.0;
+        self.miniature = 0..0;
+        let Some(track) = self.track(ui.max_rect(), scale) else {
+            return 0.0;
+        };
+        let id = egui::Id::unique(("overview", self.tab));
+        let wide = self.overview.is_wide();
+        let open = ui.ctx().animate_bool_with_time(id, wide, 0.12);
+        let area = track.opened(if wide { 1.0 } else { 0.0 });
+        let response = ui.interact(area, id, Sense::click_and_drag());
+        if open == 0.0 {
+            return 0.0;
+        }
+        let shown = track.opened(open);
+        let painter = ui.painter().with_clip_rect(shown.intersect(ui.clip_rect()));
+        painter.rect_filled(shown, 0.0, BACK);
+
+        let offset = self.offset.y;
+        let seen = track.seen(offset);
+        let pages = self
+            .layout
+            .visible((seen.start * scale) as usize..(seen.end * scale).ceil() as usize);
+        self.miniature = pages.clone();
+        let searching = self.search.as_ref().is_some_and(|own| !own.is_empty());
+        for index in pages {
+            let span = self.layout.page(index);
+            let y = |y: usize| track.place(y as f32 / scale, offset);
+            let width = self.layout.width as f32 / scale * track.zoom;
+            let rect = Rect::from_center_size(
+                Pos2::new(track.rect.center().x, y(span.start).midpoint(y(span.end))),
+                Vec2::new(width, y(span.end) - y(span.start)),
+            );
+            let rect = rect.shrink2(Vec2::new(0.0, INSET.min(rect.height() / 4.0)));
+            painter.rect_filled(rect, 0.0, Color32::WHITE);
+            let page = &self.pages[index];
+            if let Some(picture) = page.preview.as_ref().or(page.full.as_ref()) {
+                let zoom = rect.width() / picture.width as f32;
+                let mut top = rect.min.y;
+                for strip in &picture.strips {
+                    let size = strip.resolution_vec2() * zoom;
+                    let place = Rect::from_min_size(Pos2::new(rect.min.x, top), size);
+                    top += size.y;
+                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    painter.image(strip.id(), place.intersect(rect), uv, Color32::WHITE);
+                }
+            }
+            if !searching || self.fast {
+                continue;
+            }
+            // 文字の位置は、近くのページの分だけを読む。
+            let near = index + KEPT_TEXTS >= visible.start && index < visible.end + KEPT_TEXTS;
+            if near && self.search.as_ref().is_some_and(|own| own.has(index)) {
+                self.want_text(index);
+            }
+            let text = self.texts.get(&index).and_then(Option::as_ref);
+            let (Some(search), Some(text)) = (&mut self.search, text) else {
+                continue;
+            };
+            let current = search.current_in(index);
+            let unit = rect.width() / self.sizes[index].width;
+            for (number, areas) in search.areas(index, text).iter().enumerate() {
+                let color = if current == Some(number) {
+                    CURRENT_COLOR
+                } else {
+                    FOUND_COLOR
+                };
+                for area in areas {
+                    let corner = |x: f32, y: f32| rect.min + Vec2::new(x, y) * unit;
+                    let mark = Rect::from_min_max(
+                        corner(area.left, area.top),
+                        corner(area.right, area.bottom),
+                    );
+                    // 小さくても見つけられる大きさにする。
+                    let size = mark.size().max(Vec2::new(4.0, 2.5));
+                    let mark = Rect::from_center_size(mark.center(), size);
+                    painter.rect_filled(mark.intersect(rect), 0.0, color);
+                }
+            }
+        }
+
+        let frame = track.frame(offset);
+        let pointer = ui.input(|input| input.pointer.latest_pos());
+        let touched = response.contains_pointer() && pointer.is_some_and(|at| frame.contains(at));
+        let strength = match (self.overview.is_grabbed(), touched) {
+            (true, _) => 0.42,
+            (false, true) => 0.32,
+            (false, false) => 0.22,
+        };
+        let line = egui::Stroke::new(1.0, FRAME);
+        painter.rect(
+            frame,
+            0.0,
+            FRAME.gamma_multiply(strength),
+            line,
+            egui::StrokeKind::Inside,
+        );
+        shown.width() - track.opened(0.0).width()
+    }
+
     /// 一番右下まで動かしたときの位置。
     fn limit(&self, scale: f32) -> Vec2 {
         let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
@@ -1707,6 +1874,7 @@ impl Viewer {
         if focused {
             self.press_keys(ui, now, scale);
         }
+        self.steer(ui, now, scale);
         let rolled = self.roll(ui, now, scale);
         let asked = self.scroll_to.take();
         if asked.is_some() {
@@ -1805,9 +1973,14 @@ impl Viewer {
                 self.mark_numbers(visible.clone());
             }
         }
-        self.show_search(ui, &visible, focused);
-        self.show_trail(ui);
-        self.show_pager(ui, view.y, scale);
+        let hidden = self.show_overview(ui, &visible, scale);
+        // 欄が縮小版と重ならないように、広がった分だけ左に寄せる。
+        let mut rest = ui.max_rect();
+        rest.max.x -= hidden;
+        let mut fields = ui.new_child(egui::UiBuilder::new().id_salt("fields").max_rect(rest));
+        self.show_search(&mut fields, &visible, focused);
+        self.show_trail(&fields);
+        self.show_pager(&mut fields, view.y, scale);
         if self.uploads.len() >= MAX_UPLOADS || self.untouched {
             return Wanted::new();
         }
@@ -2051,10 +2224,22 @@ impl Viewer {
             .map(ranked(0))
             .chain(details.map(ranked(1)))
             .chain(fulls(sharpen.collect()).map(ranked(2)))
+            .chain(self.miniatures(visible).map(ranked(3)))
             .chain(fulls(ahead(full_ahead)).map(ranked(3)))
             .chain(previews(ahead(PREVIEW_AHEAD)).map(ranked(4)))
             .filter(|(_, job)| !uploading(job))
             .collect()
+    }
+
+    /// 縮小版の列に出ていて、まだ低解像度版がないページ。
+    fn miniatures(&self, visible: &Range<usize>) -> impl Iterator<Item = Job> {
+        let pages = nearby(visible, self.layout.len(), PREVIEW_AHEAD, self.backward);
+        let pages = visible.clone().chain(pages);
+        pages.filter_map(|page| {
+            let preview = self.pages[page].preview.as_ref();
+            let missing = !preview.is_some_and(|own| own.is_fresh(PREVIEW_WIDTH));
+            (missing && self.miniature.contains(&page)).then(|| self.job(page, PREVIEW_WIDTH, None))
+        })
     }
 
     /// 離れたページの文字を忘れ、メモリが増え続けないようにする。
@@ -3810,5 +3995,81 @@ mod tests {
             let known: Vec<_> = pane.viewer.origins.known(0).map(|own| own.top).collect();
             assert_eq!(known, if on { vec![100.0] } else { vec![] });
         }
+    }
+
+    /// 縮小版の列を出せる設定で、バーに乗せて広げた区画。
+    fn overview() -> Pane {
+        let mut pane = Pane::new();
+        pane.viewer.overviews = true;
+        pane.settle();
+        pane.point(Pos2::new(795.0, 300.0));
+        pane.settle();
+        assert!(pane.viewer.overview.is_wide());
+        pane
+    }
+
+    #[test]
+    fn 広げた列の枠をドラッグすると本文が付いて動く() {
+        let mut pane = overview();
+        let scale = pane.ctx.pixels_per_point();
+        let track = |pane: &Pane| {
+            let area = Rect::from_min_size(Pos2::ZERO, pane.area);
+            pane.viewer.track(area, scale).unwrap()
+        };
+        let limit = pane.viewer.limit(scale).y;
+        let grip = track(&pane).frame(0.0).center();
+        pane.point(grip);
+        pane.press(grip, true);
+        // 掴んだだけでは動かない。
+        assert_eq!(pane.viewer.offset.y, 0.0);
+        let half = Pos2::new(grip.x, grip.y + 200.0);
+        pane.point(half);
+        // 同じフレームで、枠がポインターに付いてくる。
+        let frame = track(&pane).frame(pane.viewer.offset.y);
+        assert!((frame.center().y - half.y).abs() < 1.0, "{frame}");
+        pane.point(Pos2::new(700.0, 2000.0));
+        assert!((pane.viewer.offset.y - limit).abs() < 1.0);
+        pane.point(Pos2::new(300.0, 2000.0));
+        assert_eq!(pane.viewer.offset.y, 0.0);
+        pane.press(Pos2::new(300.0, 300.0), false);
+        assert!(pane.viewer.selection.is_none());
+        (0..3).for_each(|_| pane.settle());
+        assert!(!pane.viewer.overview.is_wide());
+    }
+
+    #[test]
+    fn 縮小版をクリックするとそのページへ移って戻れる() {
+        let mut pane = overview();
+        let area = Rect::from_min_size(Pos2::ZERO, pane.area);
+        let track = pane.viewer.track(area, 1.0).unwrap();
+        let page = pane.viewer.layout.page(3);
+        let y = track.place(page.start.midpoint(page.end) as f32, 0.0);
+        pane.click(Pos2::new(750.0, y));
+        pane.settle();
+        let middle = pane.viewer.offset.y + 300.0;
+        assert!((middle - page.start.midpoint(page.end) as f32).abs() < 8.0);
+        // 列の上なので、本文のリンクや文字には触れない。
+        assert!(
+            pane.viewer
+                .asks
+                .iter()
+                .all(|ask| !matches!(ask, Ask::Spotlight(_)))
+        );
+        pane.alt(Key::ArrowLeft);
+        assert_eq!(pane.viewer.offset.y, 0.0);
+    }
+
+    #[test]
+    fn 広がるまで縮小版を頼まずオフなら広がらない() {
+        let mut pane = Pane::new();
+        let count = |pane: &Pane| {
+            let small = |job: &&(u8, Job)| job.1.width == PREVIEW_WIDTH && job.0 == 3;
+            pane.wanted.iter().filter(small).count()
+        };
+        pane.point(Pos2::new(795.0, 300.0));
+        pane.settle();
+        assert!(!pane.viewer.overview.is_wide());
+        assert_eq!(count(&pane), 0);
+        assert!(count(&overview()) > 1);
     }
 }

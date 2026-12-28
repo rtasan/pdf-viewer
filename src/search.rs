@@ -273,6 +273,11 @@ impl Search {
         })
     }
 
+    /// `page`に、見つかった所があるか。読み終えていなければ`false`。
+    pub fn has(&self, page: usize) -> bool {
+        self.counts[page].is_some_and(|count| count > 0)
+    }
+
     /// `keep`でないページで見つかった所を忘れる。また要るときに探し直す。
     pub fn forget(&mut self, keep: impl Fn(usize) -> bool) {
         self.found.retain(|page, _| keep(*page));

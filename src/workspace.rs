@@ -958,6 +958,7 @@ impl Workspace {
                 Some(viewer) => {
                     viewer.peeks = self.history.peeks();
                     viewer.frames = self.history.frames();
+                    viewer.overviews = self.history.overviews();
                     wanted.extend(viewer.show(&mut ui, place.group == focused, &mut budget));
                     for ask in viewer.asks.drain(..) {
                         self.renderer.ask(viewer.doc, viewer.tab, ask);
