@@ -77,11 +77,21 @@ pub struct Link {
     pub color: Option<[u8; 3]>,
 }
 
+/// 飛び先から推定した範囲。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    pub area: Area,
+    /// 図や表の題名。分からなければ`None`。
+    pub title: Option<Area>,
+}
+
 /// 飛んで光らせる場所。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spotlight {
     pub page: usize,
     pub area: Area,
+    /// 図や表の題名。分からなければ`None`。
+    pub title: Option<Area>,
     /// 範囲を推定できず、横帯で代わりにしたか。
     pub band: bool,
     /// リンクとつなぐ線を着ける高さ。
@@ -274,7 +284,7 @@ pub fn estimate(
     texts: &[Area],
     shapes: &[Area],
     read: impl Fn(Area) -> String,
-) -> Option<Area> {
+) -> Option<Found> {
     // 縦に長い図の題名は、飛び先からページの高さ近くまで離れるので、下は限らない。
     let lines = lines(texts, |area| area.bottom > y - REACH);
     let aim = Aim::new(x, y, &lines);
@@ -299,7 +309,10 @@ pub fn estimate(
             shape.height() < 3.0 && is_inside(**shape, table) && (-2.0..LABEL_GAP).contains(&gap)
         };
         let rules = shapes.iter().copied();
-        Some(rules.filter(|shape| own(&shape)).fold(table, Area::union))
+        Some(Found {
+            area: rules.filter(|shape| own(&shape)).fold(table, Area::union),
+            title: Some(caption),
+        })
     };
 
     let formula = LazyCell::new(|| equation(line?, &lines, &read));
@@ -307,10 +320,14 @@ pub fn estimate(
     // 図の上端を指しているなら、図とその下のキャプション。
     if let Some(start) = aim.start(shapes) {
         let tables = captions_of(Caption::Table).into_iter();
-        let own = |table: &Area| table.union(start) == *table;
+        let own = |table: &Found| table.area.union(start) == table.area;
         if let Some(table) = tables.filter_map(with_table).find(own) {
             return Some(table);
         }
+    }
+    // 表の上端の罫線と間違えないように、表を調べてから除く。
+    let shapes = &without_header(shapes, texts, || &captions);
+    if let Some(start) = aim.start(shapes) {
         let figure = aim.figure(start, line, texts, shapes, &captions);
         // 分数の横線だけなら、図ではなく式。
         let is_formula = |figure: &Area| {
@@ -326,14 +343,23 @@ pub fn estimate(
             });
             let caption = caption.or(title);
             let caption = caption.map(|caption| whole_caption(caption, &lines));
-            return Some(caption.map_or(figure, |caption| figure.union(caption)));
+            return Some(Found {
+                area: caption.map_or(figure, |caption| figure.union(caption)),
+                title: caption,
+            });
         }
     }
 
     let line = line?;
     let text = read(line);
     if caption_kind(&text) == Some(Caption::Table) {
-        return with_table(line).or_else(|| Some(whole_caption(line, &lines)));
+        return with_table(line).or_else(|| {
+            let title = whole_caption(line, &lines);
+            Some(Found {
+                area: title,
+                title: Some(title),
+            })
+        });
     }
     if caption_kind(&text) == Some(Caption::Figure) {
         // キャプションの上に図があれば含める。
@@ -347,12 +373,52 @@ pub fn estimate(
         let figure = figure.filter(|figure| figure.height() >= FIGURE_HEIGHT);
         let figure = figure.map(|figure| with_labels(figure, texts, &captions));
         let caption = whole_caption(line, &lines);
-        return Some(figure.map_or(caption, |figure| figure.union(caption)));
+        return Some(Found {
+            area: figure.map_or(caption, |figure| figure.union(caption)),
+            title: Some(caption),
+        });
     }
-    if is_footnote(&text) {
-        return Some(footnote(line, &lines));
-    }
-    Some(formula.unwrap_or_else(|| entry(line, &lines)))
+    let area = if is_footnote(&text) {
+        footnote(line, &lines)
+    } else {
+        formula.unwrap_or_else(|| entry(line, &lines))
+    };
+    Some(Found { area, title: None })
+}
+
+/// ページの一番上にある見出しの、すぐ下の罫線を除く。図がページの上端にあると、近すぎて区別できない。
+///
+/// `captions`は文字を読むので、罫線らしいものがあるときだけ呼ぶ。
+fn without_header<'a>(
+    shapes: &[Area],
+    texts: &[Area],
+    captions: impl Fn() -> &'a [Area],
+) -> Vec<Area> {
+    /// 罫線と本文の間の、最小の長さ。枠や表の線なら、中身や縦の線がこれより近くにある。
+    const CLEAR: f32 = 5.0;
+    let first = texts.iter().min_by(|a, b| a.top.total_cmp(&b.top));
+    let header = first.map(|first| {
+        let row = texts.iter().filter(|text| text.overlap(*first) > 0.0);
+        row.copied().fold(*first, Area::union)
+    });
+    let is_rule = |shape: Area| {
+        let Some(header) = header else {
+            return false;
+        };
+        let near = |other: &Area| {
+            let gap = other.top - shape.bottom;
+            other.bottom > shape.bottom && (-CLEAR..CLEAR).contains(&gap)
+        };
+        shape.height() < 3.0
+            && (-2.0..ROW_GAP).contains(&(shape.top - header.bottom))
+            && is_inside(header, shape)
+            && !texts.iter().chain(shapes).any(near)
+            && !captions()
+                .iter()
+                .any(|caption| caption.overlap(header) > 0.0)
+    };
+    let own = shapes.iter().copied().filter(|shape| !is_rule(*shape));
+    own.collect()
 }
 
 /// `area`を、すぐ下に続く同じ段の文章の、左右の端まで広げる。`down`は、上端から調べる高さ。
@@ -771,6 +837,17 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    /// 範囲だけを調べる。
+    fn estimate(
+        x: Option<f32>,
+        y: f32,
+        texts: &[Area],
+        shapes: &[Area],
+        read: impl Fn(Area) -> String,
+    ) -> Option<Area> {
+        super::estimate(x, y, texts, shapes, read).map(|found| found.area)
     }
 
     fn plain(_: Area) -> String {
@@ -1361,6 +1438,45 @@ mod tests {
         let shapes = [area(90.0, 80.0, 500.0, 710.0)];
         let found = estimate(Some(71.0), 70.0, &texts, &shapes, caption(title));
         assert_eq!(found, Some(area(90.0, 80.0, 500.0, 730.0)));
+    }
+
+    #[test]
+    fn ページの一番上の図に見出しと罫線は含めない() {
+        let title = area(206.0, 519.0, 389.0, 529.0);
+        let header = [
+            area(71.0, 44.0, 202.0, 55.0),
+            area(451.0, 44.0, 524.0, 55.0),
+        ];
+        let texts = [header[0], header[1], title, area(71.0, 550.0, 524.0, 560.0)];
+        let rule = area(71.0, 57.0, 524.0, 57.4);
+        let figure = area(140.0, 72.0, 460.0, 510.0);
+        let whole = Some(area(140.0, 72.0, 460.0, 529.0));
+        // 図の上端を指すときと、題名を指すとき。
+        for y in [62.0, 515.0] {
+            let found = estimate(Some(71.0), y, &texts, &[rule, figure], caption(title));
+            assert_eq!(found, whole, "{y}");
+        }
+        // 枠で囲んだ図の、上の線は除かない。すぐ上に名前があっても同じ。
+        let sides = [71.0, 523.6].map(|left| area(left, 57.0, left + 0.4, 510.0));
+        let shapes = [rule, sides[0], sides[1], figure];
+        let found = estimate(Some(71.0), 62.0, &texts, &shapes, caption(title));
+        assert_eq!(found, Some(area(71.0, 44.0, 524.0, 529.0)));
+    }
+
+    #[test]
+    fn 図の中に別の図の番号があっても題名は下の行にする() {
+        let title = area(204.0, 410.0, 392.0, 420.0);
+        let inner = area(344.0, 183.0, 396.0, 191.0);
+        let texts = [inner, title, area(71.0, 440.0, 524.0, 450.0)];
+        let shapes = [area(126.0, 142.0, 469.0, 401.0)];
+        let read = |line: Area| {
+            let own = line == inner || line == title;
+            if own { "図14 の処理で" } else { "本文" }.to_owned()
+        };
+        let found = super::estimate(Some(71.0), 133.0, &texts, &shapes, read);
+        let area = shapes[0].union(title);
+        let title = Some(title);
+        assert_eq!(found, Some(Found { area, title }));
     }
 
     #[test]

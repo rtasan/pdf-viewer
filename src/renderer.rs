@@ -20,7 +20,7 @@ use crate::{
     panes::TabId,
     pdfium::{Document, PageSize, Raster, Trouble},
     peek::{Goal, LEAST, Limit, Shot, around, shoot},
-    target::{Area, Destination, Link, Spotlight},
+    target::{Destination, Found, Link, Spotlight},
     text::PageText,
     watch::{self, Watch},
 };
@@ -101,7 +101,7 @@ pub enum Event {
     Reached {
         tab: TabId,
         to: Destination,
-        area: Option<Area>,
+        found: Option<Found>,
     },
     /// 光らせる範囲。
     Found {
@@ -466,8 +466,11 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
         }
         Ask::Reach(to) => {
             let spotlight = document.spotlight(to).filter(|own| !own.band);
-            let area = spotlight.map(|own| own.area);
-            Some(Event::Reached { tab, to, area })
+            let found = spotlight.map(|own| Found {
+                area: own.area,
+                title: own.title,
+            });
+            Some(Event::Reached { tab, to, found })
         }
         Ask::Peek(goal, limit) => {
             let page = goal.page();
