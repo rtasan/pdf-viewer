@@ -5,7 +5,7 @@
 
 use std::{collections::HashMap, ops::Range};
 
-use crate::target::{Area, Destination, Link, Target};
+use crate::target::{Area, Destination, Found, Link, Target};
 
 /// 番号の近くを指す飛び先のうち、範囲を調べる数。文献の多いページでも、すぐに終わるようにする。
 const NEAREST: usize = 12;
@@ -131,7 +131,7 @@ struct Mark {
 pub struct Origins {
     marks: HashMap<usize, Vec<Mark>>,
     /// 飛び先の範囲。頼んだだけなら`None`で、推定できなければ`Some(None)`。
-    areas: Vec<(Destination, Option<Option<Area>>)>,
+    areas: Vec<(Destination, Option<Option<Found>>)>,
 }
 
 impl Origins {
@@ -180,9 +180,14 @@ impl Origins {
                 let mut others = labels.iter().filter(|own| !own.equation);
                 label.equation && others.any(|own| own.inside(area))
             };
-            let around = areas?.into_iter().filter_map(|(to, area)| {
-                let area = area.filter(|area| label.inside(*area) && !other(*area));
-                Some((to, area?))
+            // 図や表の中には、ほかの図や文献の番号もある。題名が分かれば、その中の番号だけを結ぶ。
+            let own = |found: &Found| {
+                let titled = found.title.is_none_or(|title| label.inside(title));
+                label.inside(found.area) && titled && !other(found.area)
+            };
+            let around = areas?.into_iter().filter_map(|(to, found)| {
+                let found = found.filter(own)?;
+                Some((to, found.area))
             });
             mark.origins = Some(collect(links, &around.collect::<Vec<_>>()));
         }
@@ -196,10 +201,10 @@ impl Origins {
         own.map(|mark| mark.label.area)
     }
 
-    /// 飛び先の範囲が分かった。推定できなければ`area`は`None`。
-    pub fn reached(&mut self, to: Destination, area: Option<Area>) {
+    /// 飛び先の範囲が分かった。推定できなければ`found`は`None`。
+    pub fn reached(&mut self, to: Destination, found: Option<Found>) {
         if let Some(own) = self.areas.iter_mut().find(|(own, _)| *own == to) {
-            own.1 = Some(area);
+            own.1 = Some(found);
         }
     }
 }
@@ -292,6 +297,10 @@ mod tests {
         }
     }
 
+    fn found(area: Area) -> Option<Found> {
+        Some(Found { area, title: None })
+    }
+
     fn label(area: Area) -> Label {
         Label {
             area,
@@ -347,20 +356,44 @@ mod tests {
         assert_eq!(asked, [title, top, other, outer]);
 
         let figure = area(100.0, 100.0, 300.0, 310.0);
-        origins.reached(top, Some(figure));
-        origins.reached(title, Some(area(100.0, 100.0, 300.0, 320.0)));
-        origins.reached(other, Some(area(100.0, 400.0, 300.0, 600.0)));
+        origins.reached(top, found(figure));
+        origins.reached(title, found(area(100.0, 100.0, 300.0, 320.0)));
+        origins.reached(other, found(area(100.0, 400.0, 300.0, 600.0)));
         assert!(
             origins
                 .of(3, label, &[label], 800.0, all(), |_| {})
                 .is_none()
         );
-        origins.reached(outer, Some(area(0.0, 0.0, 600.0, 800.0)));
-        let found = origins
+        origins.reached(outer, found(area(0.0, 0.0, 600.0, 800.0)));
+        let own = origins
             .of(3, label, &[label], 800.0, all(), |_| {})
             .unwrap();
         let expected = [0, 2, 6, 7].map(|at| (links[at].0, links[at].1.area));
-        assert_eq!(found, expected);
+        assert_eq!(own, expected);
+    }
+
+    #[test]
+    fn 図の中にある別の図の番号は題名と間違えない() {
+        let to = Destination {
+            page: 0,
+            x: None,
+            y: Some(700.0),
+        };
+        let links = [link(100.0, 600.0, to)];
+        let all = || links.iter().map(|link| (0, link));
+        let title = label(area(204.0, 410.0, 230.0, 420.0));
+        let inner = label(area(344.0, 183.0, 370.0, 191.0));
+        let mut origins = Origins::default();
+        for (label, expected) in [(title, 1), (inner, 0)] {
+            origins.of(0, label, &[title, inner], 800.0, all(), |_| {});
+            let own = Found {
+                area: area(126.0, 142.0, 469.0, 420.0),
+                title: Some(area(204.0, 410.0, 392.0, 420.0)),
+            };
+            origins.reached(to, Some(own));
+            let found = origins.of(0, label, &[title, inner], 800.0, all(), |_| {});
+            assert_eq!(found.unwrap().len(), expected);
+        }
     }
 
     #[test]
@@ -392,7 +425,7 @@ mod tests {
         for (labels, expected) in [(vec![number], 1), (vec![title, number], 0)] {
             let mut origins = Origins::default();
             origins.of(0, number, &labels, 800.0, all(), |_| {});
-            origins.reached(to, Some(area(100.0, 100.0, 300.0, 320.0)));
+            origins.reached(to, found(area(100.0, 100.0, 300.0, 320.0)));
             let found = origins.of(0, number, &labels, 800.0, all(), |_| {});
             assert_eq!(found.unwrap().len(), expected);
             assert_eq!(origins.known(0).count(), expected);

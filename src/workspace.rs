@@ -650,9 +650,9 @@ impl Workspace {
                     }
                 }
             }
-            Event::Reached { tab, to, area } => {
+            Event::Reached { tab, to, found } => {
                 if let Some(viewer) = self.viewers.get_mut(&tab) {
-                    viewer.reached(to, area);
+                    viewer.reached(to, found);
                 }
             }
             Event::Peeked {
@@ -1276,7 +1276,7 @@ mod tests {
     use crate::{
         outline::Heading,
         sidebar::LIST_TOP,
-        target::{Area, Destination, Link, Spotlight},
+        target::{Area, Destination, Found, Link, Spotlight},
         text::{Glyph, PageText},
     };
 
@@ -2064,6 +2064,7 @@ mod tests {
             let spotlight = Spotlight {
                 page: 5,
                 area,
+                title: None,
                 band: false,
                 gap: area.top,
                 lane: None,
@@ -2414,7 +2415,11 @@ mod tests {
             screen.frame(moved(), Modifiers::NONE);
         }
         let viewer = screen.workspace.viewers.get_mut(&body).unwrap();
-        viewer.reached(to, Some(label));
+        let own = Found {
+            area: label,
+            title: None,
+        };
+        viewer.reached(to, Some(own));
         let ctrl = Modifiers::COMMAND;
         screen.frame(moved(), ctrl);
         screen.button(pos, egui::PointerButton::Primary, true, ctrl);
@@ -2441,6 +2446,7 @@ mod tests {
             spotlight: Spotlight {
                 page,
                 area,
+                title: None,
                 band: false,
                 gap: area.top,
                 lane: None,

@@ -967,10 +967,11 @@ impl Document {
             right: page.size.width,
             bottom: (y + BAND.1).min(page.size.height),
         };
-        let area = found.unwrap_or(band);
+        let area = found.map_or(band, |found| found.area);
         Some(Spotlight {
             page: to.page,
             area,
+            title: found.and_then(|found| found.title),
             band: found.is_none(),
             gap: gap(area, &areas),
             lane: None,
@@ -987,6 +988,7 @@ impl Document {
         Some(Spotlight {
             page,
             area,
+            title: None,
             band: false,
             gap: track.map_or(area.bottom, |track| track.y),
             lane: track.and_then(|track| track.lane),

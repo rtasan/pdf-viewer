@@ -25,7 +25,7 @@ use crate::{
     renderer::{Ask, DocId, Job},
     search::{self, CURRENT_COLOR, FOUND_COLOR, Search},
     slides::{self, Swipe},
-    target::{Area, Destination, Link, Spotlight, Target},
+    target::{Area, Destination, Found, Link, Spotlight, Target},
     text::PageText,
     tie::Way,
     trail::Trail,
@@ -608,8 +608,8 @@ impl Viewer {
     }
 
     /// 番号の近くを指す飛び先の、範囲が分かった。
-    pub fn reached(&mut self, to: Destination, area: Option<Area>) {
-        self.origins.reached(to, area);
+    pub fn reached(&mut self, to: Destination, found: Option<Found>) {
+        self.origins.reached(to, found);
     }
 
     pub fn read(&mut self, page: usize, text: PageText) {
@@ -2785,6 +2785,7 @@ mod tests {
             self.viewer.found(Spotlight {
                 page,
                 area,
+                title: None,
                 band: false,
                 gap: area.top,
                 lane: None,
@@ -3849,6 +3850,7 @@ mod tests {
                 right: 90.0,
                 bottom: 520.0,
             },
+            title: None,
             band: false,
             gap: 0.0,
             lane: None,
@@ -3962,6 +3964,10 @@ mod tests {
             top: 50.0,
             right: 300.0,
             bottom: 112.0,
+        };
+        let own = Found {
+            area: own,
+            title: None,
         };
         pane.viewer.reached(to, Some(own));
         for _ in 0..3 {
@@ -4079,7 +4085,11 @@ mod tests {
                 pane.viewer.linked(page, links.into_iter().collect());
             }
             pane.settle();
-            pane.viewer.reached(to(740.0), Some(area(50.0, 112.0)));
+            let own = Found {
+                area: area(50.0, 112.0),
+                title: None,
+            };
+            pane.viewer.reached(to(740.0), Some(own));
             pane.settle();
             // 「図3」は、どこからも参照されていない。
             let known: Vec<_> = pane.viewer.origins.known(0).map(|own| own.top).collect();
