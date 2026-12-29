@@ -20,7 +20,7 @@ pub fn item(ui: &mut egui::Ui, text: &str, keys: &str) -> bool {
 
 /// PDFのファイルについての項目。
 pub fn file_items(ui: &mut egui::Ui, path: &Path) {
-    if item(ui, "フォルダを開く", "") {
+    if item(ui, "エクスプローラーで表示", "") {
         reveal(path);
     }
     if item(ui, "場所をコピー", "") {

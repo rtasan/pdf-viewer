@@ -33,6 +33,8 @@ pub struct FolderList {
     picking: Option<Receiver<Option<PathBuf>>>,
     /// 絞り込みの文字が変わったので、一番上から出す。
     to_top: bool,
+    /// 見える位置まで動かすPDF。探し終わるまで覚えておく。
+    reveal: Option<String>,
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -46,6 +48,7 @@ impl FolderList {
             active: false,
             picking: None,
             to_top: false,
+            reveal: None,
             notify,
         }
     }
@@ -66,6 +69,24 @@ impl FolderList {
             Ok(None) | Err(_) => {}
         }
         self.picking = None;
+    }
+
+    /// `folder`を開き、その中の`pdf`の行を見える所に出す。
+    pub fn open(&mut self, history: &mut History, folder: &Path, pdf: &Path) {
+        history.set_folder(Some(folder));
+        self.filter.clear();
+        self.rows.clear();
+        self.revision = None;
+        // たたんだフォルダの中にあれば、そこまで広げる。
+        let above = pdf.ancestors().skip(1).take_while(|above| *above != folder);
+        for above in above.filter_map(Path::to_str).map(key) {
+            if history.is_collapsed(&above) {
+                history.toggle_collapsed(&above);
+            }
+        }
+        self.reveal = pdf.to_str().map(str::to_owned);
+        // 同じフォルダを開き直したときも、増えたPDFを探す。
+        self.active = false;
     }
 
     fn pick(&mut self) {
@@ -110,8 +131,10 @@ impl FolderList {
         let focused = ui.input(|input| input.focused);
         if history.folder().is_none() {
             self.update(history, focused, false);
-            if show_invitation(ui, list) {
-                self.pick();
+            match show_invitation(ui, list, open) {
+                Some(Change::Open(folder)) => self.open(history, &folder, open?),
+                Some(Change::Pick) => self.pick(),
+                Some(Change::Close) | None => {}
             }
             return None;
         }
@@ -121,7 +144,7 @@ impl FolderList {
         let folder = self.folder.as_ref()?;
 
         let top = list.min.y + ROW_HEIGHT;
-        let (change, close) = show_root(ui, list.with_max_y(top), &folder.root);
+        let change = show_root(ui, list.with_max_y(top), &folder.root, open);
         let mut list = list.with_min_y(top);
         let note = match folder.state {
             State::Busy if !folder.items.is_empty() => Some("探しています…".to_owned()),
@@ -151,11 +174,20 @@ impl FolderList {
         } else {
             self.show_rows(ui, list, history, open, entered)
         };
-        if change {
-            self.pick();
+        // 一覧が替わるまでに動かしたら、そちらを優先する。
+        let moved = ui.rect_contains_pointer(list)
+            && ui.input(|input| input.smooth_scroll_delta().y != 0.0);
+        if moved || !self.folder.as_ref()?.is_searching() {
+            self.reveal = None;
         }
-        if close {
-            history.set_folder(None);
+        match change {
+            Some(Change::Open(folder)) => {
+                self.open(history, &folder, open?);
+                ui.ctx().request_repaint();
+            }
+            Some(Change::Pick) => self.pick(),
+            Some(Change::Close) => history.set_folder(None),
+            None => {}
         }
         chosen
     }
@@ -182,6 +214,14 @@ impl FolderList {
             .content_margin(egui::Margin::ZERO);
         if self.to_top {
             area = area.vertical_scroll_offset(0.0);
+        }
+        let reveal = self.reveal.as_deref().and_then(|path| {
+            let same = |index: &usize| folder.items[*index].path.eq_ignore_ascii_case(path);
+            self.rows.iter().position(same)
+        });
+        if let Some(row) = reveal {
+            let middle = (row as f32 + 0.5) * ROW_HEIGHT - list.height() / 2.0;
+            area = area.vertical_scroll_offset(middle.max(0.0));
         }
         area.show_rows(&mut ui, ROW_HEIGHT, self.rows.len(), |ui, shown| {
             // 深い階層でも、文字の場所が残るようにする。
@@ -221,20 +261,69 @@ fn key(path: &str) -> String {
     format!("{TREE}{path}")
 }
 
-/// まだフォルダを開いていないときの画面。ボタンが押されたら`true`。
-fn show_invitation(ui: &mut egui::Ui, rect: Rect) -> bool {
-    let size = Vec2::new((rect.width() - PADDING * 2.0).min(150.0), 30.0);
+/// 開くフォルダの替え方。
+enum Change {
+    Open(PathBuf),
+    /// 選ぶ画面を出す。
+    Pick,
+    /// 一覧から外す。
+    Close,
+}
+
+/// まだフォルダを開いていないときの画面。`open`は、今見ているPDF。
+fn show_invitation(ui: &mut egui::Ui, rect: Rect, open: Option<&Path>) -> Option<Change> {
+    let size = Vec2::new((rect.width() - PADDING * 2.0).min(190.0), 30.0);
     let button = Rect::from_center_size(rect.center(), size);
+    let mut change = None;
+    let current = open.and_then(Path::parent);
+    let text = egui::RichText::new("今のPDFのフォルダを開く").size(FONT);
+    let above = button.translate(Vec2::new(0.0, -size.y - 8.0));
+    let first = ui.add_enabled_ui(current.is_some(), |ui| {
+        ui.put(above, egui::Button::new(text)).clicked()
+    });
+    if first.inner {
+        change = current.map(|folder| Change::Open(folder.to_owned()));
+    }
     let text = egui::RichText::new("フォルダを選ぶ").size(FONT);
-    let clicked = ui.put(button, egui::Button::new(text)).clicked();
+    if ui.put(button, egui::Button::new(text)).clicked() {
+        change = Some(Change::Pick);
+    }
     let below = Rect::from_min_max(Pos2::new(rect.min.x, button.max.y), rect.max);
     let below = below.with_max_y((below.min.y + 40.0).min(rect.max.y));
     show_empty(ui, below, "ここに落としても開けます");
-    clicked
+    change
 }
 
-/// 開いているフォルダの名前と、替えるボタン。替えるか、閉じるかを返す。
-fn show_root(ui: &mut egui::Ui, rect: Rect, root: &str) -> (bool, bool) {
+/// 「変更」のメニュー。`open`は、今見ているPDF。
+fn show_changes(ui: &mut egui::Ui, open: Option<&Path>) -> Option<Change> {
+    /// 項目に出すフォルダ名の、最大の字数。
+    const LONGEST: usize = 24;
+    let mut change = None;
+    // TeXのPDFは`out`に1つだけ入っていることが多いので、その上も選べるようにする。
+    let current = open.and_then(Path::parent);
+    let above = current.and_then(Path::parent);
+    for (text, folder) in [("今のPDFのフォルダ", current), ("その1つ上", above)] {
+        let label = folder.and_then(Path::to_str).map(|folder| {
+            let name = name(folder);
+            let short: String = name.chars().take(LONGEST).collect();
+            let rest = if short.len() < name.len() { "…" } else { "" };
+            format!("{text}（{short}{rest}）")
+        });
+        ui.add_enabled_ui(label.is_some(), |ui| {
+            if menu::item(ui, label.as_deref().unwrap_or(text), "") {
+                change = folder.map(|folder| Change::Open(folder.to_owned()));
+            }
+        });
+    }
+    ui.separator();
+    if menu::item(ui, "ほかのフォルダを選ぶ…", "") {
+        change = Some(Change::Pick);
+    }
+    change
+}
+
+/// 開いているフォルダの名前と、替えるボタン。
+fn show_root(ui: &mut egui::Ui, rect: Rect, root: &str, open: Option<&Path>) -> Option<Change> {
     let visuals = ui.visuals().clone();
     let response = ui.interact(rect, egui::Id::unique("folder root"), Sense::click());
     let font = FontId::proportional(FONT - 1.0);
@@ -245,8 +334,10 @@ fn show_root(ui: &mut egui::Ui, rect: Rect, root: &str) -> (bool, bool) {
         .layout_no_wrap("変更".to_owned(), font.clone(), color);
     let width = change.size().x + PADDING * 2.0;
     let button = rect.with_min_x(rect.max.x - width);
-    let clicked = ui.interact(button, egui::Id::unique("folder change"), Sense::click());
-    if clicked.hovered() {
+    let replace = ui.interact(button, egui::Id::unique("folder change"), Sense::click());
+    let popup = egui::Popup::menu(&replace).show(|ui| show_changes(ui, open));
+    let mut result = popup.and_then(|popup| popup.inner);
+    if replace.hovered() {
         let fill = visuals.widgets.noninteractive.bg_stroke.color;
         ui.painter().rect_filled(button.shrink(2.0), 4.0, fill);
     }
@@ -262,16 +353,17 @@ fn show_root(ui: &mut egui::Ui, rect: Rect, root: &str) -> (bool, bool) {
     let corner = Pos2::new(rect.min.x + PADDING, rect.center().y - text.size().y / 2.0);
     ui.painter().galley(corner, text, strong);
 
-    let mut close = false;
     if hot && !response.context_menu_opened() {
         show_note(&response, root);
     }
     response.context_menu(|ui| {
         menu::folder_items(ui, Path::new(root));
         ui.separator();
-        close = menu::item(ui, "一覧から外す（ファイルは残る）", "");
+        if menu::item(ui, "一覧から外す（ファイルは残る）", "") {
+            result = Some(Change::Close);
+        }
     });
-    (clicked.clicked(), close)
+    result
 }
 
 /// たたんだフォルダの中を除く。絞り込むときは、当てはまるPDFと、その上のフォルダだけにする。
@@ -349,6 +441,23 @@ mod tests {
         let rows = rows(&items, r"C:\資料".len(), filter, closed);
         let names = rows.into_iter().map(|row| name(&items[row].path));
         names.map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn 開いたpdfまでのフォルダだけを広げる() {
+        let mut history = History::default();
+        for folder in [r"C:\資料", r"C:\資料\訳", r"C:\資料\訳\out", r"C:\資料\別"] {
+            history.toggle_collapsed(&key(folder));
+        }
+        let mut list = FolderList::new(Arc::new(|| {}));
+        list.filter = "別".to_owned();
+        let pdf = Path::new(r"C:\資料\訳\out\main.pdf");
+        list.open(&mut history, Path::new(r"C:\資料"), pdf);
+        assert_eq!(history.folder(), Some(r"C:\資料"));
+        assert!(!history.is_collapsed(&key(r"C:\資料\訳")));
+        assert!(!history.is_collapsed(&key(r"C:\資料\訳\out")));
+        assert!(history.is_collapsed(&key(r"C:\資料\別")));
+        assert_eq!(list.filter, "");
     }
 
     #[test]

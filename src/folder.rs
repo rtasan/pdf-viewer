@@ -98,6 +98,11 @@ impl Folder {
         });
     }
 
+    /// 最後の一覧がまだ届いていないか。
+    pub fn is_searching(&self) -> bool {
+        self.scan.is_some() || self.state == State::Busy
+    }
+
     /// 届いた結果を取り込む。一覧が変わったら`true`。
     pub fn receive(&mut self) -> bool {
         let Some(scan) = &self.scan else {
