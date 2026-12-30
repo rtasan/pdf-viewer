@@ -69,6 +69,8 @@ struct Settings {
     frame: bool,
     /// スクロールバーに乗せたら、ページの縮小版を出すか。
     overview: bool,
+    /// 縮小版の列の幅（ポイント）。
+    overview_width: f32,
     sidebar: SidebarState,
 }
 
@@ -80,6 +82,7 @@ impl Default for Settings {
             tie: true,
             frame: false,
             overview: true,
+            overview_width: crate::overview::WIDTH,
             sidebar: SidebarState::default(),
         }
     }
@@ -368,6 +371,18 @@ impl History {
         }
     }
 
+    /// 縮小版の列の幅。
+    pub fn overview_width(&self) -> f32 {
+        self.record.settings.overview_width
+    }
+
+    pub fn set_overview_width(&mut self, width: f32) {
+        if self.record.settings.overview_width != width {
+            self.record.settings.overview_width = width;
+            self.changed();
+        }
+    }
+
     pub fn set_ties(&mut self, tie: bool) {
         if self.record.settings.tie != tie {
             self.record.settings.tie = tie;
@@ -650,6 +665,7 @@ mod tests {
         history.set_frames(true);
         assert!(history.overviews());
         history.set_overviews(false);
+        history.set_overview_width(160.0);
         history.toggle_collapsed(r"C:\資料\Out");
         history.finish();
 
@@ -657,6 +673,7 @@ mod tests {
         assert_eq!(history.files().collect::<Vec<_>>(), ["b.pdf", "c.pdf"]);
         assert!(!history.restores() && !history.peeks() && !history.ties());
         assert!(history.frames() && !history.overviews());
+        assert_eq!(history.overview_width(), 160.0);
         assert!(history.is_collapsed(r"c:\資料\out"));
     }
 

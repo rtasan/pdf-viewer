@@ -3,14 +3,18 @@
 //! 枠の動きは、VS Codeのミニマップに合わせる。枠が列の上端から下端まで動くと、文書の先頭から
 //! 末尾まで動く。長い文書では、枠の中身と本文が合うように、列が枠と逆向きにずれる。
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
 use crate::search::SCROLL_BAR;
 
-/// 広がったときの幅。
-const WIDTH: f32 = 100.0;
+/// 広がったときの、はじめの幅。
+pub const WIDTH: f32 = 100.0;
+/// 左端のドラッグで変えられる幅。これより広げると、縮小版の画像がぼやける。
+const WIDTHS: RangeInclusive<f32> = 60.0..=200.0;
+/// 左端を掴める幅の半分。
+const EDGE: f32 = 4.0;
 /// 区画の幅のうち、列に使ってよい割合。
 const PART: f32 = 0.4;
 /// これより狭い列は、見ても分からないので出さない。
@@ -39,12 +43,15 @@ pub struct Track {
     /// 枠の高さと、枠が動ける長さ。
     frame: f32,
     travel: f32,
+    /// この区画での、一番広い幅。
+    most: f32,
 }
 
 impl Track {
-    /// `pane`に、大きさ`content`の文書を出しているときの列。動かせないか、狭すぎれば`None`。
-    pub fn new(pane: Rect, content: Vec2) -> Option<Self> {
-        let width = WIDTH.min(pane.width() * PART);
+    /// `pane`に、大きさ`content`の文書を、幅`width`で出すときの列。動かせないか、狭すぎれば`None`。
+    pub fn new(pane: Rect, content: Vec2, width: f32) -> Option<Self> {
+        let most = WIDTHS.end().min(pane.width() * PART);
+        let width = width.max(*WIDTHS.start()).min(most);
         let limit = content.y - pane.height();
         if width < LEAST_WIDTH || limit < 1.0 {
             return None;
@@ -58,7 +65,14 @@ impl Track {
             limit,
             frame,
             travel: shown - frame,
+            most,
         })
+    }
+
+    /// 幅を変えるときに掴む、左端の範囲。
+    pub fn edge(&self) -> Rect {
+        let left = self.rect.min.x;
+        Rect::from_x_y_ranges(left - EDGE..=left + EDGE, self.rect.y_range())
     }
 
     /// 広がり具合`open`（0から1）のときの、列の見える所。
@@ -116,6 +130,8 @@ pub struct Pointer {
     pub touching: bool,
     /// このフレームで、バーか列を左ボタンで押したか。
     pub pressed: bool,
+    /// このフレームで、列の左端を左ボタンで押したか。
+    pub edge: bool,
     /// 左ボタンを押しているか。
     pub held: bool,
 }
@@ -129,6 +145,8 @@ pub enum Move {
     Jump(f32),
     /// 縮小版の押された所を見せる。
     Show(f32),
+    /// 本文は動かさず、列をこの幅にする。
+    Widen(f32),
 }
 
 /// 掴んだときの、ポインターの高さと本文の位置。
@@ -138,12 +156,20 @@ struct Grab {
     offset: f32,
 }
 
+/// 左端を掴んだときの、ポインターの横の位置と列の幅。
+#[derive(Clone, Copy, Debug)]
+struct Pull {
+    x: f32,
+    width: f32,
+}
+
 #[derive(Default)]
 pub struct Overview {
     wide: bool,
     /// 開くか閉じるかを、待ち始めた時刻（秒）。
     waiting: Option<f64>,
     grab: Option<Grab>,
+    pull: Option<Pull>,
 }
 
 impl Overview {
@@ -156,6 +182,11 @@ impl Overview {
         self.grab.is_some()
     }
 
+    /// 左端を掴んで、幅を変えているか。
+    pub fn is_pulled(&self) -> bool {
+        self.pull.is_some()
+    }
+
     /// 開くか閉じるまでの、残りの秒数。
     pub fn wait(&self, now: f64) -> Option<f64> {
         let after = if self.wide { CLOSE_AFTER } else { OPEN_AFTER };
@@ -164,6 +195,22 @@ impl Overview {
 
     /// ポインターの動きを受け取り、本文を動かすなら、その動かし方を返す。
     pub fn step(&mut self, now: f64, track: &Track, offset: f32, pointer: Pointer) -> Option<Move> {
+        if let Some(at) = pointer.at.filter(|_| pointer.edge) {
+            self.waiting = None;
+            self.pull = Some(Pull {
+                x: at.x,
+                width: track.rect.width(),
+            });
+            return None;
+        }
+        if let Some(pull) = self.pull {
+            if pointer.held {
+                let width = (pull.width + pull.x - pointer.at?.x).round();
+                let width = width.max(*WIDTHS.start()).min(track.most);
+                return (width != track.rect.width()).then_some(Move::Widen(width));
+            }
+            self.pull = None;
+        }
         if let Some(at) = pointer.at.filter(|_| pointer.pressed) {
             return self.press(track, offset, at.y);
         }
@@ -219,7 +266,7 @@ mod tests {
     /// 800×600の区画に、幅が880で高さが`height`の文書を出したときの列。
     fn track(height: f32) -> Track {
         let pane = Rect::from_min_size(Pos2::new(50.0, 40.0), Vec2::new(800.0, 600.0));
-        Track::new(pane, Vec2::new(880.0, height)).unwrap()
+        Track::new(pane, Vec2::new(880.0, height), WIDTH).unwrap()
     }
 
     fn at(x: f32, y: f32) -> Pointer {
@@ -266,15 +313,16 @@ mod tests {
     #[test]
     fn 動かせない文書と狭い区画には出さない() {
         let pane = |width| Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0));
-        assert!(Track::new(pane(800.0), Vec2::new(880.0, 600.0)).is_none());
-        assert!(Track::new(pane(90.0), Vec2::new(90.0, 5000.0)).is_none());
-        assert_eq!(
-            Track::new(pane(150.0), Vec2::new(150.0, 5000.0))
-                .unwrap()
-                .rect
-                .width(),
-            60.0
-        );
+        assert!(Track::new(pane(800.0), Vec2::new(880.0, 600.0), WIDTH).is_none());
+        assert!(Track::new(pane(90.0), Vec2::new(90.0, 5000.0), WIDTH).is_none());
+        let width = |pane, width| {
+            let track = Track::new(pane, Vec2::new(880.0, 5000.0), width);
+            track.unwrap().rect.width()
+        };
+        assert_eq!(width(pane(150.0), WIDTH), 60.0);
+        // 記録がおかしくても、決めた幅に収める。
+        assert_eq!(width(pane(800.0), 9999.0), 200.0);
+        assert_eq!(width(pane(800.0), -5.0), 60.0);
     }
 
     #[test]
@@ -336,6 +384,36 @@ mod tests {
         assert!(own.is_wide() && own.is_grabbed());
         own.step(2.0, &track, offset, Pointer::default());
         assert!(!own.is_grabbed());
+    }
+
+    #[test]
+    fn 左端を掴むと動かした分だけ幅が変わる() {
+        let track = track(40_600.0);
+        let mut own = Overview {
+            wide: true,
+            ..Overview::default()
+        };
+        // 端から少しずれた所を掴んでも、幅は飛ばない。
+        let press = Pointer {
+            edge: true,
+            held: true,
+            ..at(752.0, 300.0)
+        };
+        let hold = |x| Pointer {
+            held: true,
+            touching: false,
+            ..at(x, 500.0)
+        };
+        assert_eq!(own.step(0.0, &track, 0.0, press), None);
+        assert_eq!(own.step(0.1, &track, 0.0, hold(752.0)), None);
+        for (x, width) in [(702.0, 150.0), (100.0, 200.0), (845.0, 60.0)] {
+            let to = own.step(1.0, &track, 0.0, hold(x));
+            assert_eq!(to, Some(Move::Widen(width)));
+        }
+        // 掴んでいる間は、外れても閉じない。
+        assert!(own.is_wide() && own.is_pulled());
+        own.step(2.0, &track, 0.0, Pointer::default());
+        assert!(!own.is_pulled());
     }
 
     #[test]

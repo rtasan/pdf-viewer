@@ -17,7 +17,7 @@ use crate::{
     layout::{Anchor, Layout, Region, Span, page_height},
     menu,
     origins::{Label, Origin, Origins},
-    overview::{Move, Overview, Pointer, Track},
+    overview::{self, Move, Overview, Pointer, Track},
     pager::{Pager, Scene},
     panes::TabId,
     pdfium::{PageSize, Trouble},
@@ -321,6 +321,8 @@ pub struct Viewer {
     pub frames: bool,
     /// スクロールバーに乗せたら、ページの縮小版を出すか。
     pub overviews: bool,
+    /// 縮小版の列の幅。左端のドラッグで変わる。
+    pub overview_width: f32,
     overview: Overview,
     /// 縮小版の列に出ているページ。
     miniature: Range<usize>,
@@ -394,6 +396,7 @@ impl Viewer {
             peeks: false,
             frames: false,
             overviews: false,
+            overview_width: overview::WIDTH,
             overview: Overview::default(),
             miniature: 0..0,
             peek: None,
@@ -464,6 +467,7 @@ impl Viewer {
             peeks: false,
             frames: false,
             overviews: false,
+            overview_width: overview::WIDTH,
             overview: Overview::default(),
             miniature: 0..0,
             peek: None,
@@ -1648,7 +1652,7 @@ impl Viewer {
     fn track(&self, pane: Rect, scale: f32) -> Option<Track> {
         let content = Vec2::new(self.layout.width as f32, self.layout.total_height() as f32);
         let on = self.overviews && !self.is_inset();
-        on.then(|| Track::new(pane, content / scale))?
+        on.then(|| Track::new(pane, content / scale, self.overview_width))?
     }
 
     /// スクロールバーと縮小版の列での操作を、描く前に反映する。
@@ -1659,12 +1663,19 @@ impl Viewer {
         };
         let id = egui::Id::unique(("overview", self.tab));
         let response = ui.ctx().read_response(id);
-        let own = |check: fn(&egui::Response) -> bool| response.as_ref().is_some_and(check);
+        let edge = ui.ctx().read_response(id.with("edge"));
+        let touched = |own: &Option<egui::Response>| {
+            own.as_ref().is_some_and(egui::Response::contains_pointer)
+        };
+        let down = |own: &Option<egui::Response>| {
+            let down = egui::Response::is_pointer_button_down_on;
+            own.as_ref().is_some_and(down)
+        };
         let pointer = ui.input(|input| Pointer {
             at: input.pointer.latest_pos(),
-            touching: own(egui::Response::contains_pointer),
-            pressed: input.pointer.primary_pressed()
-                && own(egui::Response::is_pointer_button_down_on),
+            touching: touched(&response) || touched(&edge),
+            pressed: input.pointer.primary_pressed() && down(&response),
+            edge: input.pointer.primary_pressed() && down(&edge),
             held: input.pointer.primary_down(),
         });
         let offset = self.offset;
@@ -1681,6 +1692,7 @@ impl Viewer {
                 let y = (y - half).clamp(0.0, self.limit(scale).y);
                 self.go_to(Vec2::new(offset.x, y));
             }
+            Some(Move::Widen(width)) => self.overview_width = width,
             Some(Move::Follow(_)) | None => {}
         }
         if self.overview.is_grabbed() {
@@ -1712,6 +1724,8 @@ impl Viewer {
         if open == 0.0 {
             return 0.0;
         }
+        // 縮小版の上でも、左端は幅を変えるために掴める。
+        let edge = wide.then(|| ui.interact(track.edge(), id.with("edge"), Sense::drag()));
         let shown = track.opened(open);
         let painter = ui.painter().with_clip_rect(shown.intersect(ui.clip_rect()));
         painter.rect_filled(shown, 0.0, BACK);
@@ -1795,6 +1809,11 @@ impl Viewer {
             line,
             egui::StrokeKind::Inside,
         );
+        if self.overview.is_pulled() || edge.is_some_and(|edge| edge.hovered()) {
+            let line = Rect::from_x_y_ranges(shown.min.x..=shown.min.x + 3.0, shown.y_range());
+            painter.rect_filled(line, 0.0, ui.visuals().selection.bg_fill);
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
         shown.width() - track.opened(0.0).width()
     }
 
@@ -4135,6 +4154,30 @@ mod tests {
         assert!(pane.viewer.selection.is_none());
         (0..3).for_each(|_| pane.settle());
         assert!(!pane.viewer.overview.is_wide());
+    }
+
+    #[test]
+    fn 広げた列の左端をドラッグすると幅だけが変わる() {
+        let mut pane = overview();
+        let edge = Pos2::new(700.0, 20.0);
+        pane.point(edge);
+        pane.press(edge, true);
+        pane.point(Pos2::new(640.0, 200.0));
+        assert_eq!(pane.viewer.overview_width, 160.0);
+        // 列から外れても、掴んでいる間は閉じない。
+        pane.point(Pos2::new(300.0, 200.0));
+        (0..3).for_each(|_| pane.settle());
+        assert!(pane.viewer.overview.is_wide());
+        assert_eq!(pane.viewer.overview_width, 200.0);
+        pane.press(Pos2::new(300.0, 200.0), false);
+        (0..3).for_each(|_| pane.settle());
+        assert!(!pane.viewer.overview.is_wide());
+        // 本文は動かず、文字も選ばない。
+        assert_eq!(pane.viewer.offset, Vec2::ZERO);
+        assert!(pane.viewer.selection.is_none());
+        // 閉じている間は、左端だった所を掴めない。
+        pane.drag(Pos2::new(600.0, 200.0), Pos2::new(500.0, 200.0));
+        assert_eq!(pane.viewer.overview_width, 200.0);
     }
 
     #[test]
