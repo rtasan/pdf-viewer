@@ -67,6 +67,8 @@ enum Action {
     /// 同じ区画の、ほかのタブを閉じる。
     CloseOthers(TabId),
     Reopen,
+    /// PDFのフォルダを、サイドバーの一覧で開く。
+    Folder(TabId),
     Drag(TabId),
     /// 参照用のタブを、普通のタブにする。
     Keep,
@@ -161,9 +163,7 @@ impl Workspace {
         // つながらない場所のPDFで画面を止めないように、名前がPDFなら調べない。
         if !is_pdf(&path) && path.is_dir() {
             self.history.set_folder(Some(&path));
-            let mut state = self.history.sidebar();
-            (state.shown, state.page) = (true, Page::Folder);
-            self.history.set_sidebar(state);
+            self.show_folder();
             return;
         }
         let group = self.panes.focused();
@@ -246,6 +246,13 @@ impl Workspace {
                 return;
             }
         }
+    }
+
+    /// サイドバーに「フォルダ」の一覧を出す。
+    fn show_folder(&mut self) {
+        let mut state = self.history.sidebar();
+        (state.shown, state.page) = (true, Page::Folder);
+        self.history.set_sidebar(state);
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -524,6 +531,11 @@ impl Workspace {
                 Action::Close(tab) => self.dismiss(tab),
                 Action::CloseOthers(tab) => self.dismiss_others(tab),
                 Action::Reopen => self.reopen(),
+                Action::Folder(tab) => {
+                    let path = &self.documents[&self.viewers[&tab].doc].path;
+                    self.sidebar.open_folder_of(&mut self.history, path);
+                    self.show_folder();
+                }
                 Action::Drag(tab) => self.dragging = Some(tab),
                 Action::Keep => self.reference = None,
             }
@@ -924,6 +936,9 @@ impl Workspace {
                 }
             });
             ui.separator();
+            if menu::item(ui, "サイドバーでフォルダを開く", "") {
+                actions.push(Action::Folder(tab));
+            }
             menu::file_items(ui, path);
         });
         if self.dragging.is_none() && !response.context_menu_opened() {
@@ -2002,6 +2017,79 @@ mod tests {
         let screen = screen.restart();
         assert_eq!(screen.workspace.history.folder(), root.to_str());
         assert_eq!(screen.workspace.history.sidebar().page, Page::Folder);
+    }
+
+    #[test]
+    fn 今のpdfのフォルダを一覧で開ける() {
+        let root = std::env::temp_dir().join(format!("pdf-viewer-current-{}", std::process::id()));
+        let out = root.join("訳").join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut files: Vec<_> = (0..60)
+            .map(|index| root.join(format!("{index}.pdf")))
+            .collect();
+        files.push(out.join("main.pdf"));
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        let primary = egui::PointerButton::Primary;
+        let wait = |screen: &mut Screen| {
+            (0..20).for_each(|_| screen.frame(Vec::new(), Modifiers::NONE));
+        };
+        let main = files[60].to_str().unwrap().to_owned();
+        let last = files[59].to_str().unwrap().to_owned();
+        let mut screen = Screen::new(&["a.pdf", &main]);
+        let folder = |screen: &Screen| screen.workspace.history.folder().map(str::to_owned);
+        // タブの右クリックから。区切りの下の、最初の項目。
+        let pos = screen.tab("main.pdf");
+        screen.click(pos, egui::PointerButton::Secondary);
+        wait(&mut screen);
+        screen.click(pos + Vec2::new(30.0, 100.0), primary);
+        wait(&mut screen);
+        assert_eq!(folder(&screen).as_deref(), out.to_str());
+        let state = screen.workspace.history.sidebar();
+        assert!(state.shown && state.page == Page::Folder);
+
+        // 「変更」のメニューから。
+        let change = Pos2::new(state.width - 20.0, LIST_TOP + 12.0);
+        let choose = |screen: &mut Screen, item: usize| {
+            screen.click(change, primary);
+            wait(screen);
+            assert!(egui::Popup::is_any_open(&screen.ctx));
+            screen.click(change + Vec2::new(20.0, 28.0 + 24.0 * item as f32), primary);
+            wait(screen);
+            assert!(!egui::Popup::is_any_open(&screen.ctx));
+        };
+        choose(&mut screen, 1);
+        assert_eq!(
+            folder(&screen),
+            out.parent().unwrap().to_str().map(str::to_owned)
+        );
+        choose(&mut screen, 0);
+        assert_eq!(folder(&screen).as_deref(), out.to_str());
+
+        // 長い一覧の一番下にあるPDFも、見える所に出る。
+        screen.workspace.open(Path::new(&last));
+        choose(&mut screen, 0);
+        assert_eq!(folder(&screen).as_deref(), root.to_str());
+        // 裏で探し終わるまで待つ。
+        for _ in 0..100 {
+            screen.frame(Vec::new(), Modifiers::NONE);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let bottom = SCREEN.y - 32.0 - 12.0;
+        screen.click(screen.tab("a.pdf"), primary);
+        screen.click(Pos2::new(60.0, bottom), primary);
+        assert_eq!(screen.names(), ["a.pdf main.pdf *59.pdf"]);
+
+        // PDFを開いていなければ、押しても替わらない。
+        (0..3).for_each(|_| screen.key(Key::W));
+        assert_eq!(screen.names(), [""]);
+        screen.click(change, primary);
+        wait(&mut screen);
+        screen.click(change + Vec2::new(20.0, 28.0), primary);
+        wait(&mut screen);
+        assert_eq!(folder(&screen).as_deref(), root.to_str());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

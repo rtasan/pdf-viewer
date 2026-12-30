@@ -90,6 +90,13 @@ impl Sidebar {
         }
     }
 
+    /// `pdf`の入っているフォルダを、「フォルダ」の一覧で開く。
+    pub fn open_folder_of(&mut self, history: &mut History, pdf: &Path) {
+        if let Some(folder) = pdf.parent() {
+            self.folder.open(history, folder, pdf);
+        }
+    }
+
     /// 表示して、選ばれたものを返す。`open`は、今見ているPDF。
     pub fn show(
         &mut self,
