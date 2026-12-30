@@ -307,6 +307,8 @@ impl Stage {
         };
         let button = if has("right") {
             PointerButton::Secondary
+        } else if has("middle") {
+            PointerButton::Middle
         } else {
             PointerButton::Primary
         };

@@ -699,6 +699,14 @@ impl Workspace {
     }
 
     fn keys(&mut self, ui: &egui::Ui) {
+        // 中ボタンのスクロールをしていれば、`Esc`は先にそれを終える。
+        if self.viewers.values().any(Viewer::is_autoscrolling)
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            for viewer in self.viewers.values_mut() {
+                viewer.stop_autoscroll();
+            }
+        }
         let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, key));
         if pressed(Key::B) {
             self.toggle_sidebar();
@@ -1873,6 +1881,26 @@ mod tests {
         write(&mut screen, "検定");
         press(&mut screen, Key::Enter);
         assert_eq!(screen.names(), ["a.pdf 回帰.pdf *検定.pdf"]);
+    }
+
+    #[test]
+    fn 中ボタンのスクロールは押した区画だけで動きescで終わる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.key(Key::Backslash);
+        screen.load();
+        let active = screen.workspace.active().unwrap();
+        // 右の区画の真ん中。
+        screen.click(Pos2::new(750.0, 200.0), egui::PointerButton::Middle);
+        assert!(screen.workspace.viewers[&active].is_autoscrolling());
+        let count = |screen: &Screen| {
+            let viewers = screen.workspace.viewers.values();
+            viewers.filter(|viewer| viewer.is_autoscrolling()).count()
+        };
+        assert_eq!(count(&screen), 1);
+        screen.press(Key::Escape, Modifiers::NONE);
+        assert_eq!(count(&screen), 0);
+        // `Esc`で終えただけで、タブは閉じない。
+        assert_eq!(screen.workspace.viewers.len(), 2);
     }
 
     #[test]
