@@ -34,35 +34,41 @@ pub struct Scene<'a> {
     pub hold: bool,
 }
 
-pub struct Pager {
+/// 近づけると出て、しばらくすると消える、押せる札。
+pub struct Badge {
     /// 最後に動いた時刻（秒）。
     moved_at: f64,
+    /// 時間がたっても消さずにいるか。
+    held: bool,
+    /// 札に触れているか。
+    touched: bool,
+}
+
+impl Default for Badge {
+    fn default() -> Self {
+        Self {
+            moved_at: f64::NEG_INFINITY,
+            held: false,
+            touched: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Pager {
+    badge: Badge,
     /// 入力欄の文字。欄を出していない間は`None`。
     typed: Option<String>,
     /// 次のフレームで、入力欄を出すか。
     opening: bool,
     /// 入力した番号のページがなかったか。打ち直すまで続く。
     wrong: bool,
-    /// 時間がたっても消さずにいるか。
-    held: bool,
-    /// 番号に触れているか。
-    touched: bool,
     /// 区画の右端から、左へ寄せている長さ。
     shift: f32,
-}
-
-impl Default for Pager {
-    fn default() -> Self {
-        Self {
-            moved_at: f64::NEG_INFINITY,
-            typed: None,
-            opening: false,
-            wrong: false,
-            held: false,
-            touched: false,
-            shift: 0.0,
-        }
-    }
+    /// 番号か入力欄の左端。隣に倍率を並べる。
+    left: f32,
+    /// 隣に出ている倍率の幅。
+    beside: f32,
 }
 
 /// 番号に触れている間は、広がったスクロールバーが戻っても、番号を動かさない。
@@ -73,7 +79,26 @@ fn shifted(shift: f32, wanted: f32, using: bool) -> f32 {
 impl Pager {
     /// 表示の位置が動いた。
     pub fn moved(&mut self, now: f64) {
-        self.moved_at = now;
+        self.badge.moved(now);
+    }
+
+    pub fn is_touched(&self) -> bool {
+        self.badge.touched
+    }
+
+    /// 番号か入力欄の左端。
+    pub fn left(&self) -> f32 {
+        self.left
+    }
+
+    /// 隣に出した倍率の幅を覚え、そこも右下に近いとみなす。
+    pub fn set_beside(&mut self, width: f32) {
+        self.beside = width;
+    }
+
+    #[cfg(test)]
+    pub fn beside(&self) -> f32 {
+        self.beside
     }
 
     pub fn open(&mut self) {
@@ -86,14 +111,18 @@ impl Pager {
     }
 
     /// ポインターが、区画`pane`の右下に近いか。何かをドラッグしている間は、近くないとみなす。
-    pub fn is_near(&self, ui: &egui::Ui, pane: Rect) -> bool {
-        let area = Rect::from_min_max(pane.max - NEAR - Vec2::new(self.shift, 0.0), pane.max);
-        ui.rect_contains_pointer(area) && (self.touched || !ui.input(|own| own.pointer.any_down()))
+    /// `beside`は、隣の倍率を使っているか。
+    pub fn is_near(&self, ui: &egui::Ui, pane: Rect, beside: bool) -> bool {
+        let more = Vec2::new(self.shift + self.beside, 0.0);
+        let area = Rect::from_min_max(pane.max - NEAR - more, pane.max);
+        ui.rect_contains_pointer(area)
+            && (beside || self.badge.touched || !ui.input(|own| own.pointer.any_down()))
     }
 
-    /// 左へ寄せる長さを決める。`hidden`は、広がったスクロールバーに隠れる長さ。
-    pub fn shift(&mut self, hidden: f32) -> f32 {
-        let using = self.touched || self.typed.is_some();
+    /// 左へ寄せる長さを決める。`hidden`は、広がったスクロールバーに隠れる長さ。`beside`は、
+    /// 隣の倍率を使っているか。
+    pub fn shift(&mut self, hidden: f32, beside: bool) -> f32 {
+        let using = beside || self.badge.touched || self.typed.is_some();
         self.shift = shifted(self.shift, hidden, using);
         self.shift
     }
@@ -113,13 +142,19 @@ impl Pager {
             let number = || (pages.start + 1).to_string();
             self.typed = Some(label.cloned().unwrap_or_else(number));
             self.wrong = false;
-            self.touched = false;
+            self.badge.touched = false;
         }
         let corner = ui.max_rect().max - Vec2::splat(MARGIN + SCROLL_BAR);
         let font = FontId::proportional(FONT);
         let Some(typed) = &mut self.typed else {
             let text = caption(&pages, count, labels);
-            self.show_badge(ui, id, corner, text, links, hold);
+            self.left = badge_area(ui.painter(), corner, &text).min.x;
+            let tip = "ページ番号で移る（Ctrl+G）";
+            let (_, response) = self.badge.show(ui, id, corner, text, links, hold, tip);
+            if response.is_some_and(|response| response.clicked()) {
+                self.open();
+                ui.ctx().request_repaint();
+            }
             return None;
         };
 
@@ -130,6 +165,7 @@ impl Pager {
             .layout_no_wrap(text, font.clone(), visuals.text_color());
         let size = Vec2::new(FIELD_WIDTH + text.size().x + 3.0 * MARGIN, HEIGHT);
         let rect = Align2::RIGHT_BOTTOM.anchor_size(corner, size);
+        self.left = rect.min.x;
         // 欄の上でのクリックを、下のページに渡さない。
         ui.interact(rect, id.with("box"), Sense::click_and_drag());
         let border = if self.wrong {
@@ -178,9 +214,21 @@ impl Pager {
         ui.ctx().request_repaint();
         page
     }
+}
 
-    /// 番号を出す。押されたら、次のフレームで入力欄にする。
-    fn show_badge(
+impl Badge {
+    /// 札の示すものが動いた。
+    pub fn moved(&mut self, now: f64) {
+        self.moved_at = now;
+    }
+
+    pub fn is_touched(&self) -> bool {
+        self.touched
+    }
+
+    /// 右下の角が`corner`に来るように出す。出した範囲と、押せるときはその操作を返す。
+    #[expect(clippy::too_many_arguments)]
+    pub fn show(
         &mut self,
         ui: &egui::Ui,
         id: Id,
@@ -188,14 +236,15 @@ impl Pager {
         text: String,
         links: Option<&[Rect]>,
         hold: bool,
-    ) {
+        tip: &str,
+    ) -> (Option<Rect>, Option<egui::Response>) {
         let now = ui.input(|input| input.time);
         let rect = badge_area(ui.painter(), corner, &text);
         let free = links.is_some_and(|links| !links.iter().any(|link| link.intersects(rect)));
         if free && ui.input(|input| input.pointer.delta() != Vec2::ZERO) {
             self.moved(now);
         }
-        // 前のフレームで触れていた番号は、ここでは必ず見えている。
+        // 前のフレームで触れていた札は、ここでは必ず見えている。
         self.touched &= free && ui.rect_contains_pointer(rect);
         let held = hold || self.touched;
         if held || self.held {
@@ -205,9 +254,9 @@ impl Pager {
         let alpha = if held { 1.0 } else { self.alpha(ui) };
         if alpha == 0.0 {
             self.touched = false;
-            return;
+            return (None, None);
         }
-        if free {
+        let response = free.then(|| {
             // ドラッグも受け取らないと、押したときに下のページの文字の選択が始まる。
             let response = ui.interact(rect, id.with("badge"), Sense::click_and_drag());
             let touched = response.contains_pointer();
@@ -215,23 +264,20 @@ impl Pager {
                 self.touched = touched;
                 ui.ctx().request_repaint();
             }
-            if response.clicked() {
-                self.open();
-                ui.ctx().request_repaint();
-            }
             response
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("ページ番号で移る（Ctrl+G）");
-        }
+                .on_hover_text(tip)
+        });
         let fill = if self.touched {
             Color32::from_gray(0x50)
         } else {
             Color32::from_black_alpha(180)
         };
         paint_badge(ui.painter(), corner, text, fill, alpha);
+        (Some(rect), response)
     }
 
-    /// 番号の濃さ。消えるまでの間は、描き直しも頼む。
+    /// 札の濃さ。消えるまでの間は、描き直しも頼む。
     fn alpha(&self, ui: &egui::Ui) -> f32 {
         let left = self.moved_at + SECONDS - ui.input(|input| input.time);
         if left > 0.0 {

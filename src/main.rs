@@ -37,6 +37,7 @@ mod watch;
 mod web;
 mod wheel;
 mod workspace;
+mod zoom;
 
 use std::{
     env,

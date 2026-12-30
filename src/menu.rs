@@ -18,6 +18,12 @@ pub fn item(ui: &mut egui::Ui, text: &str, keys: &str) -> bool {
     ui.add(button).clicked()
 }
 
+/// いくつかから1つを選ぶ項目。`chosen`なら、今の選択として色を付ける。選ばれたら`true`。
+pub fn choice(ui: &mut egui::Ui, text: &str, chosen: bool) -> bool {
+    let text = egui::RichText::new(text).size(FONT);
+    ui.add(egui::Button::new(text).selected(chosen)).clicked()
+}
+
 /// PDFのファイルについての項目。
 pub fn file_items(ui: &mut egui::Ui, path: &Path) {
     if item(ui, "エクスプローラーで表示", "") {
