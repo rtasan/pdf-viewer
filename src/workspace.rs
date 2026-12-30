@@ -21,7 +21,7 @@ use crate::{
     pdfium::{PageSize, Trouble},
     peek::Goal,
     renderer::{Ask, DocId, Event, Job, Renderer},
-    sidebar::{Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
+    sidebar::{self, Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     target::{Area, Spotlight},
     tie::{self, End},
     trail::Trail,
@@ -74,7 +74,7 @@ enum Action {
     Keep,
 }
 
-/// ドラッグ中のタブを落とす場所。
+/// ドラッグ中のものを落とす場所。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     /// タブの帯の、何番目か。
@@ -117,6 +117,14 @@ struct Closed {
     beside: Option<(GroupId, Side)>,
 }
 
+/// ドラッグしているもの。
+#[derive(Clone)]
+enum Dragged {
+    Tab(TabId),
+    /// サイドバーの一覧のPDF。
+    File(PathBuf),
+}
+
 pub struct Workspace {
     renderer: Renderer,
     history: History,
@@ -124,7 +132,7 @@ pub struct Workspace {
     panes: Panes,
     documents: HashMap<DocId, Document>,
     viewers: HashMap<TabId, Viewer>,
-    dragging: Option<TabId>,
+    dragging: Option<Dragged>,
     /// 後に閉じたものほど後ろ。
     closed: Vec<Closed>,
     /// 参照用区画のタブ。次の参照もここに出し、`Esc`で閉じる。
@@ -294,6 +302,9 @@ impl Workspace {
         let chosen = self.sidebar.show(ui, rect, &mut self.history, open);
         match (chosen, active) {
             (Some(Chosen::File(path)), _) => self.open(Path::new(&path)),
+            (Some(Chosen::Carried(path)), _) => {
+                self.dragging = Some(Dragged::File(PathBuf::from(path)));
+            }
             (Some(Chosen::Heading(index, true)), Some(tab)) => {
                 self.refer(tab, Ask::Heading(index));
                 self.tie = None;
@@ -536,7 +547,7 @@ impl Workspace {
                     self.sidebar.open_folder_of(&mut self.history, path);
                     self.show_folder();
                 }
-                Action::Drag(tab) => self.dragging = Some(tab),
+                Action::Drag(tab) => self.dragging = Some(Dragged::Tab(tab)),
                 Action::Keep => self.reference = None,
             }
         }
@@ -1104,7 +1115,7 @@ impl Workspace {
     }
 
     fn drag(&mut self, ui: &egui::Ui, places: &[Place]) {
-        let Some(tab) = self.dragging else {
+        let Some(dragged) = self.dragging.clone() else {
             return;
         };
         let (pointer, down, cancel, copy) = ui.input(|input| {
@@ -1115,15 +1126,27 @@ impl Workspace {
                 input.modifiers.command,
             )
         });
-        if cancel || !self.viewers.contains_key(&tab) {
+        let gone = matches!(dragged, Dragged::Tab(tab) if !self.viewers.contains_key(&tab));
+        if cancel || gone {
             self.dragging = None;
             return;
         }
+        // 一覧のPDFは、いつも新しく開くだけなので、複製はない。
+        let copy = copy && matches!(dragged, Dragged::Tab(_));
         let target = pointer.and_then(|pointer| target(pointer, places));
+        // 空の区画を分割しても、空の区画が残るだけなので、そのまま使う。
+        let target = target.map(|target| match target {
+            Target::Edge(group, _) if self.panes.group(group).tabs.is_empty() => {
+                Target::Center(group)
+            }
+            target => target,
+        });
         if !down {
             self.dragging = None;
-            if let Some(target) = target {
-                self.drop_tab(tab, target, copy);
+            match (dragged, target) {
+                (Dragged::Tab(tab), Some(target)) => self.drop_tab(tab, target, copy),
+                (Dragged::File(path), Some(target)) => self.drop_file(path, target),
+                (_, None) => {}
             }
             ui.ctx().request_repaint();
             return;
@@ -1157,7 +1180,10 @@ impl Workspace {
         }
         if let Some(pointer) = pointer {
             let color = ui.visuals().strong_text_color();
-            let name = self.label(self.viewers[&tab].doc);
+            let name = match dragged {
+                Dragged::Tab(tab) => self.label(self.viewers[&tab].doc),
+                Dragged::File(path) => sidebar::name(&path.to_string_lossy()).to_owned(),
+            };
             let text = painter.layout_no_wrap(name, FontId::proportional(TAB_FONT), color);
             let rect = Rect::from_min_size(pointer + Vec2::new(12.0, 12.0), text.size());
             painter.rect_filled(rect.expand(5.0), 3.0, ui.visuals().panel_fill);
@@ -1168,6 +1194,30 @@ impl Workspace {
         } else {
             CursorIcon::Grabbing
         });
+    }
+
+    /// 一覧のPDFを、落とした所に開く。
+    fn drop_file(&mut self, path: PathBuf, target: Target) {
+        let (group, index) = match target {
+            Target::Center(group) => {
+                self.panes.focus(group);
+                self.open(&path);
+                return;
+            }
+            Target::Bar(group, index) => (group, index),
+            Target::Edge(group, side) => (self.panes.split(group, side), 0),
+        };
+        let doc = self.open_document(path);
+        // 1つの区画に同じPDFを2枚は置かない。
+        if let Some(tab) = self.tab_of(doc, group) {
+            self.drop_tab(tab, target, false);
+            return;
+        }
+        let tab = self.panes.new_id();
+        let place = self.history.place(&self.documents[&doc].path);
+        self.add_viewer(tab, doc, place);
+        self.panes.insert(tab, group, index);
+        self.reveal = Some(tab);
     }
 
     fn drop_tab(&mut self, tab: TabId, target: Target, copy: bool) {
@@ -1903,6 +1953,91 @@ mod tests {
         assert_eq!(screen.workspace.viewers.len(), 2);
     }
 
+    /// `a.pdf`と`b.pdf`を開き、`c.pdf`を履歴の一番上に残した画面。
+    fn listed() -> Screen {
+        let files = ["a.pdf", "b.pdf", "c.pdf"];
+        let mut screen = Screen::new(&files);
+        for file in files {
+            let path = std::path::absolute(file).unwrap();
+            screen.workspace.history.opened(&path);
+        }
+        screen.key(Key::W);
+        screen.key(Key::B);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(screen.names(), ["a.pdf *b.pdf"]);
+        screen
+    }
+
+    /// 履歴の`row`番目のPDFの行。その上には、フォルダの見出しがある。
+    fn row(row: usize) -> Pos2 {
+        Pos2::new(
+            100.0,
+            sidebar::LIST_TOP + sidebar::ROW_HEIGHT * (row as f32 + 1.5),
+        )
+    }
+
+    #[test]
+    fn 一覧のpdfを落とした所に開ける() {
+        let bar = TAB_HEIGHT / 2.0;
+        // 区画は、横が240から1000まで。
+        for (to, names) in [
+            (Pos2::new(620.0, 350.0), vec!["a.pdf b.pdf *c.pdf"]),
+            (Pos2::new(980.0, 350.0), vec!["a.pdf *b.pdf", "*c.pdf"]),
+            (Pos2::new(260.0, 350.0), vec!["*c.pdf", "a.pdf *b.pdf"]),
+            (Pos2::new(245.0, bar), vec!["*c.pdf a.pdf b.pdf"]),
+            // 一覧の上で離したら、何もしない。
+            (Pos2::new(100.0, 400.0), vec!["a.pdf *b.pdf"]),
+        ] {
+            let mut screen = listed();
+            screen.drag(row(0), to, Modifiers::NONE);
+            assert_eq!(screen.names(), names, "{to}");
+            assert!(screen.workspace.dragging.is_none());
+        }
+        // 押しただけなら、今までどおり開く。
+        let mut screen = listed();
+        screen.click(row(0), egui::PointerButton::Primary);
+        assert_eq!(screen.names(), ["a.pdf b.pdf *c.pdf"]);
+    }
+
+    #[test]
+    fn 開いているpdfを一覧から落とすと並べるか今のタブを使う() {
+        let (center, edge) = (Pos2::new(620.0, 350.0), Pos2::new(980.0, 350.0));
+        // 履歴は、`c.pdf`、`b.pdf`、`a.pdf`の順。
+        let mut screen = listed();
+        screen.drag(row(2), center, Modifiers::NONE);
+        assert_eq!(screen.names(), ["*a.pdf b.pdf"]);
+        let mut screen = listed();
+        let end = Pos2::new(900.0, TAB_HEIGHT / 2.0);
+        screen.drag(row(2), end, Modifiers::NONE);
+        assert_eq!(screen.names(), ["b.pdf *a.pdf"]);
+        let mut screen = listed();
+        screen.drag(row(1), edge, Modifiers::NONE);
+        assert_eq!(screen.names(), ["a.pdf *b.pdf", "*b.pdf"]);
+    }
+
+    #[test]
+    fn 何も開いていなければ端に落としても区画を増やさない() {
+        let mut screen = listed();
+        screen.key(Key::W);
+        screen.key(Key::W);
+        screen.drag(row(0), Pos2::new(980.0, 350.0), Modifiers::NONE);
+        assert_eq!(screen.names(), ["*c.pdf"]);
+    }
+
+    #[test]
+    fn 一覧からのドラッグはescで取りやめる() {
+        let mut screen = listed();
+        let primary = egui::PointerButton::Primary;
+        let to = Pos2::new(620.0, 350.0);
+        screen.frame(vec![egui::Event::PointerMoved(row(0))], Modifiers::NONE);
+        screen.button(row(0), primary, true, Modifiers::NONE);
+        screen.frame(vec![egui::Event::PointerMoved(to)], Modifiers::NONE);
+        assert!(screen.workspace.dragging.is_some());
+        screen.press(Key::Escape, Modifiers::NONE);
+        screen.button(to, primary, false, Modifiers::NONE);
+        assert_eq!(screen.names(), ["a.pdf *b.pdf"]);
+    }
+
     #[test]
     fn 左上のボタンでサイドバーを開閉できる() {
         let mut screen = Screen::new(&["a.pdf"]);
@@ -2044,6 +2179,8 @@ mod tests {
         screen.click(row(1), primary);
         screen.click(row(2), primary);
         assert_eq!(screen.names(), ["a.pdf 第1回.pdf *b.pdf"]);
+        screen.drag(row(2), Pos2::new(980.0, 300.0), Modifiers::NONE);
+        assert_eq!(screen.names(), ["a.pdf 第1回.pdf *b.pdf", "*b.pdf"]);
         let screen = screen.restart();
         assert_eq!(screen.workspace.history.folder(), root.to_str());
         assert_eq!(screen.workspace.history.sidebar().page, Page::Folder);
