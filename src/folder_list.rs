@@ -12,8 +12,8 @@ use crate::{
     history::History,
     menu, picker,
     sidebar::{
-        ARROW, FONT, INDENT, PADDING, ROW_HEIGHT, name, show_empty, show_file, show_filter,
-        show_heading, show_note,
+        ARROW, Chosen, FONT, INDENT, PADDING, ROW_HEIGHT, name, picked, show_empty, show_file,
+        show_filter, show_heading, show_note,
     },
 };
 
@@ -119,7 +119,7 @@ impl FolderList {
         }
     }
 
-    /// 出して、選ばれたPDFの場所を返す。`open`は、今見ているPDF。
+    /// 出して、選ばれたPDFを返す。`open`は、今見ているPDF。
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -127,7 +127,7 @@ impl FolderList {
         list: Rect,
         history: &mut History,
         open: Option<&Path>,
-    ) -> Option<String> {
+    ) -> Option<Chosen> {
         let focused = ui.input(|input| input.focused);
         if history.folder().is_none() {
             self.update(history, focused, false);
@@ -199,11 +199,11 @@ impl FolderList {
         history: &mut History,
         open: Option<&Path>,
         entered: bool,
-    ) -> Option<String> {
+    ) -> Option<Chosen> {
         let folder = self.folder.as_ref()?;
         let mut files = self.rows.iter().map(|index| &folder.items[*index]);
         let first = files.find(|item| !item.folder).filter(|_| entered);
-        let mut chosen = first.map(|item| item.path.clone());
+        let mut chosen = first.map(|item| Chosen::File(item.path.clone()));
         // ほかのフォルダに替えたら、一番上から出す。
         let id = ("folder list", &folder.root);
         let mut ui = ui.new_child(UiBuilder::new().id_salt(id).max_rect(list));
@@ -246,9 +246,7 @@ impl FolderList {
                 }
                 let selected = open.is_some_and(|open| open.as_os_str().eq_ignore_ascii_case(path));
                 let response = show_file(ui, left + ARROW, path, false, selected, false);
-                if response.clicked() {
-                    chosen = Some(path.clone());
-                }
+                chosen = picked(&response, path).or(chosen.take());
                 response.context_menu(|ui| menu::file_items(ui, Path::new(path)));
             }
         });

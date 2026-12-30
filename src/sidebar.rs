@@ -61,6 +61,8 @@ pub struct Open<'a> {
 pub enum Chosen {
     /// PDFの場所。
     File(String),
+    /// ドラッグし始めた、PDFの場所。
+    Carried(String),
     /// 目次の見出しの番号と、横の参照用区画に出すか。
     Heading(usize, bool),
 }
@@ -124,8 +126,7 @@ impl Sidebar {
         }
         let open = open.map(|open| open.path);
         if page == Page::Folder {
-            let chosen = self.folder.show(ui, filter, list, history, open);
-            return chosen.map(Chosen::File);
+            return self.folder.show(ui, filter, list, history, open);
         }
         self.folder.hidden();
         let (typed, entered) = show_filter(ui, filter, "sidebar filter", &mut self.filter);
@@ -158,7 +159,7 @@ impl Sidebar {
             Row::Pin(path) | Row::File(path) => Some(path),
             Row::Pins(_) | Row::Folder(..) => None,
         });
-        let mut chosen = first.filter(|_| entered).cloned();
+        let mut chosen = first.filter(|_| entered).cloned().map(Chosen::File);
         let area = ScrollArea::vertical()
             .auto_shrink(false)
             .content_margin(egui::Margin::ZERO);
@@ -196,13 +197,11 @@ impl Sidebar {
                     selected,
                     missing,
                 );
-                if response.clicked() {
-                    chosen = Some(path.clone());
-                }
+                chosen = picked(&response, path).or(chosen.take());
                 response.context_menu(|ui| show_menu(ui, history, path, pinned));
             }
         });
-        chosen.map(Chosen::File)
+        chosen
     }
 }
 
@@ -467,7 +466,16 @@ pub fn show_file(
         let weak = egui::TextFormat::simple(font, visuals.weak_text_color());
         job.append(name(folder), 8.0, weak);
     }
-    let (response, _) = show_row(ui, left, Sense::click(), job);
+    // 指でなぞったときは、一覧のスクロールに任せる。指は、触れる前には位置がない。
+    let touch = ui.input(|input| {
+        input.has_touch_screen() && (input.any_touches() || input.pointer.latest_pos().is_none())
+    });
+    let sense = if touch {
+        Sense::click()
+    } else {
+        Sense::click_and_drag()
+    };
+    let (response, _) = show_row(ui, left, sense, job);
     let fill = if selected {
         Some(visuals.widgets.inactive.bg_fill)
     } else if response.hovered() || response.context_menu_opened() {
@@ -479,7 +487,7 @@ pub fn show_file(
         let shape = egui::Shape::rect_filled(response.rect, 0.0, fill);
         ui.painter().set(background, shape);
     }
-    if !response.context_menu_opened() {
+    if !response.context_menu_opened() && !response.dragged() {
         let note = if missing {
             format!("{path}\n見つかりません")
         } else {
@@ -488,6 +496,17 @@ pub fn show_file(
         show_note(&response, &note);
     }
     response
+}
+
+/// PDFの行への操作で、選ばれたもの。
+pub fn picked(response: &egui::Response, path: &str) -> Option<Chosen> {
+    if response.clicked() {
+        Some(Chosen::File(path.to_owned()))
+    } else if response.drag_started_by(egui::PointerButton::Primary) {
+        Some(Chosen::Carried(path.to_owned()))
+    } else {
+        None
+    }
 }
 
 /// 右クリックのメニュー。
