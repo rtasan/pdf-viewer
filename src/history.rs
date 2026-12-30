@@ -21,6 +21,14 @@ const SAVE_DELAY: Duration = Duration::from_secs(3);
 const RETRIES: usize = 5;
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
+/// ページの大きさの、区画への合わせ方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fit {
+    Width,
+    /// 1ページ全体が入るようにする。
+    Page,
+}
+
 /// 見ていた場所と倍率。画面の大きさが変わっても使えるように、ページを基準にする。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spot {
@@ -29,8 +37,11 @@ pub struct Spot {
     pub top: Anchor,
     /// 区画の左端に見えている場所。ページの左端が0、右端が1。
     pub left: f32,
-    /// ページの幅（ポイント）。`None`なら区画の幅に合わせる。
+    /// ページの幅（ポイント）。`None`なら`fit`のとおりに合わせる。
     pub width: Option<f32>,
+    /// 合わせ方。`None`なら、普通の表示では幅、スライド表示では1枚の全体に合わせる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<Fit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -526,6 +537,7 @@ mod tests {
             },
             left: -0.125,
             width: Some(1234.5),
+            fit: None,
         }
     }
 

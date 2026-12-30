@@ -14,7 +14,7 @@ use eframe::egui::{
 
 use crate::{
     autoscroll::{self, Autoscroll},
-    history::Spot,
+    history::{Fit, Spot},
     layout::{Anchor, Layout, Region, Span, page_height},
     menu,
     origins::{Label, Origin, Origins},
@@ -33,6 +33,7 @@ use crate::{
     unlock::Unlock,
     web,
     wheel::{self, Motion},
+    zoom::{self, Choice, Gauge},
 };
 
 /// 描画が間に合わないときに出す、低解像度版の幅。
@@ -241,8 +242,10 @@ pub struct Viewer {
     offset: Vec2,
     /// 区画の大きさ（ポイント）。
     pane: Vec2,
-    /// ページの幅（ポイント）。`None`なら区画の幅に合わせる。
+    /// ページの幅（ポイント）。`None`なら`fit`のとおりに合わせる。
     page_width: Option<f32>,
+    /// 倍率を決めていないときの合わせ方。`None`なら、普通は幅、スライド表示では1枚の全体。
+    fit: Option<Fit>,
     /// スライド表示か。1枚の全体を区画に入れ、1枚ずつ送る。
     slides: bool,
     /// スライド表示にするかを、本人が決めたもの。`None`なら、ページの形で決める。
@@ -300,6 +303,7 @@ pub struct Viewer {
     /// 最後に検索した言葉。次に欄を出したときに入れておく。
     last_query: String,
     pager: Pager,
+    gauge: Gauge,
     /// 各ページに印刷された番号。先頭から数えた番号と同じなら空。
     pub labels: Vec<String>,
     /// 検索のために、描画スレッドに文章を読んでほしいページ。空なら、前に頼んだ分を取り消す。
@@ -354,6 +358,7 @@ impl Viewer {
             offset: Vec2::ZERO,
             pane: Vec2::ZERO,
             page_width: None,
+            fit: None,
             slides: false,
             slides_choice: None,
             slides_chosen: None,
@@ -388,6 +393,7 @@ impl Viewer {
             search: None,
             last_query: String::new(),
             pager: Pager::default(),
+            gauge: Gauge::default(),
             labels: Vec::new(),
             reads: None,
             reading: None,
@@ -426,6 +432,7 @@ impl Viewer {
             offset: self.offset,
             pane: self.pane,
             page_width: self.page_width,
+            fit: self.fit,
             slides: self.slides,
             slides_choice: self.slides_choice,
             slides_chosen: None,
@@ -460,6 +467,7 @@ impl Viewer {
             search: None,
             last_query: String::new(),
             pager: Pager::default(),
+            gauge: Gauge::default(),
             labels: self.labels.clone(),
             reads: None,
             reading: None,
@@ -487,6 +495,7 @@ impl Viewer {
     /// 前に見ていた場所と倍率で始める。
     pub fn restore(&mut self, place: Spot) {
         self.page_width = place.width;
+        self.fit = place.fit;
         self.restore = Some(place);
         self.place = Some(place);
     }
@@ -546,6 +555,7 @@ impl Viewer {
         let slides = self.slides_choice.unwrap_or_else(deck);
         if std::mem::replace(&mut self.slides, slides) != slides && self.layout.width > 0 {
             self.page_width = None;
+            self.fit = None;
             self.focus = self.pane / 2.0;
             // 幅が同じでも、余白が変わる。
             self.reloaded = true;
@@ -608,6 +618,7 @@ impl Viewer {
     /// 参照用区画として使い始める。幅に合わせ、元のタブの履歴は引き継がない。
     pub fn begin_reference(&mut self) {
         self.page_width = None;
+        self.fit = None;
         self.back.clear();
         self.forward.clear();
     }
@@ -647,6 +658,7 @@ impl Viewer {
             },
             left: shot.region.x.start as f32 / shot.width as f32,
             width: Some(shot.width as f32 / scale),
+            fit: None,
         });
         inset.pages[page].detail = Some(Picture {
             width: shot.width,
@@ -952,7 +964,7 @@ impl Viewer {
         let id = egui::Id::unique(("pager", self.tab));
         let count = self.layout.len();
         // 小窓の中では、番号を見せるだけにする。
-        let near = !self.is_inset() && self.pager.is_near(ui, pane);
+        let near = !self.is_inset() && self.pager.is_near(ui, pane, self.gauge.is_used());
         let links = if near {
             self.links_on(self.layout.visible(view.start..view.end), scale)
         } else {
@@ -963,7 +975,7 @@ impl Viewer {
             count,
             labels: &self.labels,
             links: links.as_deref(),
-            hold: self.overview.is_wide(),
+            hold: self.overview.is_wide() || self.gauge.is_used(),
         };
         if let Some(page) = self.pager.show(ui, id, scene) {
             let top = self.layout.page(page).start as f32 / scale;
@@ -973,6 +985,89 @@ impl Viewer {
                 Vec2::new(self.offset.x, top.min(self.limit(scale).y))
             });
         }
+        if !self.is_inset() {
+            self.show_gauge(ui, links.as_deref(), scale);
+        }
+    }
+
+    /// 倍率を、ページ番号の左に出す。選ばれたら、そのとおりに変える。
+    fn show_gauge(&mut self, ui: &egui::Ui, links: Option<&[Rect]>, scale: f32) {
+        /// ページ番号との間。
+        const GAP: f32 = 6.0;
+        let paper = self.sizes[self.nearest(self.offset.y, scale)].width;
+        let percent = |pixels: f32| zoom::percent(pixels / scale, paper);
+        let state = zoom::State {
+            percent: percent(self.layout.width as f32),
+            fit: self.fitting(),
+            limit: percent(MIN_WIDTH as f32)..=percent(MAX_WIDTH as f32),
+        };
+        let bottom = ui.max_rect().max.y - search::MARGIN - search::SCROLL_BAR;
+        let corner = Pos2::new(self.pager.left() - GAP, bottom);
+        let id = egui::Id::unique(("gauge", self.tab));
+        let hold = self.pager.is_touched();
+        let (chosen, area) = self.gauge.show(ui, id, corner, &state, links, hold);
+        self.pager
+            .set_beside(area.map_or(0.0, |area| area.width() + GAP));
+        if let Some(choice) = chosen {
+            self.choose_zoom(choice, scale);
+            self.zoomed(ui);
+        }
+    }
+
+    /// 今の合わせ方。倍率を決めていれば`None`。
+    fn fitting(&self) -> Option<Fit> {
+        let fit = self.fit.unwrap_or(self.usual_fit());
+        self.page_width.is_none().then_some(fit)
+    }
+
+    /// `Ctrl+0`での合わせ方。
+    fn usual_fit(&self) -> Fit {
+        if self.slides { Fit::Page } else { Fit::Width }
+    }
+
+    /// 選ばれた倍率にする。区画の中央は動かさない。
+    fn choose_zoom(&mut self, choice: Choice, scale: f32) {
+        self.untouched = false;
+        self.focus = self.pane / 2.0;
+        let page = self.nearest(self.offset.y, scale);
+        match choice {
+            Choice::Step(step) => self.zoom_by(ZOOM_STEP.powi(step), scale),
+            Choice::Percent(percent) => {
+                self.page_width = Some(zoom::width(percent, self.sizes[page].width));
+            }
+            Choice::Fit(fit) => {
+                self.page_width = None;
+                self.fit = Some(fit).filter(|fit| *fit != self.usual_fit());
+                if fit == Fit::Page && !self.slides {
+                    // 見ていたページの全体が見えるように、上端をそろえる。
+                    self.restore = Some(Spot {
+                        top: Anchor {
+                            page,
+                            part: 0.0,
+                            gap: 0.0,
+                        },
+                        left: 0.0,
+                        width: None,
+                        fit: self.fit,
+                    });
+                }
+            }
+        }
+    }
+
+    /// 今の倍率に`factor`を掛ける。
+    fn zoom_by(&mut self, factor: f32, scale: f32) {
+        let old = self.page_width.unwrap_or(self.layout.width as f32 / scale);
+        let limit = MIN_WIDTH as f32 / scale..=MAX_WIDTH as f32 / scale;
+        self.page_width = Some((old * factor).clamp(*limit.start(), *limit.end()));
+    }
+
+    /// 倍率を変えたので、しばらく出す。並びを崩さないように、ページ番号も出す。
+    fn zoomed(&mut self, ui: &egui::Ui) {
+        let now = ui.input(|input| input.time);
+        self.gauge.moved(now);
+        self.pager.moved(now);
+        ui.ctx().request_repaint();
     }
 
     /// 離れた位置へ移る。今の場所には、`Alt+←`で戻れる。
@@ -1237,6 +1332,11 @@ impl Viewer {
             if menu::item(ui, "ページ番号で移る", "Ctrl+G") {
                 self.pager.open();
             }
+            ui.separator();
+            if let Some(fit) = zoom::fit_items(ui, self.fitting()) {
+                self.choose_zoom(Choice::Fit(fit), ui.pixels_per_point());
+                self.zoomed(ui);
+            }
         });
     }
 
@@ -1436,6 +1536,7 @@ impl Viewer {
         self.light = None;
         self.peek = None;
         self.pager.hide();
+        self.gauge = Gauge::default();
         self.autoscroll = None;
         self.overview = Overview::default();
         self.coverage = Coverage::default();
@@ -1491,20 +1592,21 @@ impl Viewer {
         }
         if factor != 1.0 {
             self.untouched = false;
-            let old = self.page_width.unwrap_or(self.layout.width as f32 / scale);
-            let limit = MIN_WIDTH as f32 / scale..=MAX_WIDTH as f32 / scale;
-            self.page_width = Some((old * factor).clamp(*limit.start(), *limit.end()));
+            self.zoom_by(factor, scale);
             self.focus = focus;
+            self.zoomed(ui);
         }
         if fit {
+            self.zoomed(ui);
             self.page_width = None;
+            self.fit = None;
             self.focus = self.pane / 2.0;
         }
     }
 
     /// 倍率を決めていないときの、ページの幅（ポイント）。
     fn fit(&self, pane: Vec2) -> f32 {
-        if !self.slides {
+        if self.fit.unwrap_or(self.usual_fit()) == Fit::Width {
             return pane.x;
         }
         let shapes = self.sizes.iter().map(|size| size.width / size.height);
@@ -2066,6 +2168,7 @@ impl Viewer {
             top: self.layout.anchor(offset.y * scale),
             left: (offset.x * scale - left) / self.layout.width as f32,
             width: self.page_width,
+            fit: self.fit,
         });
         let below = offset.y + self.pane.y * (JUMP_PART + 0.05);
         self.reading = Some(self.layout.anchor(below * scale));
@@ -2106,7 +2209,7 @@ impl Viewer {
         self.show_trail(&fields);
         let pane = ui.max_rect();
         let mut rest = pane;
-        rest.max.x -= self.pager.shift(hidden);
+        rest.max.x -= self.pager.shift(hidden, self.gauge.is_used());
         let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("pager").max_rect(rest));
         self.show_pager(&mut corner, pane, view.y, scale);
         self.show_autoscroll(ui, scale);
@@ -2742,6 +2845,7 @@ mod tests {
             top,
             left: 1e30,
             width: Some(-3.0),
+            fit: None,
         });
         viewer.opened(Ok(vec![size; 3].into()));
         settle(&mut viewer);
@@ -4186,6 +4290,90 @@ mod tests {
             let known: Vec<_> = pane.viewer.origins.known(0).map(|own| own.top).collect();
             assert_eq!(known, if on { vec![100.0] } else { vec![] });
         }
+    }
+
+    #[test]
+    fn ページ全体に合わせると区画の大きさに付いてくる() {
+        let mut pane = Pane::new();
+        pane.scroll(Modifiers::NONE, Key::PageDown, 3);
+        let page = pane.viewer.nearest(pane.viewer.offset.y, 1.0);
+        pane.viewer.choose_zoom(Choice::Fit(Fit::Page), 1.0);
+        pane.settle();
+        let height = |pane: &Pane| {
+            let span = pane.viewer.layout.page(page);
+            (span.end - span.start) as f32
+        };
+        let top = |pane: &Pane| pane.viewer.layout.page(page).start as f32;
+        assert!((height(&pane) - 600.0).abs() < 3.0, "{}", height(&pane));
+        assert!((pane.viewer.offset.y - top(&pane)).abs() < 1.0);
+        pane.area.y = 500.0;
+        (0..3).for_each(|_| pane.settle());
+        assert!((height(&pane) - 500.0).abs() < 3.0);
+        assert!((pane.viewer.offset.y - top(&pane)).abs() < 1.0);
+        // 記録から戻しても、合わせ方は変わらない。
+        let place = pane.viewer.place.unwrap();
+        let text = serde_json::to_string(&place).unwrap();
+        let mut other = Pane::new();
+        other.viewer.restore(serde_json::from_str(&text).unwrap());
+        other.settle();
+        assert_eq!(other.viewer.fitting(), Some(Fit::Page));
+        assert!((height(&other) - 600.0).abs() < 3.0);
+        // `Ctrl+0`では、今までどおり幅に合わせる。
+        pane.scroll(Modifiers::COMMAND, Key::Num0, 1);
+        pane.settle();
+        assert_eq!(pane.viewer.fitting(), Some(Fit::Width));
+        assert_eq!(pane.viewer.layout.width, 800);
+    }
+
+    #[test]
+    fn 倍率を選ぶと真ん中を動かさずにその大きさになる() {
+        let mut pane = Pane::new();
+        pane.scroll(Modifiers::NONE, Key::PageDown, 3);
+        let middle = |pane: &Pane| {
+            let y = pane.viewer.offset.y + pane.area.y / 2.0;
+            let anchor = pane.viewer.layout.anchor(y);
+            (anchor.page, anchor.part)
+        };
+        let before = middle(&pane);
+        for (percent, width) in [(150.0, 1190), (50.0, 396), (100.0, 793)] {
+            pane.viewer.choose_zoom(Choice::Percent(percent), 1.0);
+            pane.settle();
+            assert_eq!(pane.viewer.layout.width, width);
+            assert_eq!(pane.viewer.fitting(), None);
+            let after = middle(&pane);
+            assert!(after.0 == before.0 && (after.1 - before.1).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn 倍率は変えたときだけ出て押すと選べる() {
+        let mut pane = Pane::new();
+        (0..10).for_each(|page| pane.viewer.linked(page, Vec::new()));
+        // 見えている間は、隣の番号の近さに、倍率の幅が足される。
+        let seen = |pane: &Pane| pane.viewer.pager.beside() > 0.0;
+        pane.point(Pos2::new(400.0, 300.0));
+        pane.scroll(Modifiers::NONE, Key::PageDown, 1);
+        assert!(!seen(&pane));
+        pane.scroll(Modifiers::COMMAND, Key::Plus, 1);
+        assert!(seen(&pane));
+        (0..6).for_each(|_| pane.settle());
+        assert!(!seen(&pane));
+
+        pane.point(BADGE);
+        pane.settle();
+        assert!(seen(&pane));
+        let at = Pos2::new(pane.viewer.pager.left() - 20.0, BADGE.y);
+        pane.click(at);
+        pane.settle();
+        assert!(egui::Popup::is_any_open(&pane.ctx));
+        // 下のページの文字は選ばない。メニューの一番下は400%。
+        assert!(pane.viewer.selection.is_none());
+        let before = pane.viewer.layout.width;
+        pane.click(at - Vec2::new(10.0, 32.0));
+        pane.settle();
+        assert!(pane.viewer.layout.width > before * 2);
+        assert_eq!(pane.viewer.layout.width, 3173);
+        assert!(!egui::Popup::is_any_open(&pane.ctx));
     }
 
     /// 縮小版の列を出せる設定で、バーに乗せて広げた区画。
