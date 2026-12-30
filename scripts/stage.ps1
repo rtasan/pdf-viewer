@@ -8,7 +8,7 @@
 #   open C:\資料\a.pdf        開く
 #   restore                   記録のフォルダから、前回のタブを戻す
 #   move 300 200              ポインターを動かす
-#   click 300 200 [right|double]
+#   click 300 200 [right|middle|double]
 #   drag 300 200 500 260
 #   wheel 900 600 -3          ホイールの目盛り。下へ動かすなら負
 #   key Left alt              キーの名前はeguiのもの（Enter、Escape、F3、PageDown、Aなど）

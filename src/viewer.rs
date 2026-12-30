@@ -13,6 +13,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    autoscroll::{self, Autoscroll},
     history::Spot,
     layout::{Anchor, Layout, Region, Span, page_height},
     menu,
@@ -24,7 +25,7 @@ use crate::{
     peek::{Goal, Peek, Shot},
     renderer::{Ask, DocId, Job},
     search::{self, CURRENT_COLOR, FOUND_COLOR, Search},
-    slides::{self, Swipe},
+    slides::{self, Rolled, Swipe},
     target::{Area, Destination, Found, Link, Spotlight, Target},
     text::PageText,
     tie::Way,
@@ -287,6 +288,8 @@ pub struct Viewer {
     selection: Option<Selection>,
     /// キーで動いている途中の、残りの動き。
     motion: Motion,
+    /// 中ボタンで始めたスクロール。
+    autoscroll: Option<Autoscroll>,
     /// ボタンを押したまま選んでいる途中か。
     selecting: bool,
     press: Option<Press>,
@@ -377,6 +380,7 @@ impl Viewer {
             texts: HashMap::new(),
             selection: None,
             motion: Motion::default(),
+            autoscroll: None,
             selecting: false,
             press: None,
             copying: None,
@@ -448,6 +452,7 @@ impl Viewer {
             texts: HashMap::new(),
             selection: None,
             motion: Motion::default(),
+            autoscroll: None,
             selecting: false,
             press: None,
             copying: None,
@@ -1431,6 +1436,7 @@ impl Viewer {
         self.light = None;
         self.peek = None;
         self.pager.hide();
+        self.autoscroll = None;
         self.overview = Overview::default();
         self.coverage = Coverage::default();
         self.scroll_to = Some(self.offset);
@@ -1587,6 +1593,71 @@ impl Viewer {
         }
     }
 
+    /// 中ボタンのスクロールを始めるか、続けるか、終える。このフレームで動く量を返す。
+    fn autoscroll(&mut self, ui: &egui::Ui, scale: f32) -> Vec2 {
+        let (pressed, middle, lost) = ui.input(|input| {
+            let lost = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(false));
+            (
+                input.pointer.any_pressed(),
+                input.pointer.button_pressed(PointerButton::Middle),
+                input.events.iter().any(lost),
+            )
+        });
+        let limit = self.limit(scale);
+        let movable = limit.max_elem() >= 1.0 && !self.turning && !self.is_inset();
+        let pointer = ui.input(|input| autoscroll::Pointer {
+            at: input.pointer.latest_pos(),
+            held: input.pointer.middle_down(),
+        });
+        if self.autoscroll.is_some() {
+            let rolled = wheel::take(ui.ctx()) != Rolled::default();
+            if pressed || rolled || lost || !movable {
+                self.autoscroll = None;
+            }
+        } else if middle && movable {
+            let page = ui.ctx().read_response(egui::Id::unique(("page", self.tab)));
+            if page.is_some_and(|page| page.is_pointer_button_down_on()) {
+                self.autoscroll = pointer.at.map(Autoscroll::new);
+                self.motion.stop();
+                // 前に回した分で、すぐに終わらないようにする。
+                wheel::take(ui.ctx());
+            }
+        }
+        let Some(own) = &mut self.autoscroll else {
+            return Vec2::ZERO;
+        };
+        self.peek = None;
+        let Some(speed) = own.step(pointer) else {
+            self.autoscroll = None;
+            return Vec2::ZERO;
+        };
+        let time = ui.input(|input| input.stable_dt).min(0.05);
+        let to = (self.offset + speed * time).clamp(Vec2::ZERO, limit);
+        if to != self.offset {
+            ui.ctx().request_repaint();
+        }
+        to - self.offset
+    }
+
+    /// 中ボタンのスクロールの目印を出し、終わらせるクリックが本文に届かないように覆う。
+    fn show_autoscroll(&self, ui: &egui::Ui, scale: f32) {
+        if let Some(own) = &self.autoscroll {
+            let id = egui::Id::unique(("autoscroll", self.tab));
+            ui.interact(ui.max_rect(), id, Sense::click_and_drag());
+            own.show(ui.painter(), self.limit(scale).x >= 1.0);
+            ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
+        }
+    }
+
+    /// 中ボタンのスクロールを終える。
+    pub fn stop_autoscroll(&mut self) {
+        self.autoscroll = None;
+    }
+
+    pub fn is_autoscrolling(&self) -> bool {
+        self.autoscroll.is_some()
+    }
+
     /// ホイールの動きを、描く前に反映した位置を返す。
     ///
     /// `ScrollArea`に任せると、中身を描いた後に反映するので、見えるのが1フレーム遅れる。
@@ -1595,7 +1666,7 @@ impl Viewer {
         if self.scroll_to.is_some() {
             return None;
         }
-        let mut delta = Vec2::ZERO;
+        let mut delta = self.autoscroll(ui, scale);
         let touched = ui.rect_contains_pointer(ui.max_rect());
         if touched && self.turn_peek(ui, now, scale) {
             // 本文は動かさない。
@@ -1673,7 +1744,7 @@ impl Viewer {
         };
         let pointer = ui.input(|input| Pointer {
             at: input.pointer.latest_pos(),
-            touching: touched(&response) || touched(&edge),
+            touching: self.autoscroll.is_none() && (touched(&response) || touched(&edge)),
             pressed: input.pointer.primary_pressed() && down(&response),
             edge: input.pointer.primary_pressed() && down(&edge),
             held: input.pointer.primary_down(),
@@ -2038,6 +2109,7 @@ impl Viewer {
         rest.max.x -= self.pager.shift(hidden);
         let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("pager").max_rect(rest));
         self.show_pager(&mut corner, pane, view.y, scale);
+        self.show_autoscroll(ui, scale);
         if self.uploads.len() >= MAX_UPLOADS || self.untouched {
             return Wanted::new();
         }
@@ -4125,6 +4197,108 @@ mod tests {
         pane.settle();
         assert!(pane.viewer.overview.is_wide());
         pane
+    }
+
+    impl Pane {
+        fn middle(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Middle,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+
+        /// 中ボタンをクリックし、下へ動き始めた区画。
+        fn autoscrolling() -> Self {
+            let mut pane = Self::new();
+            let start = Pos2::new(400.0, 200.0);
+            pane.point(start);
+            pane.middle(start, true);
+            pane.middle(start, false);
+            pane.settle();
+            // 目印の上では動かない。
+            assert_eq!(pane.viewer.offset, Vec2::ZERO);
+            pane.point(Pos2::new(400.0, 400.0));
+            pane.settle();
+            assert!(pane.viewer.offset.y > 100.0);
+            pane
+        }
+
+        fn is_still(&mut self) -> bool {
+            self.frame(Vec::new());
+            let before = self.viewer.offset;
+            self.settle();
+            self.viewer.offset == before
+        }
+    }
+
+    #[test]
+    fn 中ボタンのクリックで動き続けクリックで終わる() {
+        for button in [PointerButton::Primary, PointerButton::Middle] {
+            let mut pane = Pane::autoscrolling();
+            assert!(!pane.is_still());
+            // 上へ離すと、戻る。
+            pane.point(Pos2::new(400.0, 20.0));
+            let before = pane.viewer.offset.y;
+            pane.settle();
+            assert!(pane.viewer.offset.y < before);
+            let pos = Pos2::new(400.0, 400.0);
+            if button == PointerButton::Middle {
+                pane.middle(pos, true);
+                pane.middle(pos, false);
+            } else {
+                pane.press(pos, true);
+                pane.point(Pos2::new(500.0, 450.0));
+                pane.press(Pos2::new(500.0, 450.0), false);
+            }
+            assert!(pane.is_still());
+            // 終わらせる操作では、文字を選ばない。
+            assert!(pane.viewer.selection.is_none());
+        }
+    }
+
+    #[test]
+    fn 中ボタンを押したまま動かすと離したときに終わる() {
+        let mut pane = Pane::new();
+        let start = Pos2::new(400.0, 200.0);
+        pane.point(start);
+        pane.middle(start, true);
+        let far = Pos2::new(400.0, 400.0);
+        pane.point(far);
+        pane.settle();
+        assert!(pane.viewer.offset.y > 100.0);
+        pane.middle(far, false);
+        assert!(pane.is_still());
+    }
+
+    #[test]
+    fn 中ボタンのスクロールはホイールとフォーカスの移動で終わる() {
+        let mut pane = Pane::autoscrolling();
+        wheel::leave(
+            &pane.ctx,
+            Rolled {
+                notches: -1.0,
+                fine: 0.0,
+            },
+        );
+        assert!(pane.is_still());
+        let mut pane = Pane::autoscrolling();
+        pane.frame(vec![egui::Event::WindowFocused(false)]);
+        assert!(pane.is_still());
+    }
+
+    #[test]
+    fn 端のスクロールバーに触れても中ボタンのスクロールでは広がらない() {
+        let mut pane = Pane::autoscrolling();
+        pane.viewer.overviews = true;
+        pane.point(Pos2::new(795.0, 300.0));
+        pane.settle();
+        assert!(!pane.viewer.overview.is_wide());
+        assert!(!pane.is_still());
     }
 
     #[test]
