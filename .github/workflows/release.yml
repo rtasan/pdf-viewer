@@ -4,9 +4,12 @@ name: release
 on:
   push:
     tags: ['v*']
-  # 配り方を変えるPRでは、作れることと、入れて取り除けることだけを確かめる。
+  # 配り方や部品を変えるPRでは、作れることと、入れて取り除けることだけを確かめる。
   pull_request:
     paths:
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
       - .cargo/**
       - .github/workflows/release.yml
       - licenses/**
@@ -23,8 +26,6 @@ jobs:
   package:
     runs-on: windows-latest
     timeout-minutes: 30
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Rustを用意
@@ -52,11 +53,30 @@ jobs:
             target/package/*.zip
             target/package/*-setup.exe
           if-no-files-found: error
+
+  draft:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: package
       - name: リリースの下書きを作る
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $files = Get-Item target/package/*-setup.exe, target/package/*.zip
-          gh release create $env:GITHUB_REF_NAME @files --verify-tag --draft --generate-notes --title $env:GITHUB_REF_NAME
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          shopt -s nullglob
+          setups=(package/*-setup.exe)
+          zips=(package/*.zip)
+          if [ "${#setups[@]}" -ne 1 ] || [ "${#zips[@]}" -ne 1 ]; then
+            echo "配布ファイルがそろっていない: setup=${#setups[@]} zip=${#zips[@]}" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "${setups[0]}" "${zips[0]}" \
+            --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME"
