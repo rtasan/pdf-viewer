@@ -483,7 +483,7 @@ fn after<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 
 /// 「3」「A.1」「S2」「IV」のような番号で始まるか。
 fn is_numbered(text: &str) -> bool {
-    let text = text.trim_start_matches([' ', '\u{3000}', '.']);
+    let text = text.trim_start_matches([' ', '\u{00A0}', '\u{3000}', '.']);
     let rest = text.trim_start_matches(|c: char| c.is_ascii_uppercase());
     let letters = &text[..text.len() - rest.len()];
     let digit = |text: &str| text.starts_with(char::is_numeric);
@@ -1081,6 +1081,29 @@ mod tests {
             "figures are",
             "Table of Contents",
             "Tabs are",
+        ] {
+            assert_eq!(caption_kind(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn 改行しない空白を挟んだ題名を見分ける() {
+        for text in [
+            "Figure\u{00A0}1: 結果",
+            "Fig.\u{00A0}3",
+            "図\u{00A0}1 見本",
+            "図\u{00A0}３",
+        ] {
+            assert_eq!(caption_kind(text), Some(Caption::Figure), "{text}");
+        }
+        for text in ["Table\u{00A0}4", "Table\u{00A0}IV", "表\u{00A0}1"] {
+            assert_eq!(caption_kind(text), Some(Caption::Table), "{text}");
+        }
+        for text in [
+            "図\u{00A0}に示す",
+            "表\u{00A0}す",
+            "Figure\u{00A0}shows",
+            "Table\u{00A0}of\u{00A0}Contents",
         ] {
             assert_eq!(caption_kind(text), None, "{text}");
         }

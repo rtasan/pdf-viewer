@@ -32,6 +32,14 @@ impl Label {
     }
 }
 
+/// 全角の数字と「．」「－」を半角にそろえる。それ以外はそのまま。
+fn ascii(c: char) -> char {
+    match c {
+        '０'..='９' | '．' | '－' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
 /// 行にある番号の範囲と、式の番号か。
 pub fn labels(line: &[char]) -> impl Iterator<Item = (Range<usize>, bool)> {
     let head = caption(line).or_else(|| entry(line));
@@ -67,13 +75,19 @@ fn caption(line: &[char]) -> Option<Range<usize>> {
     }
     let length = line[at..]
         .iter()
-        .take_while(|c| c.is_ascii_alphanumeric() || ".-".contains(**c))
+        .take_while(|c| {
+            let c = ascii(**c);
+            c.is_ascii_alphanumeric() || ".-".contains(c)
+        })
         .count();
     let number = &line[at..at + length];
-    let tail = number.iter().rev().take_while(|c| ".-".contains(**c));
+    let tail = number
+        .iter()
+        .rev()
+        .take_while(|c| ".-".contains(ascii(**c)));
     let number = &number[..length - tail.count()];
     let roman = !number.is_empty() && number.iter().all(|c| "IVXLC".contains(*c));
-    let numbered = roman || number.iter().any(char::is_ascii_digit);
+    let numbered = roman || number.iter().any(|c| ascii(*c).is_ascii_digit());
     (numbered && number.len() <= LONGEST).then_some(start..at + number.len())
 }
 
@@ -89,8 +103,11 @@ fn equation(line: &[char]) -> Option<Range<usize>> {
     let end = line.iter().rposition(|c| !c.is_whitespace())? + 1;
     let start = line[..end].iter().rposition(|c| "(（".contains(*c))?;
     let inner = line[start + 1..end].split_last()?;
-    let plain = |c: &char| c.is_ascii_alphanumeric() || ".-′'".contains(*c);
-    let numbered = inner.1.iter().all(plain) && inner.1.iter().any(char::is_ascii_digit);
+    let plain = |c: &char| {
+        let c = ascii(*c);
+        c.is_ascii_alphanumeric() || ".-′'".contains(c)
+    };
+    let numbered = inner.1.iter().all(plain) && inner.1.iter().any(|c| ascii(*c).is_ascii_digit());
     let closed = ")）".contains(*inner.0) && end - start <= LONGEST;
     (closed && numbered).then_some(start..end)
 }
@@ -283,6 +300,39 @@ mod tests {
             "[",
             "",
             "本文の中の図2を見る",
+        ] {
+            assert!(read(line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn 全角の数字とかっこと改行しない空白の番号を見分ける() {
+        for (line, range, expected) in [
+            ("図３ 実験の結果", 0..2, "図３"),
+            ("図３の結果", 0..2, "図３"),
+            ("図３．結果", 0..2, "図３"),
+            ("表１．２：条件", 0..4, "表１．２"),
+            ("図１－２ 構成", 0..4, "図１－２"),
+            ("Figure\u{00A0}1: Results", 0..8, "Figure\u{00A0}1"),
+            ("図\u{00A0}１ 見本", 0..3, "図\u{00A0}１"),
+            ("a + b = c （１）", 10..13, "（１）"),
+            ("（４．１）", 0..5, "（４．１）"),
+            ("（１－２）", 0..5, "（１－２）"),
+            ("a = b (１）", 6..9, "(１）"),
+            ("a = b （１)", 6..9, "（１)"),
+        ] {
+            let chars: Vec<_> = line.chars().collect();
+            let found: Vec<_> = labels(&chars).map(|(own, _)| own).collect();
+            assert_eq!(found, std::slice::from_ref(&range), "{line}");
+            assert_eq!(chars[range].iter().collect::<String>(), expected, "{line}");
+        }
+        for line in [
+            "図に示す",
+            "表す",
+            "（２０２４年）",
+            "（図２）",
+            "表Ｓ２：条件",
+            "［１２］ 著者",
         ] {
             assert!(read(line).is_empty(), "{line}");
         }
