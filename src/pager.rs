@@ -335,11 +335,14 @@ fn page(typed: &str, count: usize, labels: &[String]) -> Option<usize> {
     // 全角と半角、大文字と小文字の違いを気にしない。
     let plain = |text: &str| fold(text.chars().map(|c| (0, c))).text;
     let typed = plain(typed);
-    if typed.is_empty() {
+    if typed.is_empty() || count == 0 {
         return None;
     }
-    let printed = labels.iter().position(|label| plain(label) == typed);
-    let counted = || Some(typed.parse::<usize>().ok()?.clamp(1, count.max(1)) - 1);
+    let printed = labels
+        .iter()
+        .take(count)
+        .position(|label| plain(label) == typed);
+    let counted = || Some(typed.parse::<usize>().ok()?.clamp(1, count) - 1);
     printed.or_else(counted)
 }
 
@@ -378,6 +381,21 @@ mod tests {
         assert_eq!(page("99", 6, &labels), Some(5));
         assert_eq!(page("", 6, &labels), None);
         assert_eq!(page("iv", 6, &labels), None);
+    }
+
+    #[test]
+    fn ページが減った後の古いラベルでは範囲外を返さない() {
+        let labels = ["i", "ii", "iii", "1", "2", "A-1"].map(str::to_owned);
+        // 6ページから3ページに減り、まだ古いラベルが残っている。
+        assert_eq!(page("A-1", 3, &labels), None);
+        // なくなったページの数字ラベルは、先頭から数えた番号として扱う。
+        assert_eq!(page("1", 3, &labels), Some(0));
+        assert_eq!(page("2", 3, &labels), Some(1));
+        // 残っているページのラベルと、先頭から数えた番号は今までどおり。
+        assert_eq!(page("ii", 3, &labels), Some(1));
+        assert_eq!(page("99", 3, &labels), Some(2));
+        assert_eq!(page("i", 0, &labels), None);
+        assert_eq!(page("1", 0, &labels), None);
     }
 
     #[test]
