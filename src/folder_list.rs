@@ -96,15 +96,26 @@ impl FolderList {
         }
     }
 
-    /// 記録に合わせて開き直し、要るときだけ調べる。
-    fn update(&mut self, history: &History, focused: bool, typed: bool) {
+    /// 開くフォルダが替わっていたら入れ替え、前の絞り込みを消す。
+    fn sync_folder(&mut self, history: &History) {
         let root = history.folder();
-        if self.folder.as_ref().map(|folder| folder.root.as_str()) != root {
+        let same = match (&self.folder, root) {
+            (Some(folder), Some(root)) => folder.root.eq_ignore_ascii_case(root),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
             self.folder = root.map(Folder::new);
+            self.filter.clear();
             self.rows.clear();
             self.revision = None;
             self.active = false;
         }
+    }
+
+    /// 記録に合わせて開き直し、要るときだけ調べる。
+    fn update(&mut self, history: &History, focused: bool, typed: bool) {
+        self.sync_folder(history);
         let Some(folder) = &mut self.folder else {
             return;
         };
@@ -138,6 +149,7 @@ impl FolderList {
             }
             return None;
         }
+        self.sync_folder(history);
         let (typed, entered) = show_filter(ui, filter, "folder filter", &mut self.filter);
         self.update(history, focused, typed);
         self.to_top = typed;
@@ -474,5 +486,76 @@ mod tests {
         assert_eq!(list("main", &[]), ["論文", "Main.pdf"]);
         // 開いたフォルダ自身の名前では探さない。
         assert!(list("資料", &[]).is_empty());
+    }
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn 別のフォルダに替えると絞り込みが消える() {
+        let mut history = History::default();
+        history.set_folder(Some(Path::new(r"C:\資料A")));
+        let mut list = FolderList::new(Arc::new(|| {}));
+        list.update(&history, false, false);
+        list.filter = "統計".to_owned();
+
+        // 同じフォルダのままなら、絞り込みは残る（大文字小文字の違いも含む）。
+        history.set_folder(Some(Path::new(r"c:\資料a")));
+        list.update(&history, false, false);
+        assert_eq!(list.filter, "統計");
+
+        // 別のフォルダに替えたら、そのフレームの描画時点で絞り込みが消えている。
+        history.set_folder(Some(Path::new(r"C:\資料B")));
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 400.0));
+        let filter = Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 36.0));
+        let body = Rect::from_min_max(Pos2::new(0.0, 36.0), Pos2::new(240.0, 400.0));
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            focused: false,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    list.show(ui, filter, body, &mut history, None);
+                });
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        assert_eq!(list.filter, "");
+        assert!(!texts.iter().any(|text| text == "統計"), "{texts:?}");
+
+        // 一覧から外したときも絞り込みを消す。
+        list.filter = "論文".to_owned();
+        history.set_folder(None);
+        list.update(&history, false, false);
+        assert_eq!(list.filter, "");
+
+        // 「サイドバーでフォルダを開く」で同じフォルダを開いたときは今までどおり消して位置を合わせる。
+        history.set_folder(Some(Path::new(r"C:\資料B")));
+        list.update(&history, false, false);
+        list.filter = "別".to_owned();
+        list.open(
+            &mut history,
+            Path::new(r"C:\資料B"),
+            Path::new(r"C:\資料B\x.pdf"),
+        );
+        assert_eq!(list.filter, "");
+        assert_eq!(list.reveal.as_deref(), Some(r"C:\資料B\x.pdf"));
+        assert!(!list.active);
     }
 }
