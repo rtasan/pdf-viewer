@@ -518,6 +518,7 @@ impl Viewer {
                 self.numbers.clear();
                 self.peek = None;
                 self.texts.clear();
+                self.labels.truncate(self.sizes.len());
                 self.asks.push(Ask::Labels);
                 self.selection = None;
                 self.selecting = false;
@@ -3416,6 +3417,33 @@ mod tests {
         pane.write("4");
         let moved = pane.scroll(Modifiers::NONE, Key::Enter, 1);
         assert_eq!(moved, pane.viewer.layout.page(6).start as f32);
+    }
+
+    #[test]
+    fn ページが減った読み直しの直後に古いラベルを入れても落ちない() {
+        let mut pane = Pane::new();
+        let size = pane.viewer.sizes[0];
+        let labels = ["i", "ii", "iii", "1", "2", "A-1"];
+        pane.viewer.labels = labels.map(str::to_owned).to_vec();
+        // 6ページのラベルが残ったまま、3ページに減った読み直しが起きる。
+        pane.viewer.opened(Ok(vec![size; 3].into()));
+        pane.settle();
+        let go = |pane: &mut Pane, typed: &str| {
+            pane.viewer.open_pager();
+            pane.settle();
+            pane.write(typed);
+            pane.scroll(Modifiers::NONE, Key::Enter, 1)
+        };
+        // なくなったページのラベルでは落ちず、移動せず、欄が残る。
+        assert_eq!(go(&mut pane, "A-1"), 0.0);
+        assert!(pane.ctx.text_edit_focused());
+        // 残っているページのラベルで移れる。
+        let moved = go(&mut pane, "ii");
+        assert_eq!(moved, pane.viewer.layout.page(1).start as f32);
+        assert!(!pane.ctx.text_edit_focused());
+        // なくなったページの数字ラベルと先頭からの番号は、先頭から数えて移れる。
+        assert_eq!(go(&mut pane, "1"), 0.0);
+        assert_eq!(go(&mut pane, "99"), pane.viewer.layout.page(2).start as f32);
     }
 
     /// 右下のページ番号の上の点。
