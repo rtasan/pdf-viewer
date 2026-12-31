@@ -1,0 +1,2 @@
+# 新しい作業フォルダ（worktree）を作るときに、OrcaやClaude Codeがコピーするもの。Gitに入れていないので、書かないと入らない。
+.deps/pdfium/
