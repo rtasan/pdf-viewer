@@ -17,7 +17,7 @@ use crate::{layout::Anchor, panes::Saved};
 const FILE: &str = "history.json";
 /// 変わってから保存するまでの時間。スクロール中に書き続けないようにまとめる。
 const SAVE_DELAY: Duration = Duration::from_secs(3);
-/// ウイルス対策ソフトなどが一時的に開いていて、置き換えられないときに試す回数と間隔。
+/// ウイルス対策ソフトなどが一時的に開いていて、読み書きできないときに試し直す回数と間隔。
 const RETRIES: usize = 5;
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -178,9 +178,14 @@ impl History {
     /// 読めない記録は別名で残し、空の状態で始める。
     pub fn load(folder: &Path) -> Self {
         let file = folder.join(FILE);
-        let record = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Record::default()),
+        let bytes = retry(|| match fs::read(&file) {
+            // 初めての起動では、待たずに始める。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        });
+        let record = match bytes {
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).ok(),
+            Ok(None) => Some(Record::default()),
             Err(_) => None,
         };
         let Some(record) = record else {
@@ -480,13 +485,18 @@ fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes)?;
     output.sync_all()?;
     drop(output);
-    let mut result = fs::rename(&new, file);
+    retry(|| fs::rename(&new, file))
+}
+
+/// 失敗したら、少し待って試し直す。
+fn retry<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut result = run();
     for _ in 0..RETRIES {
         if result.is_ok() {
             break;
         }
         thread::sleep(RETRY_INTERVAL);
-        result = fs::rename(&new, file);
+        result = run();
     }
     result
 }
@@ -498,6 +508,8 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
 
     /// テストごとの空のフォルダ。終わったら消す。
@@ -577,6 +589,59 @@ mod tests {
         let kept = fs::read_to_string(folder.0.join(&files[0])).unwrap();
         assert_eq!(kept, "{\"files\": [{\"pa");
         assert_eq!(History::load(&folder.0).record.files.len(), 1);
+    }
+
+    /// 1件だけ記録したフォルダと、ほかのソフトの代わりに記録を占有するハンドル。
+    fn occupied(test: &str) -> (Folder, fs::File) {
+        let folder = Folder::new(test);
+        let mut history = History::load(&folder.0);
+        history.opened(Path::new("a.pdf"));
+        history.finish();
+        let mut options = fs::OpenOptions::new();
+        let holder = options.read(true).share_mode(0);
+        let holder = holder.open(folder.0.join(FILE)).unwrap();
+        (folder, holder)
+    }
+
+    #[test]
+    fn 記録が一時的に占有されていても読める() {
+        let (folder, holder) = occupied("busy");
+        let release = thread::spawn(move || {
+            thread::sleep(RETRY_INTERVAL * 2);
+            drop(holder);
+        });
+        let history = History::load(&folder.0);
+        release.join().unwrap();
+        assert_eq!(history.files().collect::<Vec<_>>(), ["a.pdf"]);
+        assert_eq!(folder.files(), [FILE]);
+    }
+
+    #[test]
+    fn 記録が占有され続けたら元の記録に触らず空で始める() {
+        let (folder, holder) = occupied("held");
+        let began = Instant::now();
+        let mut history = History::load(&folder.0);
+        let took = began.elapsed();
+        // 待つのは約0.25秒。混んだPCでも失敗しないように、余裕を持たせる。
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(history.files().count(), 0);
+        history.opened(Path::new("b.pdf"));
+        history.finish();
+        drop(holder);
+        assert_eq!(folder.files(), [FILE]);
+        let history = History::load(&folder.0);
+        assert_eq!(history.files().collect::<Vec<_>>(), ["a.pdf"]);
+    }
+
+    #[test]
+    fn 記録がなければ待たずに空で始める() {
+        let folder = Folder::new("none");
+        let began = Instant::now();
+        let history = History::load(&folder.0);
+        let took = began.elapsed();
+        assert!(took < RETRY_INTERVAL * RETRIES as u32, "{took:?}");
+        assert_eq!(history.files().count(), 0);
+        assert!(history.store.is_some());
     }
 
     #[test]
