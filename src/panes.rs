@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use eframe::egui::{Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub type TabId = u64;
 pub type GroupId = u64;
@@ -98,6 +99,157 @@ enum SavedNode<T> {
         children: Vec<SavedNode<T>>,
         shares: Vec<f32>,
     },
+}
+
+impl<T> Saved<T> {
+    /// JSONの値から並びを読む。読めないタブや区画だけを捨て、何か捨てたら`true`も返す。
+    pub fn from_value(
+        value: &Value,
+        mut tab: impl FnMut(&Value, &mut bool) -> Option<T>,
+    ) -> (Option<Self>, bool) {
+        let mut dropped = false;
+        let Some(map) = value.as_object() else {
+            return (None, true);
+        };
+        let Some(root) = map
+            .get("root")
+            .and_then(|node| SavedNode::from_value(node, &mut tab, &mut dropped))
+        else {
+            return (None, true);
+        };
+        let recent = read_recent(map.get("recent"), &mut dropped);
+        (Some(Self { root, recent }), dropped)
+    }
+
+    /// 書き出す前に、有限でない比率やタブの中の不正な値を直す。
+    pub fn sanitize(&mut self, mut tab: impl FnMut(&mut T)) {
+        self.root.sanitize(&mut tab);
+    }
+}
+
+impl<T> SavedNode<T> {
+    fn from_value(
+        value: &Value,
+        tab: &mut impl FnMut(&Value, &mut bool) -> Option<T>,
+        dropped: &mut bool,
+    ) -> Option<Self> {
+        let map = value.as_object()?;
+        if map.len() != 1 {
+            return None;
+        }
+        if let Some(group) = map.get("group") {
+            let group = group.as_object()?;
+            let raw_tabs = group.get("tabs")?.as_array()?;
+            let mut tabs = Vec::with_capacity(raw_tabs.len());
+            let mut indices = Vec::with_capacity(raw_tabs.len());
+            for item in raw_tabs {
+                if let Some(parsed) = tab(item, dropped) {
+                    indices.push(Some(tabs.len()));
+                    tabs.push(parsed);
+                } else {
+                    *dropped = true;
+                    indices.push(None);
+                }
+            }
+            let raw_recent = read_recent(group.get("recent"), dropped);
+            let recent = if tabs.len() == raw_tabs.len() {
+                raw_recent
+            } else {
+                raw_recent
+                    .into_iter()
+                    .filter_map(|old| indices.get(old).copied().flatten())
+                    .collect()
+            };
+            return Some(Self::Group { tabs, recent });
+        }
+        if let Some(split) = map.get("split") {
+            let split = split.as_object()?;
+            let stacked = split.get("stacked")?.as_bool()?;
+            let raw_children = split.get("children")?.as_array()?;
+            let raw_shares = match split.get("shares").and_then(Value::as_array) {
+                Some(values) => {
+                    let parsed: Option<Vec<f32>> = values
+                        .iter()
+                        .map(|value| {
+                            let number = value.as_f64()? as f32;
+                            number.is_finite().then_some(number)
+                        })
+                        .collect();
+                    match parsed {
+                        Some(shares) => shares,
+                        None => {
+                            *dropped = true;
+                            Vec::new()
+                        }
+                    }
+                }
+                None => {
+                    *dropped = true;
+                    Vec::new()
+                }
+            };
+            let keep_shares = raw_shares.len() == raw_children.len();
+            let mut children = Vec::with_capacity(raw_children.len());
+            let mut shares = Vec::new();
+            for (index, item) in raw_children.iter().enumerate() {
+                if let Some(child) = Self::from_value(item, tab, dropped) {
+                    children.push(child);
+                    if keep_shares {
+                        shares.push(raw_shares[index]);
+                    }
+                } else {
+                    *dropped = true;
+                }
+            }
+            if !raw_children.is_empty() && children.is_empty() {
+                return None;
+            }
+            if !keep_shares {
+                shares = raw_shares;
+            }
+            return Some(Self::Split {
+                stacked,
+                children,
+                shares,
+            });
+        }
+        None
+    }
+
+    fn sanitize(&mut self, tab: &mut impl FnMut(&mut T)) {
+        match self {
+            Self::Group { tabs, .. } => tabs.iter_mut().for_each(tab),
+            Self::Split {
+                children, shares, ..
+            } => {
+                children.iter_mut().for_each(|child| child.sanitize(tab));
+                if !shares.iter().all(|share| share.is_finite()) {
+                    let count = children.len();
+                    *shares = if count == 0 {
+                        Vec::new()
+                    } else {
+                        vec![1.0 / count as f32; count]
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn read_recent(value: Option<&Value>, dropped: &mut bool) -> Vec<usize> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        *dropped = true;
+        return Vec::new();
+    };
+    let mut recent = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(index) = item.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            recent.push(index);
+        } else {
+            *dropped = true;
+        }
+    }
+    recent
 }
 
 /// 区画の境目。
@@ -817,5 +969,65 @@ mod tests {
         assert_eq!(side(600.0, 490.0), Some(Side::Down));
         // 角は左右を優先する。
         assert_eq!(side(300.0, 10.0), Some(Side::Left));
+    }
+
+    #[test]
+    fn 知らない区画や有限でない比率を直して読める() {
+        // splitの子に知らない区画が混ざっていても、残りの区画と比率の釣り合いを残す。
+        let value: Value = serde_json::from_str(
+            r#"{
+                "root": {
+                    "split": {
+                        "stacked": false,
+                        "children": [
+                            {"group": {"tabs": [1], "recent": [0]}},
+                            {"future": {"tabs": [2]}},
+                            {"group": {"tabs": [3], "recent": [0]}}
+                        ],
+                        "shares": [0.2, 0.5, 0.3]
+                    }
+                },
+                "recent": [0, 1]
+            }"#,
+        )
+        .unwrap();
+        let (saved, dropped) = Saved::from_value(&value, |v, _| v.as_u64());
+        assert!(dropped);
+        let (panes, tabs) = Panes::restore(saved.expect("残りの区画が読める"));
+        let old: HashMap<_, _> = tabs.into_iter().collect();
+        let rects: Vec<_> = places(&panes)
+            .into_iter()
+            .map(|(tab, rect)| (old[&tab], rect))
+            .collect();
+        assert_eq!(
+            rects,
+            [(1, [0.0, 0.0, 40.0, 100.0]), (3, [40.0, 0.0, 100.0, 100.0])]
+        );
+
+        // sanitizeで非有限のsharesが均等な有限値に直り、JSONにnullを出さない。
+        let mut saved = Saved {
+            root: SavedNode::Split {
+                stacked: false,
+                children: vec![
+                    SavedNode::Group {
+                        tabs: vec![1u64],
+                        recent: vec![0],
+                    },
+                    SavedNode::Group {
+                        tabs: vec![2u64],
+                        recent: vec![0],
+                    },
+                ],
+                shares: vec![f32::NAN, f32::INFINITY],
+            },
+            recent: vec![0, 1],
+        };
+        saved.sanitize(|_| {});
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains("null"), "{json}");
+        let (reloaded, dropped) =
+            Saved::from_value(&serde_json::from_str(&json).unwrap(), |v, _| v.as_u64());
+        assert!(!dropped);
+        assert_eq!(reloaded, Some(saved));
     }
 }
