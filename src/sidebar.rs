@@ -75,6 +75,8 @@ pub struct Sidebar {
     revision: Option<u64>,
     presence: Presence,
     focused: bool,
+    /// ほかの表示の間にアプリへ戻ったので、履歴を出したときに存在を調べ直す。
+    recheck: bool,
     folder: FolderList,
 }
 
@@ -88,6 +90,7 @@ impl Sidebar {
             revision: None,
             presence: Presence::new(move || notify()),
             focused: false,
+            recheck: false,
             folder: FolderList::new(on_folder),
         }
     }
@@ -119,6 +122,13 @@ impl Sidebar {
         let top = rect.min.y + LIST_TOP;
         let filter = Rect::from_x_y_ranges(rect.x_range(), split..=top);
         let list = Rect::from_x_y_ranges(rect.x_range(), top..=setting);
+        // ほかのアプリで消したり戻したりした後に、調べ直す。
+        let focused = ui.input(|input| input.focused);
+        if focused && !self.focused {
+            self.recheck = true;
+        }
+        self.focused = focused;
+
         let page = history.sidebar().page;
         if page == Page::Outline {
             self.folder.hidden();
@@ -136,18 +146,17 @@ impl Sidebar {
             self.rows = rows(history, &self.filter);
             self.revision = Some(history.revision());
         }
-        // ほかのアプリで消したり戻したりした後に、調べ直す。
-        let focused = ui.input(|input| input.focused);
-        if changed || (focused && !self.focused) {
+        if changed || self.recheck {
             history.files().for_each(|path| self.presence.check(path));
+            self.recheck = false;
         }
-        self.focused = focused;
 
+        let searching = !self.filter.trim().is_empty();
         if self.rows.is_empty() {
-            let text = if self.filter.is_empty() {
-                "開いたPDFがここに並びます"
-            } else {
+            let text = if searching {
                 "当てはまるPDFはありません"
+            } else {
+                "開いたPDFがここに並びます"
             };
             show_empty(ui, list, text);
             return None;
@@ -168,7 +177,10 @@ impl Sidebar {
                 let row = &self.rows[index];
                 let path = match row {
                     Row::Pins(collapsed) => {
-                        if show_heading(ui, PADDING, "ピン留め", None, *collapsed).clicked() {
+                        // 絞り込みの間はいつも広げて出すので、たたまない。
+                        if show_heading(ui, PADDING, "ピン留め", None, *collapsed).clicked()
+                            && !searching
+                        {
                             history.toggle_collapsed(PINS);
                         }
                         continue;
@@ -179,7 +191,7 @@ impl Sidebar {
                         let response = show_heading(ui, PADDING, name(path), note, *collapsed);
                         show_note(&response, path);
                         // 絞り込みの間はいつも広げて出すので、たたまない。
-                        if response.clicked() && self.filter.is_empty() {
+                        if response.clicked() && !searching {
                             history.toggle_collapsed(path);
                         }
                         continue;
@@ -314,7 +326,7 @@ fn rows(history: &History, filter: &str) -> Vec<Row> {
         folders[index].1.push(file);
     }
     // 絞り込みで見つかったものは、たたんだフォルダの中でも出す。
-    let collapsed = |folder| filter.is_empty() && history.is_collapsed(folder);
+    let collapsed = |folder| words.is_empty() && history.is_collapsed(folder);
     let pins = pinned.into_iter().filter(|file| matches(file, &words));
     let mut rows: Vec<_> = pins.map(|file| Row::Pin(file.to_owned())).collect();
     if !rows.is_empty() {
@@ -691,5 +703,182 @@ mod tests {
         assert_eq!(find(" 講義 "), ["Report.pdf", "第3回 回帰分析.pdf"]);
         // 画面に出ていない上のフォルダでは探さない。
         assert!(find("利用者").is_empty());
+    }
+
+    struct Stage {
+        ctx: egui::Context,
+        sidebar: Sidebar,
+        history: History,
+        time: f64,
+    }
+
+    impl Stage {
+        fn new(history: History, notify: impl Fn() + Send + Sync + 'static) -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                sidebar: Sidebar::new(notify),
+                history,
+                time: 0.0,
+            }
+        }
+
+        fn frame(&mut self, focused: bool, events: Vec<egui::Event>) -> Vec<String> {
+            self.time += 0.1;
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 400.0));
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(self.time),
+                focused,
+                events,
+                ..Default::default()
+            };
+            let (sidebar, history) = (&mut self.sidebar, &mut self.history);
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        sidebar.show(ui, rect, history, None);
+                    });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        }
+
+        fn click_row(&mut self, row: usize) {
+            let pos = Pos2::new(80.0, LIST_TOP + ROW_HEIGHT * (row as f32 + 0.5));
+            let button = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            self.frame(true, vec![egui::Event::PointerMoved(pos)]);
+            self.frame(true, button(true));
+            self.frame(true, button(false));
+            self.frame(true, Vec::new());
+        }
+    }
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn 空白だけの絞り込みは絞り込んでいないときと同じ() {
+        let mut history = record(&FILES, &[r"D:\3.pdf"]);
+        history.toggle_collapsed(r"c:\B");
+        history.toggle_collapsed(PINS);
+        assert_eq!(describe(&history, " "), describe(&history, ""));
+        assert_eq!(describe(&history, "　\t "), describe(&history, ""));
+
+        let mut stage = Stage::new(record(&FILES, &[r"D:\3.pdf"]), || {});
+        stage.sidebar.filter = " 　".to_owned();
+        stage.frame(true, Vec::new());
+        // 0: [ピン留め], 1: *D:\3.pdf, 2: [C:\b]
+        stage.click_row(2);
+        assert!(stage.history.is_collapsed(r"C:\b"));
+        stage.click_row(0);
+        assert!(stage.history.is_collapsed(PINS));
+
+        let mut empty = Stage::new(History::default(), || {});
+        empty.sidebar.filter = " ".to_owned();
+        let texts = empty.frame(true, Vec::new());
+        assert!(
+            texts.iter().any(|text| text == "開いたPDFがここに並びます"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn 絞り込み中はピン留めの開閉が変わらない() {
+        for initially_collapsed in [false, true] {
+            let mut history = record(&FILES, &[r"D:\3.pdf"]);
+            if initially_collapsed {
+                history.toggle_collapsed(PINS);
+            }
+            let mut stage = Stage::new(history, || {});
+            stage.sidebar.filter = "3".to_owned();
+            stage.frame(true, Vec::new());
+            // 0: [ピン留め], 1: *D:\3.pdf
+            stage.click_row(0);
+            assert_eq!(stage.history.is_collapsed(PINS), initially_collapsed);
+        }
+    }
+
+    #[test]
+    fn ほかの表示の間にアプリへ戻っても履歴に切り替えると存在を調べ直す() {
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+
+        for (index, other) in [Page::Folder, Page::Outline].into_iter().enumerate() {
+            let name = format!("pdf-viewer-sidebar-{}-{index}.pdf", std::process::id());
+            let file = TempFile(std::env::temp_dir().join(name));
+            std::fs::write(&file.0, "").unwrap();
+            let path = file.0.to_str().unwrap();
+
+            let mut history = History::default();
+            history.opened(&file.0);
+            let (tx, rx) = mpsc::channel();
+            let mut stage = Stage::new(history, move || {
+                _ = tx.send(());
+            });
+
+            stage.frame(true, Vec::new());
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+            stage.frame(true, Vec::new());
+            assert!(!stage.sidebar.presence.is_missing(path));
+            while rx.try_recv().is_ok() {}
+
+            let mut state = stage.history.sidebar();
+            state.page = other;
+            stage.history.set_sidebar(state);
+            stage.frame(true, Vec::new());
+            // ほかの表示のまま別アプリへ移り、ファイルを消してから戻る。
+            stage.frame(false, Vec::new());
+            std::fs::remove_file(&file.0).unwrap();
+            stage.frame(true, Vec::new());
+
+            state.page = Page::History;
+            stage.history.set_sidebar(state);
+            stage.frame(true, Vec::new());
+            let start = Instant::now();
+            while !stage.sidebar.presence.is_missing(path)
+                && start.elapsed() < Duration::from_secs(1)
+            {
+                _ = rx.recv_timeout(Duration::from_millis(50));
+                stage.frame(true, Vec::new());
+            }
+            assert!(
+                stage.sidebar.presence.is_missing(path),
+                "{other:?}から戻った後に調べ直していない"
+            );
+        }
     }
 }
