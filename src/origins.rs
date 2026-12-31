@@ -307,23 +307,23 @@ mod tests {
 
     #[test]
     fn 全角の数字とかっこと改行しない空白の番号を見分ける() {
-        for (line, range, expected) in [
-            ("図３ 実験の結果", 0..2, "図３"),
-            ("図３の結果", 0..2, "図３"),
-            ("図３．結果", 0..2, "図３"),
-            ("表１．２：条件", 0..4, "表１．２"),
-            ("図１－２ 構成", 0..4, "図１－２"),
-            ("Figure\u{00A0}1: Results", 0..8, "Figure\u{00A0}1"),
-            ("図\u{00A0}１ 見本", 0..3, "図\u{00A0}１"),
-            ("a + b = c （１）", 10..13, "（１）"),
-            ("（４．１）", 0..5, "（４．１）"),
-            ("（１－２）", 0..5, "（１－２）"),
-            ("a = b (１）", 6..9, "(１）"),
-            ("a = b （１)", 6..9, "（１)"),
+        for (line, range, equation, expected) in [
+            ("図３ 実験の結果", 0..2, false, "図３"),
+            ("図３の結果", 0..2, false, "図３"),
+            ("図３．結果", 0..2, false, "図３"),
+            ("表１．２：条件", 0..4, false, "表１．２"),
+            ("図１－２ 構成", 0..4, false, "図１－２"),
+            ("Figure\u{00A0}1: Results", 0..8, false, "Figure\u{00A0}1"),
+            ("図\u{00A0}１ 見本", 0..3, false, "図\u{00A0}１"),
+            ("a + b = c （１）", 10..13, true, "（１）"),
+            ("（４．１）", 0..5, true, "（４．１）"),
+            ("（１－２）", 0..5, true, "（１－２）"),
+            ("a = b (１）", 6..9, true, "(１）"),
+            ("a = b （１)", 6..9, true, "（１)"),
         ] {
             let chars: Vec<_> = line.chars().collect();
-            let found: Vec<_> = labels(&chars).map(|(own, _)| own).collect();
-            assert_eq!(found, std::slice::from_ref(&range), "{line}");
+            let found: Vec<_> = labels(&chars).collect();
+            assert_eq!(found, [(range.clone(), equation)], "{line}");
             assert_eq!(chars[range].iter().collect::<String>(), expected, "{line}");
         }
         for line in [

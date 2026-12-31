@@ -483,7 +483,7 @@ fn after<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 
 /// 「3」「A.1」「S2」「IV」のような番号で始まるか。
 fn is_numbered(text: &str) -> bool {
-    let text = text.trim_start_matches([' ', '\u{00A0}', '\u{3000}', '.']);
+    let text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '.');
     let rest = text.trim_start_matches(|c: char| c.is_ascii_uppercase());
     let letters = &text[..text.len() - rest.len()];
     let digit = |text: &str| text.starts_with(char::is_numeric);
@@ -707,7 +707,14 @@ fn equation(line: Area, lines: &[Area], read: impl Fn(Area) -> String) -> Option
     let is_number = |line: &Area| {
         is_short(*line) && {
             let text = read(*line);
-            text.trim().starts_with('(') && text.trim().ends_with(')')
+            let text = text.trim();
+            let ascii = text.starts_with('(') && text.ends_with(')');
+            let wide = text.starts_with(['(', '（'])
+                && text.ends_with([')', '）'])
+                && text
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c));
+            ascii || wide
         }
     };
     let nearest = |gap: &dyn Fn(Area) -> f32| {
@@ -1406,6 +1413,78 @@ mod tests {
         assert_eq!(estimate(Some(526.0), 95.0, &texts, &[], read), whole);
         // 式を指していたら、番号も含める。
         assert_eq!(estimate(Some(380.0), 93.0, &texts, &[], read), whole);
+    }
+
+    #[test]
+    fn 全角かっこで囲まれた式番号も式とまとめて範囲にする() {
+        let formula = area(200.0, 95.0, 330.0, 118.0);
+        let number = area(490.0, 101.0, 520.0, 111.0);
+        let texts = [
+            area(72.0, 70.0, 520.0, 80.0),
+            formula,
+            number,
+            area(72.0, 130.0, 520.0, 140.0),
+        ];
+        let whole = Some(formula.union(number));
+        for label in ["（１）", "（４．１）", "（1）", "(１）", "（１)"] {
+            let read = only(number, label);
+            // 式を指していたら、右端の全角かっこ式番号も含める。
+            assert_eq!(
+                estimate(Some(200.0), 93.0, &texts, &[], &read),
+                whole,
+                "{label}"
+            );
+            // 式番号を指していたら、式も含める。
+            assert_eq!(
+                estimate(Some(489.0), 95.0, &texts, &[], &read),
+                whole,
+                "{label}"
+            );
+        }
+        // 何行もある式でも、右端の全角かっこ式番号と全部の行を含める。
+        let read = |area: Area| {
+            if area.left == 490.0 {
+                "（１）"
+            } else {
+                "a = b"
+            }
+            .to_owned()
+        };
+        let multi = between(&[
+            area(200.0, 108.0, 330.0, 118.0),
+            area(215.0, 123.0, 340.0, 133.0),
+            area(200.0, 138.0, 350.0, 148.0),
+            area(490.0, 138.0, 520.0, 148.0),
+            area(203.0, 153.0, 320.0, 163.0),
+        ]);
+        let found = estimate(Some(200.0), 104.0, &multi, &[], read);
+        assert_eq!(found, Some(area(200.0, 108.0, 520.0, 163.0)));
+    }
+
+    #[test]
+    fn 数字を含まない全角かっこの注記は式番号とみなさない() {
+        let line = area(200.0, 100.0, 350.0, 110.0);
+        // `is_short`を通る幅（高さ10に対して幅30）にして、文字の判定を確かめる。
+        let note = area(490.0, 100.0, 520.0, 110.0);
+        let texts = [
+            area(72.0, 70.0, 520.0, 80.0),
+            line,
+            note,
+            area(72.0, 130.0, 520.0, 140.0),
+        ];
+        for label in ["（注）", "（つづく）", "（あ）", "（）"] {
+            let read = only(note, label);
+            assert_eq!(
+                estimate(Some(200.0), 98.0, &texts, &[], &read),
+                Some(line),
+                "{label}"
+            );
+            assert_eq!(
+                estimate(Some(490.0), 98.0, &texts, &[], &read),
+                Some(note),
+                "{label}"
+            );
+        }
     }
 
     #[test]
