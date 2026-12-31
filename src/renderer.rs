@@ -494,10 +494,11 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
             let height = page_height(size, shot.width);
             let raster = document.render(page, shot.width, height, shot.region);
             let size = [shot.region.x.len(), shot.region.y.len()];
+            let image = peek_image(&raster, size)?;
             Some(Event::Peeked {
                 tab,
                 goal,
-                image: ColorImage::from_rgba_premultiplied(size, &raster.rgba),
+                image,
                 shot,
             })
         }
@@ -531,6 +532,14 @@ fn draw(document: &Document, job: Job) -> Vec<ColorImage> {
     };
     let region = job.region.unwrap_or(whole);
     cut(&document.render(job.page, job.width, height, region))
+}
+
+fn peek_image(raster: &Raster, size: [usize; 2]) -> Option<ColorImage> {
+    let expected = size[0].checked_mul(size[1]).and_then(|n| n.checked_mul(4));
+    if raster.width == 0 || size[0] == 0 || size[1] == 0 || expected != Some(raster.rgba.len()) {
+        return None;
+    }
+    Some(ColorImage::from_rgba_premultiplied(size, &raster.rgba))
 }
 
 fn cut(raster: &Raster) -> Vec<ColorImage> {
@@ -571,6 +580,31 @@ mod tests {
             rgba: Vec::new(),
         };
         assert!(cut(&empty).is_empty());
+    }
+
+    #[test]
+    fn 小窓用の空ラスタや大きさ違いで落ちない() {
+        let empty = Raster {
+            width: 0,
+            rgba: Vec::new(),
+        };
+        assert!(peek_image(&empty, [10, 10]).is_none());
+        let short = Raster {
+            width: 10,
+            rgba: vec![0xFF; 8],
+        };
+        assert!(peek_image(&short, [10, 10]).is_none());
+        let overflow = Raster {
+            width: 1,
+            rgba: vec![0xFF; 4],
+        };
+        assert!(peek_image(&overflow, [usize::MAX, 2]).is_none());
+        let ok = Raster {
+            width: 2,
+            rgba: vec![0xFF; 2 * 3 * 4],
+        };
+        let image = peek_image(&ok, [2, 3]).unwrap();
+        assert_eq!(image.resolution(), [2, 3]);
     }
 
     #[test]

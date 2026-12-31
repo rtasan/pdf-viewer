@@ -159,7 +159,9 @@ impl Layout {
 
     /// 縦の範囲`view`に少しでも入るページ。
     pub fn visible(&self, view: Range<usize>) -> Range<usize> {
-        let start = self.pages.partition_point(|(top, h)| top + h <= view.start);
+        let start = self
+            .pages
+            .partition_point(|(top, h)| top.saturating_add(*h) <= view.start);
         let end = self.pages.partition_point(|(top, _)| *top < view.end);
         start..end.max(start)
     }
@@ -170,14 +172,16 @@ impl Layout {
         // 端数の分は、はみ出しても丸ごと見えているとみなす。
         let whole = |page: &usize| {
             let own = self.page(*page);
-            view.start <= own.start + 1 && own.end <= view.end + 1
+            view.start <= own.start.saturating_add(1) && own.end <= view.end.saturating_add(1)
         };
         if let Some(first) = visible.clone().find(whole) {
             return first..visible.rev().find(whole).unwrap_or(first) + 1;
         }
         let seen = |page: &usize| {
             let own = self.page(*page);
-            own.end.min(view.end) - own.start.max(view.start)
+            own.end
+                .min(view.end)
+                .saturating_sub(own.start.max(view.start))
         };
         let page = visible.clone().max_by_key(seen);
         page.map_or(visible, |page| page..page + 1)
@@ -350,5 +354,14 @@ mod tests {
         };
         assert!(page_height(absurd, 1) <= 100_000);
         assert!(page_height(absurd, 16_000) < i32::MAX as usize);
+    }
+
+    #[test]
+    fn 範囲の端が大きくてもvisibleとmainで落ちない() {
+        let mut layout = layout();
+        layout.pages.push((usize::MAX - 5, 10));
+        let view = (usize::MAX - 10)..usize::MAX;
+        assert_eq!(layout.visible(view.clone()), 3..4);
+        assert_eq!(layout.main(view), 3..4);
     }
 }
