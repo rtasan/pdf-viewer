@@ -111,13 +111,28 @@ impl<T> Saved<T> {
         let Some(map) = value.as_object() else {
             return (None, true);
         };
-        let Some(root) = map
-            .get("root")
-            .and_then(|node| SavedNode::from_value(node, &mut tab, &mut dropped))
-        else {
+        let mut group_indices = Vec::new();
+        let mut kept_groups = 0;
+        let Some(root) = map.get("root").and_then(|node| {
+            SavedNode::from_value(
+                node,
+                &mut tab,
+                &mut group_indices,
+                &mut kept_groups,
+                &mut dropped,
+            )
+        }) else {
             return (None, true);
         };
-        let recent = read_recent(map.get("recent"), &mut dropped);
+        let raw_recent = read_recent(map.get("recent"), &mut dropped);
+        let recent = if group_indices.iter().any(Option::is_none) {
+            raw_recent
+                .into_iter()
+                .filter_map(|old| group_indices.get(old).copied().flatten())
+                .collect()
+        } else {
+            raw_recent
+        };
         (Some(Self { root, recent }), dropped)
     }
 
@@ -131,15 +146,23 @@ impl<T> SavedNode<T> {
     fn from_value(
         value: &Value,
         tab: &mut impl FnMut(&Value, &mut bool) -> Option<T>,
+        group_indices: &mut Vec<Option<usize>>,
+        kept_groups: &mut usize,
         dropped: &mut bool,
     ) -> Option<Self> {
-        let map = value.as_object()?;
-        if map.len() != 1 {
+        let Some(map) = value.as_object().filter(|map| map.len() == 1) else {
+            group_indices.push(None);
             return None;
-        }
+        };
         if let Some(group) = map.get("group") {
-            let group = group.as_object()?;
-            let raw_tabs = group.get("tabs")?.as_array()?;
+            let Some(group) = group.as_object() else {
+                group_indices.push(None);
+                return None;
+            };
+            let Some(raw_tabs) = group.get("tabs").and_then(Value::as_array) else {
+                group_indices.push(None);
+                return None;
+            };
             let mut tabs = Vec::with_capacity(raw_tabs.len());
             let mut indices = Vec::with_capacity(raw_tabs.len());
             for item in raw_tabs {
@@ -160,12 +183,23 @@ impl<T> SavedNode<T> {
                     .filter_map(|old| indices.get(old).copied().flatten())
                     .collect()
             };
+            group_indices.push(Some(*kept_groups));
+            *kept_groups += 1;
             return Some(Self::Group { tabs, recent });
         }
         if let Some(split) = map.get("split") {
-            let split = split.as_object()?;
-            let stacked = split.get("stacked")?.as_bool()?;
-            let raw_children = split.get("children")?.as_array()?;
+            let Some(split) = split.as_object() else {
+                group_indices.push(None);
+                return None;
+            };
+            let Some(stacked) = split.get("stacked").and_then(Value::as_bool) else {
+                group_indices.push(None);
+                return None;
+            };
+            let Some(raw_children) = split.get("children").and_then(Value::as_array) else {
+                group_indices.push(None);
+                return None;
+            };
             let raw_shares = match split.get("shares").and_then(Value::as_array) {
                 Some(values) => {
                     let parsed: Option<Vec<f32>> = values
@@ -189,10 +223,15 @@ impl<T> SavedNode<T> {
                 }
             };
             let keep_shares = raw_shares.len() == raw_children.len();
+            if !keep_shares {
+                *dropped = true;
+            }
             let mut children = Vec::with_capacity(raw_children.len());
             let mut shares = Vec::new();
             for (index, item) in raw_children.iter().enumerate() {
-                if let Some(child) = Self::from_value(item, tab, dropped) {
+                if let Some(child) =
+                    Self::from_value(item, tab, group_indices, kept_groups, dropped)
+                {
                     children.push(child);
                     if keep_shares {
                         shares.push(raw_shares[index]);
@@ -204,15 +243,13 @@ impl<T> SavedNode<T> {
             if !raw_children.is_empty() && children.is_empty() {
                 return None;
             }
-            if !keep_shares {
-                shares = raw_shares;
-            }
             return Some(Self::Split {
                 stacked,
                 children,
                 shares,
             });
         }
+        group_indices.push(None);
         None
     }
 
@@ -1029,5 +1066,126 @@ mod tests {
             Saved::from_value(&serde_json::from_str(&json).unwrap(), |v, _| v.as_u64());
         assert!(!dropped);
         assert_eq!(reloaded, Some(saved));
+    }
+
+    #[test]
+    fn 壊れた区画を捨てても使っていた区画の順番がずれない() {
+        // 真ん中の区画が落ちても、後ろの区画（元index=2）のフォーカスを保つ。
+        let value: Value = serde_json::from_str(
+            r#"{
+                "root": {
+                    "split": {
+                        "stacked": false,
+                        "children": [
+                            {"group": {"tabs": [1], "recent": [0]}},
+                            {"future": {"tabs": [2]}},
+                            {"group": {"tabs": [3], "recent": [0]}}
+                        ],
+                        "shares": [0.2, 0.5, 0.3]
+                    }
+                },
+                "recent": [2, 0]
+            }"#,
+        )
+        .unwrap();
+        let (saved, dropped) = Saved::from_value(&value, |v, _| v.as_u64());
+        assert!(dropped);
+        let (panes, tabs) = Panes::restore(saved.expect("残りの区画が読める"));
+        let old: HashMap<_, _> = tabs.into_iter().collect();
+        let active = panes.group(panes.focused()).active().unwrap();
+        assert_eq!(old[&active], 3);
+
+        // 先頭の区画が落ちても、元index=1（タブ2）をフォーカスし、次が元index=2（タブ3）になる。
+        let value: Value = serde_json::from_str(
+            r#"{
+                "root": {
+                    "split": {
+                        "stacked": false,
+                        "children": [
+                            {"group": {"tabs": "bad", "recent": [0]}},
+                            {"group": {"tabs": [2], "recent": [0]}},
+                            {"group": {"tabs": [3], "recent": [0]}}
+                        ],
+                        "shares": [0.2, 0.4, 0.4]
+                    }
+                },
+                "recent": [1, 2, 0]
+            }"#,
+        )
+        .unwrap();
+        let (saved, dropped) = Saved::from_value(&value, |v, _| v.as_u64());
+        assert!(dropped);
+        let (panes, tabs) = Panes::restore(saved.expect("残りの区画が読める"));
+        let old: HashMap<_, _> = tabs.into_iter().collect();
+        let shown: Vec<_> = panes.shown().map(|id| old[&id]).collect();
+        assert_eq!(shown, [2, 3]);
+
+        // 入れ子splitの子がすべて壊れて丸ごと落ちた場合も、後ろの区画のフォーカスを保つ。
+        let value: Value = serde_json::from_str(
+            r#"{
+                "root": {
+                    "split": {
+                        "stacked": false,
+                        "children": [
+                            {
+                                "split": {
+                                    "stacked": true,
+                                    "children": [
+                                        {"group": {"tabs": "bad", "recent": []}},
+                                        {"future": {}}
+                                    ],
+                                    "shares": [0.5, 0.5]
+                                }
+                            },
+                            {"group": {"tabs": [4], "recent": [0]}},
+                            {"group": {"tabs": [5], "recent": [0]}}
+                        ],
+                        "shares": [0.2, 0.4, 0.4]
+                    }
+                },
+                "recent": [3, 2]
+            }"#,
+        )
+        .unwrap();
+        let (saved, dropped) = Saved::from_value(&value, |v, _| v.as_u64());
+        assert!(dropped);
+        let (panes, tabs) = Panes::restore(saved.expect("残りの区画が読める"));
+        let old: HashMap<_, _> = tabs.into_iter().collect();
+        let shown: Vec<_> = panes.shown().map(|id| old[&id]).collect();
+        assert_eq!(shown, [5, 4]);
+    }
+
+    #[test]
+    fn 数の合わない比率は区画を捨てた後に流用せず均等にする() {
+        // 元の3区画に対して比率が2つしかない状態で1区画が落ちても、90:10を誤適用しない。
+        let value: Value = serde_json::from_str(
+            r#"{
+                "root": {
+                    "split": {
+                        "stacked": false,
+                        "children": [
+                            {"group": {"tabs": [1], "recent": [0]}},
+                            {"future": {}},
+                            {"group": {"tabs": [3], "recent": [0]}}
+                        ],
+                        "shares": [0.9, 0.1]
+                    }
+                },
+                "recent": [0, 2]
+            }"#,
+        )
+        .unwrap();
+        let (saved, dropped) = Saved::from_value(&value, |v, _| v.as_u64());
+        assert!(dropped);
+        let (panes, tabs) = Panes::restore(saved.expect("残りの区画が読める"));
+        let old: HashMap<_, _> = tabs.into_iter().collect();
+        let rects: Vec<_> = places(&panes)
+            .into_iter()
+            .map(|(tab, rect)| (old[&tab], rect))
+            .collect();
+        assert_eq!(
+            rects,
+            [(1, [0.0, 0.0, 50.0, 100.0]), (3, [50.0, 0.0, 100.0, 100.0])]
+        );
     }
 }

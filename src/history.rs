@@ -30,6 +30,16 @@ pub enum Fit {
     Page,
 }
 
+impl Fit {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Width" => Some(Self::Width),
+            "Page" => Some(Self::Page),
+            _ => None,
+        }
+    }
+}
+
 /// 見ていた場所と倍率。画面の大きさが変わっても使えるように、ページを基準にする。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spot {
@@ -65,10 +75,8 @@ struct Entry {
     opened: u64,
     place: Option<Spot>,
     /// ピン留めした順の番号。`None`ならピン留めしていない。
-    #[serde(default)]
     pinned: Option<u32>,
     /// スライド表示にするか。`None`なら、ページの形で決める。
-    #[serde(default)]
     slides: Option<bool>,
 }
 
@@ -119,6 +127,17 @@ pub enum Page {
     History,
     Folder,
     Outline,
+}
+
+impl Page {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "History" => Some(Self::History),
+            "Folder" => Some(Self::Folder),
+            "Outline" => Some(Self::Outline),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -281,11 +300,9 @@ fn read_f32(map: &Map<String, Value>, key: &str, default: f32, dropped: &mut boo
 }
 
 fn page_from_value(value: &Value, dropped: &mut bool) -> Page {
-    match value.as_str() {
-        Some("History") => Page::History,
-        Some("Folder") => Page::Folder,
-        Some("Outline") => Page::Outline,
-        _ => {
+    match value.as_str().and_then(Page::from_name) {
+        Some(page) => page,
+        None => {
             *dropped = true;
             Page::default()
         }
@@ -345,12 +362,13 @@ fn spot_from_value(value: &Value, dropped: &mut bool) -> Option<Spot> {
     };
     let fit = match map.get("fit") {
         None | Some(Value::Null) => None,
-        Some(Value::String(name)) if name == "Width" => Some(Fit::Width),
-        Some(Value::String(name)) if name == "Page" => Some(Fit::Page),
-        Some(_) => {
-            *dropped = true;
-            None
-        }
+        Some(value) => match value.as_str().and_then(Fit::from_name) {
+            Some(fit) => Some(fit),
+            None => {
+                *dropped = true;
+                None
+            }
+        },
     };
     Some(Spot {
         top: Anchor { page, part, gap },
@@ -399,21 +417,15 @@ fn deserialize_fit<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Fit>, D::Error> {
     let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(Value::String(name)) if name == "Width" => Some(Fit::Width),
-        Some(Value::String(name)) if name == "Page" => Some(Fit::Page),
-        _ => None,
-    })
+    Ok(value
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(Fit::from_name))
 }
 
 fn deserialize_page<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Page, D::Error> {
     let value = Value::deserialize(deserializer)?;
-    Ok(match value {
-        Value::String(name) if name == "History" => Page::History,
-        Value::String(name) if name == "Folder" => Page::Folder,
-        Value::String(name) if name == "Outline" => Page::Outline,
-        _ => Page::default(),
-    })
+    Ok(value.as_str().and_then(Page::from_name).unwrap_or_default())
 }
 
 /// 保存先。書き込みで画面を止めないように、別スレッドで書く。
@@ -822,6 +834,7 @@ fn keep_copy(folder: &Path, bytes: &[u8]) -> bool {
         {
             Ok(mut file) => {
                 let ok = file.write_all(bytes).and_then(|()| file.sync_all()).is_ok();
+                drop(file);
                 if !ok {
                     _ = fs::remove_file(&path);
                 }
@@ -838,6 +851,7 @@ fn has_same_copy(folder: &Path, bytes: &[u8]) -> bool {
     let Ok(entries) = fs::read_dir(folder) else {
         return false;
     };
+    let expected = bytes.len() as u64;
     entries.flatten().any(|entry| {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -845,6 +859,7 @@ fn has_same_copy(folder: &Path, bytes: &[u8]) -> bool {
         };
         name.starts_with("history-broken-")
             && name.ends_with(".json")
+            && entry.metadata().is_ok_and(|meta| meta.len() == expected)
             && fs::read(entry.path()).is_ok_and(|other| other == bytes)
     })
 }
