@@ -619,10 +619,41 @@ impl Text<'_> {
         self.letters().into_iter().map(glyph).collect()
     }
 
-    /// 見えている文字と、その枠。
+    /// 見えている文字と、その枠。左右は字の形に合わせ、全角かっこなど端の字も拾う。
     fn boxes(&self) -> Vec<(char, Rect)> {
-        let letters = self.letters().into_iter().filter(|letter| !letter.hidden);
-        letters.map(|letter| (letter.char, letter.rect)).collect()
+        let code = |index| unsafe { (self.api.get_char)(self.handle, index) };
+        let codes: Vec<_> = (0..self.count()).map(code).collect();
+        let mut hidden = false;
+        let mut found = Vec::new();
+        for (index, char) in characters(&codes) {
+            let index = index as c_int;
+            let mut loose = RectF::default();
+            let [mut l, mut t, mut r, mut b] = [0.0; 4];
+            unsafe {
+                (self.api.char_box)(self.handle, index, &mut loose);
+                (self.api.ink_box)(self.handle, index, &mut l, &mut r, &mut b, &mut t);
+            }
+            let loose = [loose.left, loose.top, loose.right, loose.bottom].map(f64::from);
+            let generated = self.is_generated(index);
+            if !generated {
+                hidden = self.is_hidden(index, loose);
+            }
+            if !hidden {
+                found.push((char, read_box(loose, [l, t, r, b], generated)));
+            }
+        }
+        found
+    }
+}
+
+/// 文字を読む判定に使う枠。字の形があれば左右だけそれに合わせ、全角かっこなど端の字も拾う。
+fn read_box(loose: Rect, ink: Rect, generated: bool) -> Rect {
+    const EMPTY: f64 = 0.01;
+    let [l, t, r, b] = ink;
+    if !generated && r - l >= EMPTY && t - b >= EMPTY {
+        [l, loose[1], r, loose[3]]
+    } else {
+        loose
     }
 }
 
@@ -1157,6 +1188,48 @@ mod tests {
         assert_eq!(read(&boxes, [0.0, 107.0, 40.0, 100.0]), "Fig.");
         assert_eq!(read(&boxes, [30.0, 101.0, 40.0, 100.0]), ".");
         assert_eq!(read(&boxes, [0.0, 95.0, 20.0, 86.0]), "本文");
+    }
+
+    #[test]
+    fn 端に寄った全角かっこも四角形の中から読める() {
+        // 全角の「（」「）」は、文字枠の半分に余白があり、字の形（ink）は内側に寄る。
+        let glyphs = [
+            ('（', [0.0, 12.0, 10.0, 0.0], [6.0, 11.0, 9.0, 1.0], false),
+            (
+                '１',
+                [10.0, 12.0, 20.0, 0.0],
+                [12.0, 11.0, 18.0, 1.0],
+                false,
+            ),
+            (
+                '）',
+                [20.0, 12.0, 30.0, 0.0],
+                [21.0, 11.0, 24.0, 1.0],
+                false,
+            ),
+        ];
+        let rect = [6.0, 11.0, 24.0, 1.0];
+        let boxes: Vec<_> = glyphs
+            .into_iter()
+            .map(|(c, loose, ink, generated)| (c, read_box(loose, ink, generated)))
+            .collect();
+        assert_eq!(read(&boxes, rect), "（１）");
+        // 字の形がない空白は、文字枠のまま保つ。
+        let space = [
+            ('図', [0.0, 12.0, 10.0, 0.0], [1.0, 11.0, 9.0, 1.0], false),
+            (' ', [10.0, 12.0, 15.0, 0.0], [0.0, 0.0, 0.0, 0.0], true),
+            (
+                '３',
+                [15.0, 12.0, 25.0, 0.0],
+                [17.0, 11.0, 23.0, 1.0],
+                false,
+            ),
+        ];
+        let boxes: Vec<_> = space
+            .into_iter()
+            .map(|(c, loose, ink, generated)| (c, read_box(loose, ink, generated)))
+            .collect();
+        assert_eq!(read(&boxes, [1.0, 11.0, 23.0, 1.0]), "図 ３");
     }
 
     #[test]
