@@ -15,7 +15,7 @@ use eframe::egui::{
 use crate::{
     autoscroll::{self, Autoscroll},
     history::{Fit, Spot},
-    layout::{Anchor, Layout, Region, Span, page_height},
+    layout::{Anchor, Layout, Region, Span, aspect_ratio, page_height},
     menu,
     origins::{Label, Origin, Origins},
     overview::{self, Move, Overview, Pointer, Track},
@@ -602,9 +602,11 @@ impl Viewer {
         let Some(page) = self.pages.get_mut(index).filter(|_| self.shown) else {
             return;
         };
-        if picture.width == PREVIEW_WIDTH {
+        let size = self.sizes[index];
+        if picture.width == preview_width(size) {
             page.preview = Some(picture.clone());
-        } else if picture.width == full_width(self.sizes[index], self.layout.width) {
+        }
+        if picture.width == full_width(size, self.layout.width) {
             page.full = Some(picture.clone());
         }
     }
@@ -2250,8 +2252,12 @@ impl Viewer {
                     page.detail = Some(picture);
                 } else {
                     self.finished.push((upload.job.page, picture.clone()));
-                    if upload.job.width == PREVIEW_WIDTH {
-                        page.preview = Some(picture);
+                    let size = self.sizes[upload.job.page];
+                    if upload.job.width == preview_width(size) {
+                        page.preview = Some(picture.clone());
+                        if upload.job.width == full_width(size, self.layout.width) {
+                            page.full = Some(picture);
+                        }
                     } else {
                         page.full = Some(picture);
                     }
@@ -2388,7 +2394,13 @@ impl Viewer {
     /// 見えているページの前後何ページまで、本来の解像度で用意するか。
     fn full_ahead(&self, visible: &Range<usize>) -> usize {
         let page = visible.start.min(self.layout.len() - 1);
-        if self.layout.page(page).len() * self.layout.width > LARGE_PAGE_PIXELS {
+        if self
+            .layout
+            .page(page)
+            .len()
+            .saturating_mul(self.layout.width)
+            > LARGE_PAGE_PIXELS
+        {
             1
         } else {
             FULL_AHEAD
@@ -2432,7 +2444,7 @@ impl Viewer {
                 let page_state = &self.pages[page];
                 let pictures = page_state.preview.iter().chain(&page_state.full);
                 let missing = pictures.filter(|picture| !picture.stale).count() == 0;
-                missing.then(|| self.job(page, PREVIEW_WIDTH, None))
+                missing.then(|| self.job(page, preview_width(self.sizes[page]), None))
             })
         };
         let fulls = |pages: Vec<usize>| {
@@ -2469,9 +2481,10 @@ impl Viewer {
         let pages = nearby(visible, self.layout.len(), PREVIEW_AHEAD, self.backward);
         let pages = visible.clone().chain(pages);
         pages.filter_map(|page| {
+            let width = preview_width(self.sizes[page]);
             let preview = self.pages[page].preview.as_ref();
-            let missing = !preview.is_some_and(|own| own.is_fresh(PREVIEW_WIDTH));
-            (missing && self.miniature.contains(&page)).then(|| self.job(page, PREVIEW_WIDTH, None))
+            let missing = !preview.is_some_and(|own| own.is_fresh(width));
+            (missing && self.miniature.contains(&page)).then(|| self.job(page, width, None))
         })
     }
 
@@ -2522,12 +2535,12 @@ impl Viewer {
                     && job.width == self.layout.width
                     && region.contains(self.shown(job.page, view));
             }
-            if job.width != PREVIEW_WIDTH
-                && job.width != full_width(self.sizes[job.page], self.layout.width)
-            {
+            let size = self.sizes[job.page];
+            let preview = preview_width(size);
+            if job.width != preview && job.width != full_width(size, self.layout.width) {
                 return false;
             }
-            let distance = if upload.job.width == PREVIEW_WIDTH {
+            let distance = if job.width == preview {
                 PREVIEW_AHEAD
             } else {
                 0
@@ -2541,11 +2554,17 @@ impl Viewer {
 
 /// ページ全体を1枚で持つときの幅。大きすぎるページは`MAX_PAGE_PIXELS`に収まるように縮める。
 fn full_width(size: PageSize, width: usize) -> usize {
-    if width * page_height(size, width) <= MAX_PAGE_PIXELS {
+    let width = width.max(1);
+    if width.saturating_mul(page_height(size, width)) <= MAX_PAGE_PIXELS {
         return width;
     }
-    let limit = (MAX_PAGE_PIXELS as f32 * size.width / size.height).sqrt();
-    (limit as usize).clamp(MIN_WIDTH, width)
+    let limit = (MAX_PAGE_PIXELS as f64 / aspect_ratio(size)).sqrt().floor() as usize;
+    limit.clamp(1, width)
+}
+
+/// 低解像度版の幅。極端な縦横比のページでも`MAX_PAGE_PIXELS`に収める。
+fn preview_width(size: PageSize) -> usize {
+    full_width(size, PREVIEW_WIDTH)
 }
 
 /// 区画より狭いページを中央に置くための、左の余白（物理ピクセル）。
@@ -2590,6 +2609,101 @@ mod tests {
         let width = full_width(a4, MAX_WIDTH);
         let pixels = width * page_height(a4, width);
         assert!((MAX_PAGE_PIXELS * 9 / 10..=MAX_PAGE_PIXELS * 101 / 100).contains(&pixels));
+    }
+
+    #[test]
+    fn 極端な縦横比でも1枚の大きさは上限に収まり低解像度版も同じ() {
+        let tall = PageSize {
+            width: 3.0,
+            height: 14_400.0,
+        };
+        for requested in [800, MAX_WIDTH] {
+            let width = full_width(tall, requested);
+            let pixels = width.saturating_mul(page_height(tall, width));
+            assert!(
+                (MAX_PAGE_PIXELS * 9 / 10..=MAX_PAGE_PIXELS * 101 / 100).contains(&pixels),
+                "requested={requested} width={width} pixels={pixels}"
+            );
+        }
+        let wide = PageSize {
+            width: 14_400.0,
+            height: 3.0,
+        };
+        let wide_w = full_width(wide, MAX_WIDTH);
+        assert!(wide_w.saturating_mul(page_height(wide, wide_w)) <= MAX_PAGE_PIXELS);
+
+        let absurd = PageSize {
+            width: 1.0,
+            height: 1e9,
+        };
+        let absurd_w = full_width(absurd, 800);
+        assert!(
+            absurd_w.saturating_mul(page_height(absurd, absurd_w)) <= MAX_PAGE_PIXELS * 101 / 100
+        );
+
+        // 低解像度版も含め、ページ全体の依頼はすべて上限に収まる。
+        let mut pane = Pane::with(tall);
+        let whole_jobs: Vec<_> = pane
+            .wanted
+            .iter()
+            .map(|(_, job)| *job)
+            .filter(|job| job.region.is_none())
+            .collect();
+        assert!(!whole_jobs.is_empty());
+        for job in &whole_jobs {
+            let pixels = job.width.saturating_mul(page_height(tall, job.width));
+            assert!(
+                pixels <= MAX_PAGE_PIXELS * 101 / 100,
+                "whole job exceeded limit: {job:?} pixels={pixels}"
+            );
+        }
+
+        // 低解像度版と全体版が同じ幅になるとき、1回の描画で両方が埋まり無限再描画しない。
+        let first = whole_jobs
+            .iter()
+            .find(|job| job.page == 0)
+            .copied()
+            .unwrap();
+        let tiny = ColorImage::filled([1, 1], Color32::WHITE);
+        pane.viewer.rendered(first, vec![tiny]);
+        let mut budget = UPLOAD_PIXELS_PER_FRAME;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, pane.area)),
+            time: Some(pane.time + 1.0 / 60.0),
+            ..Default::default()
+        };
+        let mut output = pane.ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    pane.wanted = pane.viewer.show(ui, true, &mut budget)
+                });
+        });
+        output.textures_delta.clear();
+        assert!(pane.viewer.pages[0].preview.is_some());
+        assert!(pane.viewer.pages[0].full.is_some());
+        assert!(
+            !pane
+                .wanted
+                .iter()
+                .any(|(_, job)| job.page == 0 && job.region.is_none()),
+            "page 0 whole-page job re-requested: {:?}",
+            pane.wanted
+        );
+        assert!(
+            pane.wanted
+                .iter()
+                .any(|(_, job)| job.page == 0 && job.region.is_some()),
+            "detail job should be requested for tall page"
+        );
+        // 共有（adopt）でも preview_width == full_width のとき両方に入る。
+        let preview_w = preview_width(tall);
+        assert_eq!(preview_w, full_width(tall, pane.viewer.layout.width));
+        let shared = pane.viewer.pages[0].full.clone().unwrap();
+        let mut other = Pane::with(tall);
+        other.viewer.adopt(0, &shared);
+        assert!(other.viewer.pages[0].preview.is_some());
+        assert!(other.viewer.pages[0].full.is_some());
     }
 
     /// 10ページのPDFを800×600の区画に出し、`frames`の操作を1フレームずつ渡す。

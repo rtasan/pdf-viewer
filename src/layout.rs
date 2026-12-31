@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::pdfium::PageSize;
 
 pub const GAP: usize = 12;
+/// 縦長ページの高さと幅の比の上限。壊れた値でもレイアウトと描画の整数に収まるようにする。
+pub const MAX_ASPECT: f64 = 100_000.0;
 
 /// 大きさを変えても動かない、文書の中の場所。`part`はページの上端が0、下端が1。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,7 +41,7 @@ impl Span {
     fn grow(self, by: usize, limit: usize) -> Self {
         Self {
             start: self.start.saturating_sub(by),
-            end: (self.end + by).min(limit),
+            end: self.end.saturating_add(by).min(limit),
         }
     }
 
@@ -74,12 +76,12 @@ pub struct Layout {
 impl Layout {
     /// すべてのページを`width`に合わせて並べる。
     pub fn new(sizes: &[PageSize], width: usize) -> Self {
-        let mut top = 0;
+        let mut top = 0usize;
         let pages = sizes
             .iter()
             .map(|size| {
                 let page = (top, page_height(*size, width));
-                top += page.1 + GAP;
+                top = top.saturating_add(page.1).saturating_add(GAP);
                 page
             })
             .collect();
@@ -97,7 +99,9 @@ impl Layout {
         };
         let lead = spare(self.pages.first());
         self.tail = spare(self.pages.last());
-        self.pages.iter_mut().for_each(|(top, _)| *top += lead);
+        self.pages
+            .iter_mut()
+            .for_each(|(top, _)| *top = top.saturating_add(lead));
         self
     }
 
@@ -122,13 +126,13 @@ impl Layout {
 
     pub fn page(&self, page: usize) -> Range<usize> {
         let (top, height) = self.pages[page];
-        top..top + height
+        top..top.saturating_add(height)
     }
 
     pub fn total_height(&self) -> usize {
-        self.pages
-            .last()
-            .map_or(0, |(top, height)| top + height + self.tail)
+        self.pages.last().map_or(0, |(top, height)| {
+            top.saturating_add(*height).saturating_add(self.tail)
+        })
     }
 
     /// 縦の位置`y`が、どのページのどのあたりか。
@@ -180,8 +184,20 @@ impl Layout {
     }
 }
 
+/// 幅に対する高さの比。壊れた値や極端な縦長で計算が壊れないようにする。
+pub fn aspect_ratio(size: PageSize) -> f64 {
+    if !size.width.is_finite()
+        || !size.height.is_finite()
+        || size.width <= 0.0
+        || size.height <= 0.0
+    {
+        return 1.0;
+    }
+    (f64::from(size.height) / f64::from(size.width)).min(MAX_ASPECT)
+}
+
 pub fn page_height(size: PageSize, width: usize) -> usize {
-    ((width as f32 * size.height / size.width).round() as usize).max(1)
+    ((width as f64 * aspect_ratio(size)).round() as usize).max(1)
 }
 
 #[cfg(test)]
@@ -274,5 +290,65 @@ mod tests {
     #[test]
     fn 隙間だけが見えるときは空になる() {
         assert!(layout().visible(201..210).is_empty());
+    }
+
+    #[test]
+    fn 大きさが有限でないか0以下のページでも落ちない() {
+        let bad = [
+            PageSize {
+                width: 595.0,
+                height: f32::INFINITY,
+            },
+            PageSize {
+                width: f32::INFINITY,
+                height: 842.0,
+            },
+            PageSize {
+                width: f32::NEG_INFINITY,
+                height: 842.0,
+            },
+            PageSize {
+                width: f32::NAN,
+                height: 842.0,
+            },
+            PageSize {
+                width: 0.0,
+                height: 842.0,
+            },
+            PageSize {
+                width: -10.0,
+                height: 842.0,
+            },
+            PageSize {
+                width: 1.0,
+                height: f32::MAX,
+            },
+        ];
+        for size in bad {
+            let height = page_height(size, 800);
+            assert!(
+                height >= 1 && height < i32::MAX as usize,
+                "{size:?}: {height}"
+            );
+        }
+        let layout = Layout::new(&bad, 800);
+        assert!(layout.total_height() > 0);
+        let anchor = layout.anchor(100.0);
+        assert!(layout.position(anchor).is_finite());
+    }
+
+    #[test]
+    fn 極端に縦長でも高さが抑えられる() {
+        let tall = PageSize {
+            width: 3.0,
+            height: 14_400.0,
+        };
+        assert_eq!(page_height(tall, 50), 240_000);
+        let absurd = PageSize {
+            width: 1.0,
+            height: 1e9,
+        };
+        assert!(page_height(absurd, 1) <= 100_000);
+        assert!(page_height(absurd, 16_000) < i32::MAX as usize);
     }
 }

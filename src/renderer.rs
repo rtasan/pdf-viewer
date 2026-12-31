@@ -534,6 +534,9 @@ fn draw(document: &Document, job: Job) -> Vec<ColorImage> {
 }
 
 fn cut(raster: &Raster) -> Vec<ColorImage> {
+    if raster.width == 0 || raster.rgba.is_empty() {
+        return Vec::new();
+    }
     raster
         .rgba
         .chunks(raster.width * STRIP_HEIGHT * 4)
@@ -559,6 +562,15 @@ mod tests {
         let sizes: Vec<_> = strips.iter().map(|strip| strip.resolution()).collect();
         assert_eq!(sizes, [[3, STRIP_HEIGHT], [3, 10]]);
         assert_eq!(strips[1].pixels()[0].r(), (STRIP_HEIGHT % 251) as u8);
+    }
+
+    #[test]
+    fn 空のラスタでも落ちない() {
+        let empty = Raster {
+            width: 0,
+            rgba: Vec::new(),
+        };
+        assert!(cut(&empty).is_empty());
     }
 
     #[test]
