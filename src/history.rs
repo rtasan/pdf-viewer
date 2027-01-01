@@ -11,6 +11,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::{layout::Anchor, panes::Saved};
 
@@ -29,6 +30,16 @@ pub enum Fit {
     Page,
 }
 
+impl Fit {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Width" => Some(Self::Width),
+            "Page" => Some(Self::Page),
+            _ => None,
+        }
+    }
+}
+
 /// 見ていた場所と倍率。画面の大きさが変わっても使えるように、ページを基準にする。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spot {
@@ -40,21 +51,32 @@ pub struct Spot {
     /// ページの幅（ポイント）。`None`なら`fit`のとおりに合わせる。
     pub width: Option<f32>,
     /// 合わせ方。`None`なら、普通の表示では幅、スライド表示では1枚の全体に合わせる。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_fit"
+    )]
     pub fit: Option<Fit>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+impl Spot {
+    fn is_finite(self) -> bool {
+        self.top.part.is_finite()
+            && self.top.gap.is_finite()
+            && self.left.is_finite()
+            && self.width.is_none_or(f32::is_finite)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 struct Entry {
     path: String,
     /// 最後に開いた日時（1970年からの秒数）。
     opened: u64,
     place: Option<Spot>,
     /// ピン留めした順の番号。`None`ならピン留めしていない。
-    #[serde(default)]
     pinned: Option<u32>,
     /// スライド表示にするか。`None`なら、ページの形で決める。
-    #[serde(default)]
     slides: Option<bool>,
 }
 
@@ -67,8 +89,7 @@ pub struct Tab {
 
 pub type Session = Saved<Tab>;
 
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Serialize)]
 struct Settings {
     /// 前回のタブと分割を復元するか。
     restore: bool,
@@ -108,12 +129,24 @@ pub enum Page {
     Outline,
 }
 
+impl Page {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "History" => Some(Self::History),
+            "Folder" => Some(Self::Folder),
+            "Outline" => Some(Self::Outline),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidebarState {
     pub shown: bool,
     /// 幅（ポイント）。
     pub width: f32,
+    #[serde(deserialize_with = "deserialize_page")]
     pub page: Page,
 }
 
@@ -128,8 +161,7 @@ impl Default for SidebarState {
 }
 
 /// 項目が足りない古い記録も、そのまま読める。
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Default, Serialize)]
 struct Record {
     settings: Settings,
     /// 開いていたタブと分割。
@@ -140,6 +172,260 @@ struct Record {
     folder: Option<String>,
     /// 最後に開いた順。
     files: Vec<Entry>,
+}
+
+impl Record {
+    /// JSONの値から項目ごとに読む。トップレベルがオブジェクトでなければ`None`。
+    fn from_value(value: &Value) -> Option<(Self, bool)> {
+        let map = value.as_object()?;
+        let mut dropped = false;
+        let settings = match map.get("settings") {
+            None => Settings::default(),
+            Some(value) => settings_from_value(value, &mut dropped),
+        };
+        let session = match map.get("session") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let (parsed, part_dropped) = Session::from_value(value, tab_from_value);
+                dropped |= part_dropped;
+                parsed
+            }
+        };
+        let collapsed = match map.get("collapsed") {
+            None => BTreeSet::new(),
+            Some(Value::Array(items)) => {
+                let mut set = BTreeSet::new();
+                for item in items {
+                    if let Some(folder) = item.as_str() {
+                        set.insert(folder.to_owned());
+                    } else {
+                        dropped = true;
+                    }
+                }
+                set
+            }
+            Some(_) => {
+                dropped = true;
+                BTreeSet::new()
+            }
+        };
+        let folder = match map.get("folder") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(folder)) => Some(folder.clone()),
+            Some(_) => {
+                dropped = true;
+                None
+            }
+        };
+        let files = match map.get("files") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut entries = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(entry) = entry_from_value(item, &mut dropped) {
+                        entries.push(entry);
+                    } else {
+                        dropped = true;
+                    }
+                }
+                entries
+            }
+            Some(_) => {
+                dropped = true;
+                Vec::new()
+            }
+        };
+        Some((
+            Self {
+                settings,
+                session,
+                collapsed,
+                folder,
+                files,
+            },
+            dropped,
+        ))
+    }
+
+    /// 有限でない数を書き出さないように、書き出し前に直す。
+    fn sanitize(&mut self) {
+        if !self.settings.overview_width.is_finite() {
+            self.settings.overview_width = crate::overview::WIDTH;
+        }
+        if !self.settings.sidebar.width.is_finite() {
+            self.settings.sidebar.width = SidebarState::default().width;
+        }
+        for entry in &mut self.files {
+            if entry.place.is_some_and(|place| !place.is_finite()) {
+                entry.place = None;
+            }
+        }
+        if let Some(session) = &mut self.session {
+            session.sanitize(|tab| {
+                if tab.place.is_some_and(|place| !place.is_finite()) {
+                    tab.place = None;
+                }
+            });
+        }
+    }
+}
+
+fn finite_f32(value: &Value) -> Option<f32> {
+    let number = value.as_f64()? as f32;
+    number.is_finite().then_some(number)
+}
+
+fn read_bool(map: &Map<String, Value>, key: &str, default: bool, dropped: &mut bool) -> bool {
+    match map.get(key) {
+        None => default,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            *dropped = true;
+            default
+        }
+    }
+}
+
+fn read_f32(map: &Map<String, Value>, key: &str, default: f32, dropped: &mut bool) -> f32 {
+    match map.get(key) {
+        None => default,
+        Some(value) => match finite_f32(value) {
+            Some(number) => number,
+            None => {
+                *dropped = true;
+                default
+            }
+        },
+    }
+}
+
+fn page_from_value(value: &Value, dropped: &mut bool) -> Page {
+    match value.as_str().and_then(Page::from_name) {
+        Some(page) => page,
+        None => {
+            *dropped = true;
+            Page::default()
+        }
+    }
+}
+
+fn sidebar_from_value(value: &Value, dropped: &mut bool) -> SidebarState {
+    let default = SidebarState::default();
+    let Some(map) = value.as_object() else {
+        *dropped = true;
+        return default;
+    };
+    let page = match map.get("page") {
+        None => default.page,
+        Some(value) => page_from_value(value, dropped),
+    };
+    SidebarState {
+        shown: read_bool(map, "shown", default.shown, dropped),
+        width: read_f32(map, "width", default.width, dropped),
+        page,
+    }
+}
+
+fn settings_from_value(value: &Value, dropped: &mut bool) -> Settings {
+    let default = Settings::default();
+    let Some(map) = value.as_object() else {
+        *dropped = true;
+        return default;
+    };
+    let sidebar = match map.get("sidebar") {
+        None => default.sidebar,
+        Some(value) => sidebar_from_value(value, dropped),
+    };
+    Settings {
+        restore: read_bool(map, "restore", default.restore, dropped),
+        peek: read_bool(map, "peek", default.peek, dropped),
+        tie: read_bool(map, "tie", default.tie, dropped),
+        frame: read_bool(map, "frame", default.frame, dropped),
+        overview: read_bool(map, "overview", default.overview, dropped),
+        overview_width: read_f32(map, "overview_width", default.overview_width, dropped),
+        sidebar,
+    }
+}
+
+fn spot_from_value(value: &Value, dropped: &mut bool) -> Option<Spot> {
+    let map = value.as_object()?;
+    let page = map
+        .get("page")?
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())?;
+    let part = finite_f32(map.get("part")?)?;
+    let gap = finite_f32(map.get("gap")?)?;
+    let left = finite_f32(map.get("left")?)?;
+    let width = match map.get("width") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(finite_f32(value)?),
+    };
+    let fit = match map.get("fit") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str().and_then(Fit::from_name) {
+            Some(fit) => Some(fit),
+            None => {
+                *dropped = true;
+                None
+            }
+        },
+    };
+    Some(Spot {
+        top: Anchor { page, part, gap },
+        left,
+        width,
+        fit,
+    })
+}
+
+fn entry_from_value(value: &Value, dropped: &mut bool) -> Option<Entry> {
+    let map = value.as_object()?;
+    let path = map.get("path")?.as_str()?.to_owned();
+    let opened = map.get("opened")?.as_u64()?;
+    let place = match map.get("place") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(spot_from_value(value, dropped)?),
+    };
+    let pinned = match map.get("pinned") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().and_then(|n| u32::try_from(n).ok())?),
+    };
+    let slides = match map.get("slides") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_bool()?),
+    };
+    Some(Entry {
+        path,
+        opened,
+        place,
+        pinned,
+        slides,
+    })
+}
+
+fn tab_from_value(value: &Value, dropped: &mut bool) -> Option<Tab> {
+    let map = value.as_object()?;
+    let path = map.get("path")?.as_str()?.to_owned();
+    let place = match map.get("place") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(spot_from_value(value, dropped)?),
+    };
+    Some(Tab { path, place })
+}
+
+fn deserialize_fit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Fit>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(Fit::from_name))
+}
+
+fn deserialize_page<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Page, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(Page::from_name).unwrap_or_default())
 }
 
 /// 保存先。書き込みで画面を止めないように、別スレッドで書く。
@@ -175,7 +461,7 @@ pub fn folder() -> Option<PathBuf> {
 }
 
 impl History {
-    /// 読めない記録は別名で残し、空の状態で始める。
+    /// 読めない記録は別名で残し、空の状態で始める。一部だけ読めないときは、元の写しを残して残りを使う。
     pub fn load(folder: &Path) -> Self {
         let file = folder.join(FILE);
         let bytes = retry(|| match fs::read(&file) {
@@ -183,12 +469,17 @@ impl History {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             result => result.map(Some),
         });
-        let record = match bytes {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).ok(),
-            Ok(None) => Some(Record::default()),
+        let loaded = match bytes {
+            Ok(Some(bytes)) => {
+                let parsed = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| Record::from_value(&value));
+                parsed.map(|(record, dropped)| (record, dropped.then_some(bytes)))
+            }
+            Ok(None) => Some((Record::default(), None)),
             Err(_) => None,
         };
-        let Some(record) = record else {
+        let Some((record, dropped)) = loaded else {
             let broken = folder.join(format!("history-broken-{}.json", now()));
             // 残せないなら、上書きして消さないように保存をやめる。
             let kept = fs::rename(&file, broken).is_ok();
@@ -197,9 +488,13 @@ impl History {
                 ..Self::default()
             };
         };
+        let kept = match dropped {
+            Some(bytes) => keep_copy(folder, &bytes),
+            None => true,
+        };
         Self {
             record,
-            store: Some(Store::new(file)),
+            store: kept.then(|| Store::new(file)),
             ..Self::default()
         }
     }
@@ -234,6 +529,9 @@ impl History {
     }
 
     pub fn set_place(&mut self, path: &Path, place: Spot) {
+        if !place.is_finite() {
+            return;
+        }
         if let Some(index) = self.find(path)
             && self.record.files[index].place != Some(place)
         {
@@ -267,7 +565,13 @@ impl History {
         self.record.settings.sidebar
     }
 
-    pub fn set_sidebar(&mut self, sidebar: SidebarState) {
+    pub fn set_sidebar(&mut self, mut sidebar: SidebarState) {
+        if !sidebar.width.is_finite() {
+            sidebar.width = self.record.settings.sidebar.width;
+            if !sidebar.width.is_finite() {
+                sidebar.width = SidebarState::default().width;
+            }
+        }
         if self.record.settings.sidebar != sidebar {
             self.record.settings.sidebar = sidebar;
             self.changed();
@@ -393,6 +697,9 @@ impl History {
     }
 
     pub fn set_overview_width(&mut self, width: f32) {
+        if !width.is_finite() {
+            return;
+        }
         if self.record.settings.overview_width != width {
             self.record.settings.overview_width = width;
             self.changed();
@@ -412,7 +719,12 @@ impl History {
         self.record.session.clone().filter(|_| restore)
     }
 
-    pub fn set_session(&mut self, session: Session) {
+    pub fn set_session(&mut self, mut session: Session) {
+        session.sanitize(|tab| {
+            if tab.place.is_some_and(|place| !place.is_finite()) {
+                tab.place = None;
+            }
+        });
         if self.record.session.as_ref() != Some(&session) {
             self.record.session = Some(session);
             self.changed();
@@ -437,6 +749,7 @@ impl History {
 
     fn save(&mut self) {
         self.due = None;
+        self.record.sanitize();
         if let Some(store) = &self.store
             && let Ok(bytes) = serde_json::to_vec_pretty(&self.record)
         {
@@ -499,6 +812,56 @@ fn retry<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         result = run();
     }
     result
+}
+
+/// 元の記録の写しを残す。同じ内容の写しがすでにあれば重ねて作らない。
+fn keep_copy(folder: &Path, bytes: &[u8]) -> bool {
+    if has_same_copy(folder, bytes) {
+        return true;
+    }
+    let timestamp = now();
+    for suffix in 0u32..1000 {
+        let name = if suffix == 0 {
+            format!("history-broken-{timestamp}.json")
+        } else {
+            format!("history-broken-{timestamp}-{suffix}.json")
+        };
+        let path = folder.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let ok = file.write_all(bytes).and_then(|()| file.sync_all()).is_ok();
+                drop(file);
+                if !ok {
+                    _ = fs::remove_file(&path);
+                }
+                return ok;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn has_same_copy(folder: &Path, bytes: &[u8]) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    let expected = bytes.len() as u64;
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.starts_with("history-broken-")
+            && name.ends_with(".json")
+            && entry.metadata().is_ok_and(|meta| meta.len() == expected)
+            && fs::read(entry.path()).is_ok_and(|other| other == bytes)
+    })
 }
 
 fn now() -> u64 {
@@ -760,5 +1123,457 @@ mod tests {
         history.opened(Path::new("a.pdf"));
         assert_eq!(history.save_if_due(), None);
         history.finish();
+    }
+
+    #[test]
+    fn 読めないpdfの記録だけを捨てて残りと写しを残す() {
+        let folder = Folder::new("partial-files");
+        let raw = r#"{
+            "settings": {"restore": false, "overview_width": 150.0},
+            "collapsed": ["c:\\ok"],
+            "folder": "C:\\docs",
+            "files": [
+                {"path": "a.pdf", "opened": 10, "place": {"page": 1, "part": 0.25, "gap": 0.0, "left": 0.0, "width": 800.0}},
+                {"path": "broken-place.pdf", "opened": 20, "place": {"page": 0, "part": null, "gap": 0.0, "left": 0.0, "width": null}},
+                {"path": "broken-opened.pdf", "opened": "bad", "place": null},
+                123,
+                {"path": "b.pdf", "opened": 30, "place": null, "pinned": 0, "slides": true}
+            ]
+        }"#;
+        fs::write(folder.0.join(FILE), raw).unwrap();
+
+        let history = History::load(&folder.0);
+        assert_eq!(history.files().collect::<Vec<_>>(), ["a.pdf", "b.pdf"]);
+        assert_eq!(history.place(Path::new("a.pdf")).unwrap().top.page, 1);
+        assert_eq!(history.pinned(), ["b.pdf"]);
+        assert_eq!(history.slides(Path::new("b.pdf")), Some(true));
+        assert!(!history.restores());
+        assert_eq!(history.overview_width(), 150.0);
+        assert!(history.is_collapsed(r"C:\ok"));
+        assert_eq!(history.folder(), Some(r"C:\docs"));
+
+        let files = folder.files();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files[0].starts_with("history-broken-"), "{files:?}");
+        assert_eq!(files[1], FILE);
+        assert_eq!(fs::read_to_string(folder.0.join(&files[0])).unwrap(), raw);
+    }
+
+    #[test]
+    fn 画面の記録の一部が壊れていても残りのタブや区画と履歴を残す() {
+        // 1タブだけ壊れていて、recentの順番がずれるケース。
+        let folder = Folder::new("partial-session-tab");
+        let raw = r#"{
+            "session": {
+                "root": {
+                    "group": {
+                        "tabs": [
+                            {"path": "bad.pdf", "place": {"page": 0, "part": 0.0, "gap": 0.0, "left": null, "width": null}},
+                            {"path": "first.pdf", "place": null},
+                            {"path": "second.pdf", "place": {"page": 2, "part": 0.5, "gap": 0.0, "left": 0.0, "width": null}}
+                        ],
+                        "recent": [2, 0, 1]
+                    }
+                },
+                "recent": [0]
+            },
+            "files": [{"path": "keep.pdf", "opened": 1, "place": null}]
+        }"#;
+        fs::write(folder.0.join(FILE), raw).unwrap();
+        let history = History::load(&folder.0);
+        assert_eq!(history.files().collect::<Vec<_>>(), ["keep.pdf"]);
+        let (panes, tabs) = crate::panes::Panes::restore(history.session().expect("sessionが残る"));
+        assert_eq!(tabs.len(), 2);
+        let paths: Vec<_> = tabs.iter().map(|(_, tab)| tab.path.as_str()).collect();
+        assert_eq!(paths, ["first.pdf", "second.pdf"]);
+        let active = panes.group(panes.focused()).active().unwrap();
+        let active_path = tabs
+            .iter()
+            .find(|(id, _)| *id == active)
+            .map(|(_, tab)| tab.path.as_str());
+        assert_eq!(active_path, Some("second.pdf"));
+        assert_eq!(folder.files().len(), 2);
+
+        // splitのsharesにnullが混ざっていても区画とタブは残る。
+        let folder = Folder::new("partial-session-shares");
+        let raw = r#"{
+            "session": {
+                "root": {
+                    "split": {
+                        "stacked": false,
+                        "children": [
+                            {"group": {"tabs": [{"path": "left.pdf", "place": null}], "recent": [0]}},
+                            {"group": {"tabs": [{"path": "right.pdf", "place": null}], "recent": [0]}}
+                        ],
+                        "shares": [0.5, null]
+                    }
+                },
+                "recent": [0, 1]
+            },
+            "files": [{"path": "keep.pdf", "opened": 1, "place": null}]
+        }"#;
+        fs::write(folder.0.join(FILE), raw).unwrap();
+        let history = History::load(&folder.0);
+        let (_, tabs) = crate::panes::Panes::restore(history.session().expect("sessionが残る"));
+        let paths: Vec<_> = tabs.iter().map(|(_, tab)| tab.path.as_str()).collect();
+        assert_eq!(paths, ["left.pdf", "right.pdf"]);
+        assert_eq!(folder.files().len(), 2);
+
+        // session全体が壊れていてもfilesとsettingsは残る。
+        for bad_session in [
+            r#"{"session": 123, "files": [{"path": "a.pdf", "opened": 1, "place": null}]}"#,
+            r#"{"session": {"root": {"future": {}}, "recent": [0]}, "files": [{"path": "a.pdf", "opened": 1, "place": null}]}"#,
+        ] {
+            let folder = Folder::new("broken-session");
+            fs::write(folder.0.join(FILE), bad_session).unwrap();
+            let history = History::load(&folder.0);
+            assert!(history.session().is_none());
+            assert_eq!(history.files().collect::<Vec<_>>(), ["a.pdf"]);
+            assert_eq!(folder.files().len(), 2);
+        }
+    }
+
+    #[test]
+    fn 設定やフォルダ一覧の一部が読めなくても残りを活かす() {
+        let folder = Folder::new("partial-settings");
+        let raw = r#"{
+            "settings": {
+                "restore": "yes",
+                "peek": false,
+                "tie": null,
+                "frame": true,
+                "overview": 1,
+                "overview_width": null,
+                "sidebar": {
+                    "shown": false,
+                    "width": "wide",
+                    "page": "Outline"
+                }
+            },
+            "collapsed": ["c:\\a", 42, null, "c:\\b"],
+            "folder": 999,
+            "files": [{"path": "a.pdf", "opened": 1, "place": null}]
+        }"#;
+        fs::write(folder.0.join(FILE), raw).unwrap();
+
+        let history = History::load(&folder.0);
+        assert!(history.restores());
+        assert!(!history.peeks());
+        assert!(history.ties());
+        assert!(history.frames());
+        assert!(history.overviews());
+        assert_eq!(history.overview_width(), crate::overview::WIDTH);
+        assert_eq!(
+            history.sidebar(),
+            SidebarState {
+                shown: false,
+                width: SidebarState::default().width,
+                page: Page::Outline,
+            }
+        );
+        assert!(history.is_collapsed(r"C:\a"));
+        assert!(history.is_collapsed(r"C:\b"));
+        assert_eq!(history.folder(), None);
+        assert_eq!(history.files().collect::<Vec<_>>(), ["a.pdf"]);
+        assert_eq!(folder.files().len(), 2);
+    }
+
+    #[test]
+    fn 知らないpageとfitの値は初期値として扱い写しを残す() {
+        let folder = Folder::new("unknown-enums");
+        let raw = r#"{
+            "settings": {
+                "sidebar": {
+                    "shown": false,
+                    "width": 320.0,
+                    "page": "FuturePage"
+                }
+            },
+            "session": {
+                "root": {
+                    "group": {
+                        "tabs": [
+                            {
+                                "path": "a.pdf",
+                                "place": {
+                                    "page": 4,
+                                    "part": 0.25,
+                                    "gap": 1.0,
+                                    "left": -0.5,
+                                    "width": null,
+                                    "fit": "FutureFit"
+                                }
+                            }
+                        ],
+                        "recent": [0]
+                    }
+                },
+                "recent": [0]
+            },
+            "files": [
+                {
+                    "path": "a.pdf",
+                    "opened": 100,
+                    "place": {
+                        "page": 2,
+                        "part": 0.75,
+                        "gap": 0.0,
+                        "left": 0.1,
+                        "width": 900.0,
+                        "fit": "FutureFit"
+                    }
+                }
+            ]
+        }"#;
+        fs::write(folder.0.join(FILE), raw).unwrap();
+
+        let history = History::load(&folder.0);
+        assert_eq!(
+            history.sidebar(),
+            SidebarState {
+                shown: false,
+                width: 320.0,
+                page: Page::History,
+            }
+        );
+        assert_eq!(
+            history.place(Path::new("a.pdf")),
+            Some(Spot {
+                top: Anchor {
+                    page: 2,
+                    part: 0.75,
+                    gap: 0.0,
+                },
+                left: 0.1,
+                width: Some(900.0),
+                fit: None,
+            })
+        );
+        let (_, tabs) = crate::panes::Panes::restore(history.session().expect("sessionが残る"));
+        assert_eq!(
+            tabs[0].1.place,
+            Some(Spot {
+                top: Anchor {
+                    page: 4,
+                    part: 0.25,
+                    gap: 1.0,
+                },
+                left: -0.5,
+                width: None,
+                fit: None,
+            })
+        );
+        let files = folder.files();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files[0].starts_with("history-broken-"), "{files:?}");
+    }
+
+    #[test]
+    fn 有限でない数を書き出さず元の正常な値も壊さない() {
+        let folder = Folder::new("non-finite");
+        let path = Path::new("a.pdf");
+        let mut history = History::load(&folder.0);
+        history.opened(path);
+        history.set_place(path, place(3));
+        history.set_overview_width(140.0);
+        history.set_sidebar(SidebarState {
+            shown: false,
+            width: 300.0,
+            page: Page::Folder,
+        });
+
+        // それぞれにNaNと無限大を渡しても無視され、元の正常な値が残る。
+        for bad in [
+            Spot {
+                top: Anchor {
+                    page: 1,
+                    part: f32::NAN,
+                    gap: 0.0,
+                },
+                left: 0.0,
+                width: None,
+                fit: None,
+            },
+            Spot {
+                top: Anchor {
+                    page: 1,
+                    part: 0.0,
+                    gap: f32::INFINITY,
+                },
+                left: 0.0,
+                width: None,
+                fit: None,
+            },
+            Spot {
+                top: Anchor {
+                    page: 1,
+                    part: 0.0,
+                    gap: 0.0,
+                },
+                left: f32::NEG_INFINITY,
+                width: None,
+                fit: None,
+            },
+            Spot {
+                top: Anchor {
+                    page: 1,
+                    part: 0.0,
+                    gap: 0.0,
+                },
+                left: 0.0,
+                width: Some(f32::NAN),
+                fit: None,
+            },
+        ] {
+            history.set_place(path, bad);
+        }
+        assert_eq!(history.place(path), Some(place(3)));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            history.set_overview_width(bad);
+            history.set_sidebar(SidebarState {
+                shown: true,
+                width: bad,
+                page: Page::Outline,
+            });
+        }
+        assert_eq!(history.overview_width(), 140.0);
+        assert_eq!(history.sidebar().width, 300.0);
+        assert_eq!(history.sidebar().page, Page::Outline);
+
+        // sessionのタブに非有限なSpotが含まれていても、そのplaceを落として書き出す。
+        let (mut panes, _) = crate::panes::Panes::restore::<Tab>(
+            serde_json::from_str(r#"{"root":{"group":{"tabs":[],"recent":[]}},"recent":[0]}"#)
+                .unwrap(),
+        );
+        let tab = panes.new_id();
+        panes.open(tab, panes.focused());
+        let session = panes.save(|_| {
+            Some(Tab {
+                path: "a.pdf".to_owned(),
+                place: Some(Spot {
+                    top: Anchor {
+                        page: 0,
+                        part: f32::NAN,
+                        gap: 0.0,
+                    },
+                    left: 0.0,
+                    width: None,
+                    fit: None,
+                }),
+            })
+        });
+        history.set_session(session);
+        history.finish();
+
+        // 書き出した記録をそのまま読み戻しても、1項目も捨てず写しも作らない。
+        let reloaded = History::load(&folder.0);
+        assert_eq!(folder.files(), [FILE]);
+        assert_eq!(reloaded.place(path), Some(place(3)));
+        assert_eq!(reloaded.overview_width(), 140.0);
+        assert_eq!(reloaded.sidebar().width, 300.0);
+        let (_, tabs) = crate::panes::Panes::restore(reloaded.session().unwrap());
+        assert_eq!(tabs[0].1.place, None);
+    }
+
+    #[test]
+    fn 同じ壊れた記録を読み直しても写しを増やさない() {
+        let folder = Folder::new("no-dup-copy");
+        let raw = r#"{"files": [{"path": "a.pdf", "opened": 1, "place": null}, {"bad": true}]}"#;
+        fs::write(folder.0.join(FILE), raw).unwrap();
+
+        let first = History::load(&folder.0);
+        assert_eq!(first.files().collect::<Vec<_>>(), ["a.pdf"]);
+        let after_first = folder.files();
+        assert_eq!(after_first.len(), 2, "{after_first:?}");
+
+        let second = History::load(&folder.0);
+        assert_eq!(second.files().collect::<Vec<_>>(), ["a.pdf"]);
+        assert_eq!(folder.files(), after_first);
+    }
+
+    #[test]
+    fn 今の版が書いた全項目を写しを作らずそのまま読める() {
+        let folder = Folder::new("full-roundtrip");
+        let (a, b) = (Path::new(r"C:\docs\a.pdf"), Path::new(r"C:\docs\b.pdf"));
+        let mut history = History::load(&folder.0);
+        history.opened(a);
+        history.set_place(
+            a,
+            Spot {
+                top: Anchor {
+                    page: 5,
+                    part: 0.5,
+                    gap: 2.0,
+                },
+                left: 0.25,
+                width: None,
+                fit: Some(Fit::Page),
+            },
+        );
+        history.set_pinned(a, true);
+        history.set_slides(a, false);
+        history.opened(b);
+        history.set_place(
+            b,
+            Spot {
+                fit: Some(Fit::Width),
+                ..place(1)
+            },
+        );
+        history.set_restores(true);
+        history.set_peeks(false);
+        history.set_ties(false);
+        history.set_frames(true);
+        history.set_overviews(false);
+        history.set_overview_width(180.0);
+        history.set_sidebar(SidebarState {
+            shown: false,
+            width: 280.0,
+            page: Page::Outline,
+        });
+        history.toggle_collapsed(r"C:\docs");
+        history.set_folder(Some(Path::new(r"C:\docs")));
+
+        let mut panes = crate::panes::Panes::new();
+        let t1 = panes.new_id();
+        let t2 = panes.new_id();
+        panes.open(t1, panes.focused());
+        panes.open(t2, panes.focused());
+        panes.move_tab_beside(t2, panes.focused(), crate::panes::Side::Right);
+        let session = panes.save(|tab| {
+            Some(if tab == t1 {
+                Tab {
+                    path: a.to_str().unwrap().to_owned(),
+                    place: history.place(a),
+                }
+            } else {
+                Tab {
+                    path: b.to_str().unwrap().to_owned(),
+                    place: None,
+                }
+            })
+        });
+        history.set_session(session.clone());
+        history.finish();
+
+        let reloaded = History::load(&folder.0);
+        assert_eq!(folder.files(), [FILE]);
+        assert_eq!(
+            reloaded.files().collect::<Vec<_>>(),
+            [r"C:\docs\b.pdf", r"C:\docs\a.pdf"]
+        );
+        assert_eq!(reloaded.place(a), history.place(a));
+        assert_eq!(reloaded.place(b), history.place(b));
+        assert_eq!(reloaded.pinned(), [r"C:\docs\a.pdf"]);
+        assert_eq!(reloaded.slides(a), Some(false));
+        assert_eq!(reloaded.slides(b), None);
+        assert!(reloaded.restores() && !reloaded.peeks() && !reloaded.ties());
+        assert!(reloaded.frames() && !reloaded.overviews());
+        assert_eq!(reloaded.overview_width(), 180.0);
+        assert_eq!(reloaded.sidebar(), history.sidebar());
+        assert!(reloaded.is_collapsed(r"c:\docs"));
+        assert_eq!(reloaded.folder(), Some(r"C:\docs"));
+        assert_eq!(reloaded.session(), Some(session));
     }
 }
