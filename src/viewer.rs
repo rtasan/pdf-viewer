@@ -502,28 +502,24 @@ impl Viewer {
 
     /// 開いたか、読み直した。読み直しなら、位置と倍率はそのままにする。
     pub fn opened(&mut self, sizes: Result<Arc<[PageSize]>, Trouble>) {
+        self.dismiss();
+        self.trail = None;
+        self.selection = None;
         match sizes {
             Ok(sizes) => {
                 // 描き直すまで前の画像を出し続け、白くちらつかないようにする。
                 let pictures = self.pages.iter_mut().flat_map(Page::pictures_mut);
                 pictures.for_each(|picture| picture.stale = true);
                 self.pages.resize(sizes.len(), Page::default());
-                self.uploads.clear();
                 self.finished.clear();
                 self.sizes = sizes;
                 self.decide_slides();
                 self.links.clear();
                 self.origins.clear();
-                self.trail = None;
                 self.numbers.clear();
-                self.peek = None;
                 self.texts.clear();
                 self.labels.truncate(self.sizes.len());
                 self.asks.push(Ask::Labels);
-                self.selection = None;
-                self.selecting = false;
-                self.copying = None;
-                self.light = None;
                 if let Some(mut search) = self.search.take() {
                     search.reload(self.sizes.len(), self.top());
                     self.reads = Some(search.order());
@@ -538,6 +534,24 @@ impl Viewer {
                 self.error = Some(error);
             }
         }
+    }
+
+    /// 一時的に出している小窓や操作を消す。検索の欄、見ている場所、倍率は残す。
+    fn dismiss(&mut self) {
+        self.uploads.clear();
+        self.peek = None;
+        self.autoscroll = None;
+        self.light = None;
+        self.pager.hide();
+        self.gauge = Gauge::default();
+        self.overview = Overview::default();
+        self.miniature = 0..0;
+        self.motion.stop();
+        self.swipe = Swipe::default();
+        self.selecting = false;
+        self.press = None;
+        self.copying = None;
+        self.coverage = Coverage::default();
     }
 
     /// スライド表示にするかを決める。`None`なら、ページの形で決める。
@@ -1534,15 +1548,8 @@ impl Viewer {
         if !std::mem::replace(&mut self.shown, false) {
             return;
         }
-        self.uploads.clear();
+        self.dismiss();
         self.unlock.hide();
-        self.light = None;
-        self.peek = None;
-        self.pager.hide();
-        self.gauge = Gauge::default();
-        self.autoscroll = None;
-        self.overview = Overview::default();
-        self.coverage = Coverage::default();
         self.scroll_to = Some(self.offset);
         let top = (self.offset.y * scale) as usize;
         let visible = self
@@ -4718,5 +4725,150 @@ mod tests {
         assert!(!pane.viewer.overview.is_wide());
         assert_eq!(count(&pane), 0);
         assert!(count(&overview()) > 1);
+    }
+
+    #[test]
+    fn 読み直しや失敗で小窓と中ボタンのスクロールが終わり検索と場所と倍率は残る() {
+        let mut pane = Pane::new();
+        pane.frame(key(Key::Plus));
+        pane.settle();
+        let third = pane.viewer.layout.page(2).start as f32;
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, third));
+        pane.settle();
+        pane.viewer.open_search();
+        pane.viewer.read(2, page_text(200.0, &["some words"]));
+        let word = pane
+            .viewer
+            .on_screen(
+                2,
+                Area {
+                    left: 160.0,
+                    top: 200.0,
+                    right: 170.0,
+                    bottom: 210.0,
+                },
+                1.0,
+            )
+            .unwrap()
+            .center();
+        pane.press(word, true);
+        pane.press(word, false);
+        pane.press(word, true);
+        pane.press(word, false);
+        assert!(pane.viewer.selected().is_some());
+        pane.viewer.trail = Trail::new(
+            "図2".to_owned(),
+            vec![Goal::From(0, FIGURE), Goal::From(1, FIGURE)],
+            0,
+        );
+        let to = Destination {
+            page: 5,
+            x: None,
+            y: Some(400.0),
+        };
+        let area = Area {
+            left: 100.0,
+            top: 100.0,
+            right: 120.0,
+            bottom: 110.0,
+        };
+        pane.viewer.linked(
+            2,
+            vec![Link {
+                area,
+                target: Target::Place(to),
+                color: None,
+            }],
+        );
+        pane.viewer.peeks = true;
+        let link = pane.viewer.on_screen(2, area, 1.0).unwrap().center();
+        pane.point(link);
+        pane.settle();
+        pane.peeked(to);
+        pane.settle();
+        assert!(pane.viewer.inset().is_some());
+        let place = pane.viewer.place.unwrap();
+        let width = pane.viewer.page_width;
+        assert!(place.top.page == 2 && width.is_some());
+
+        // パスワードが要るようになったら、小窓も選択も参照の欄も消え、検索・場所・倍率は残る。
+        let sizes = Arc::clone(&pane.viewer.sizes);
+        pane.viewer.opened(Err(Trouble::Locked));
+        pane.frame(Vec::new());
+        assert!(pane.viewer.peek.is_none());
+        assert!(pane.viewer.trail.is_none());
+        assert!(pane.viewer.selection.is_none());
+        assert!(pane.viewer.is_searching());
+        assert_eq!(pane.viewer.place, Some(place));
+        assert_eq!(pane.viewer.page_width, width);
+
+        // パスワードを入れて開けた後も、検索・場所・倍率はそのまま残る。
+        pane.viewer.opened(Ok(sizes.clone()));
+        pane.settle();
+        assert!(pane.viewer.error.is_none());
+        assert!(pane.viewer.is_searching());
+        assert_eq!(pane.viewer.place, Some(place));
+        assert_eq!(pane.viewer.page_width, width);
+
+        // 中ボタンのスクロールも、パスワード要求・読込エラー・読み直しのどれでも終わる。
+        for outcome in [
+            Err(Trouble::Locked),
+            Err("読めない".to_owned().into()),
+            Ok(sizes),
+        ] {
+            let mut pane = Pane::autoscrolling();
+            pane.viewer.set_zoom(1.25);
+            pane.viewer.open_search();
+            pane.frame(Vec::new());
+            assert!(pane.viewer.is_autoscrolling());
+            let page = pane.viewer.place.unwrap().top.page;
+            let width = pane.viewer.page_width;
+            pane.viewer.opened(outcome);
+            pane.frame(Vec::new());
+            assert!(!pane.viewer.is_autoscrolling());
+            assert!(pane.viewer.is_searching());
+            assert_eq!(pane.viewer.place.unwrap().top.page, page);
+            assert_eq!(pane.viewer.page_width, width);
+        }
+    }
+
+    #[test]
+    fn 裏に回ると小窓と中ボタンのスクロールは終わり選択と参照の欄は残る() {
+        let (mut pane, _) = peeking();
+        pane.viewer.read(0, page_text(400.0, &["some words"]));
+        pane.drag(on_page(105.0, 405.0), on_page(145.0, 405.0));
+        assert!(pane.viewer.selected().is_some());
+        // 再びリンクに触れて小窓を出す。
+        let to = Destination {
+            page: 3,
+            x: None,
+            y: Some(400.0),
+        };
+        pane.point(on_page(110.0, 105.0));
+        pane.settle();
+        pane.peeked(to);
+        pane.settle();
+        assert!(pane.viewer.inset().is_some());
+        pane.viewer.open_search();
+        pane.viewer.set_zoom(1.5);
+        pane.viewer.trail = Trail::new(
+            "図2".to_owned(),
+            vec![Goal::From(0, FIGURE), Goal::From(1, FIGURE)],
+            0,
+        );
+        pane.frame(Vec::new());
+        let place = pane.viewer.place;
+
+        pane.viewer.hide(1.0);
+        assert!(pane.viewer.peek.is_none());
+        assert!(pane.viewer.selected().is_some());
+        assert!(pane.viewer.trail.is_some());
+        assert!(pane.viewer.is_searching());
+        assert_eq!(pane.viewer.place, place);
+
+        let mut autoscroll = Pane::autoscrolling();
+        assert!(autoscroll.viewer.is_autoscrolling());
+        autoscroll.viewer.hide(1.0);
+        assert!(!autoscroll.viewer.is_autoscrolling());
     }
 }
