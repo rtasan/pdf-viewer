@@ -37,6 +37,23 @@ type Handle = *mut c_void;
 const GOTO: u32 = 1;
 /// ページに置かれているもののうち、文字のかたまり。
 const TEXT: c_int = 1;
+/// 埋め込んだ図（Form XObject）の入れ子をたどる深さの上限。
+const MAX_FORM_DEPTH: usize = 32;
+
+/// 壊れたページで割り算やレイアウト計算が壊れないようにする。
+fn sanitize_size(width: f32, height: f32) -> PageSize {
+    let length = |value: f32| {
+        if value.is_finite() {
+            value.max(1.0)
+        } else {
+            1.0
+        }
+    };
+    PageSize {
+        width: length(width),
+        height: length(height),
+    }
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -297,11 +314,10 @@ impl Document {
             let sizes = (0..page_count(handle))
                 .map(|page| {
                     let mut size = SizeF::default();
-                    page_size(handle, page, &mut size);
-                    // 壊れたページで割り算が壊れないようにする。
-                    PageSize {
-                        width: size.width.max(1.0),
-                        height: size.height.max(1.0),
+                    if page_size(handle, page, &mut size) == 0 {
+                        sanitize_size(0.0, 0.0)
+                    } else {
+                        sanitize_size(size.width, size.height)
                     }
                 })
                 .collect();
@@ -325,33 +341,44 @@ impl Document {
         const FORMAT_BGRA: c_int = 4;
         const DRAW_ANNOTATIONS: c_int = 0x01;
         const REVERSE_BYTE_ORDER: c_int = 0x10;
-        let mut rgba = vec![0xFF; region.x.len() * region.y.len() * 4];
-        let (w, h) = (region.x.len() as c_int, region.y.len() as c_int);
-        let (left, top) = (-(region.x.start as c_int), -(region.y.start as c_int));
+        let (rw, rh) = (region.x.len(), region.y.len());
+        let empty = || Raster {
+            width: 0,
+            rgba: Vec::new(),
+        };
+        let Some(bytes) = rw.checked_mul(rh).and_then(|n| n.checked_mul(4)) else {
+            return empty();
+        };
+        let (Ok(w), Ok(h), Ok(full_w), Ok(full_h), Ok(x0), Ok(y0)) = (
+            c_int::try_from(rw),
+            c_int::try_from(rh),
+            c_int::try_from(width),
+            c_int::try_from(height),
+            c_int::try_from(region.x.start),
+            c_int::try_from(region.y.start),
+        ) else {
+            return empty();
+        };
+        let Some(stride) = w.checked_mul(4) else {
+            return empty();
+        };
+        if w == 0 || h == 0 || full_w == 0 || full_h == 0 {
+            return empty();
+        }
+        let mut rgba = vec![0xFF; bytes];
+        let (left, top) = (-x0, -y0);
         if let Some(page) = self.page(page) {
             unsafe {
                 let bitmap =
-                    (self.api.create_bitmap)(w, h, FORMAT_BGRA, rgba.as_mut_ptr().cast(), w * 4);
+                    (self.api.create_bitmap)(w, h, FORMAT_BGRA, rgba.as_mut_ptr().cast(), stride);
                 if !bitmap.is_null() {
                     let flags = DRAW_ANNOTATIONS | REVERSE_BYTE_ORDER;
-                    (self.api.render)(
-                        bitmap,
-                        page.handle,
-                        left,
-                        top,
-                        width as c_int,
-                        height as c_int,
-                        0,
-                        flags,
-                    );
+                    (self.api.render)(bitmap, page.handle, left, top, full_w, full_h, 0, flags);
                     (self.api.destroy_bitmap)(bitmap);
                 }
             }
         }
-        Raster {
-            width: region.x.len(),
-            rgba,
-        }
+        Raster { width: rw, rgba }
     }
 }
 
@@ -474,7 +501,7 @@ impl Page {
                 let page = [page.left, page.top, page.right, page.bottom].map(f64::from);
                 for index in 0..(self.api.count_objects)(self.handle) {
                     let object = (self.api.get_object)(self.handle, index);
-                    let rect = self.look(object, Matrix::SAME, page, &mut seen.clips);
+                    let rect = self.look(object, Matrix::SAME, page, &mut seen.clips, 0);
                     if (self.api.object_type)(object) != TEXT {
                         seen.shapes.extend(rect);
                     }
@@ -492,18 +519,25 @@ impl Page {
         place: Matrix,
         limit: Rect,
         clips: &mut HashMap<Handle, Rect>,
+        depth: usize,
     ) -> Option<Rect> {
         const FORM: c_int = 5;
+        if object.is_null() {
+            return None;
+        }
         unsafe {
-            let limit = self.clip(object, place, limit);
             let kind = (self.api.object_type)(object);
+            if kind == FORM && depth >= MAX_FORM_DEPTH {
+                return None;
+            }
+            let limit = self.clip(object, place, limit);
             if kind == FORM {
                 let mut own = Matrix::SAME;
                 (self.api.object_matrix)(object, &mut own);
                 let place = own.then(place);
                 let inner = (0..(self.api.count_inner)(object)).filter_map(|index| {
                     let inner = (self.api.get_inner)(object, index as u32);
-                    self.look(inner, place, limit, clips)
+                    self.look(inner, place, limit, clips, depth + 1)
                 });
                 return inner.reduce(union);
             }
@@ -1142,13 +1176,105 @@ mod tests {
         })
     }
 
+    /// `depth`段だけ入れ子になったForm XObjectの中に線分を1本置いたPDF。
+    fn nested_forms(depth: usize) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /X 5 0 R >> >> /Contents 4 0 R >>".to_owned(),
+            "<< /Length 5 >> stream\n/X Do\nendstream".to_owned(),
+        ];
+        for level in 0..depth {
+            let next_id = 6 + level;
+            let (resources, body) = if level + 1 < depth {
+                (
+                    format!("/Resources << /XObject << /X {next_id} 0 R >> >>"),
+                    "/X Do",
+                )
+            } else {
+                (String::new(), "10 50 m 190 50 l S")
+            };
+            objects.push(format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] {resources} /Length {} >> stream\n{body}\nendstream",
+                body.len()
+            ));
+        }
+        file(&objects, "")
+    }
+
     #[test]
     fn 切り抜かれて見えない部分と正しいパスワード() {
         // PDFiumは同時に1つしか使えないので、1つのテストにまとめる。
         if prepare() {
             hides_clipped();
             opens_with_password();
+            cuts_off_deep_forms();
         }
+    }
+
+    fn cuts_off_deep_forms() {
+        let shallow = Document::open(nested_forms(2), None).unwrap();
+        assert_eq!(shallow.page(0).unwrap().shapes().len(), 1);
+        let at_limit = Document::open(nested_forms(MAX_FORM_DEPTH), None).unwrap();
+        assert_eq!(at_limit.page(0).unwrap().shapes().len(), 1);
+        let over_limit = Document::open(nested_forms(MAX_FORM_DEPTH + 1), None).unwrap();
+        assert!(over_limit.page(0).unwrap().shapes().is_empty());
+        let deep = Document::open(nested_forms(40), None).unwrap();
+        assert!(deep.page(0).unwrap().shapes().is_empty());
+
+        // 極端な縦横比や0サイズのページも開けて有限な大きさになる。
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 3 14400] >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] >>".to_owned(),
+        ];
+        let extreme = Document::open(file(&objects, ""), None).unwrap();
+        assert_eq!(
+            extreme.sizes()[0],
+            PageSize {
+                width: 3.0,
+                height: 14_400.0,
+            }
+        );
+        assert!(extreme.sizes()[1].width.is_finite() && extreme.sizes()[1].width >= 1.0);
+        assert!(extreme.sizes()[1].height.is_finite() && extreme.sizes()[1].height >= 1.0);
+    }
+
+    #[test]
+    fn 壊れたページサイズを有限の正の数に直す() {
+        let ok = sanitize_size(595.0, 842.0);
+        assert_eq!(
+            ok,
+            PageSize {
+                width: 595.0,
+                height: 842.0,
+            }
+        );
+        for (w, h) in [
+            (f32::INFINITY, 842.0),
+            (595.0, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NAN),
+            (0.0, -5.0),
+            (0.5, 0.25),
+        ] {
+            let size = sanitize_size(w, h);
+            assert!(
+                size.width.is_finite() && size.width >= 1.0,
+                "{w} {h}: {size:?}"
+            );
+            assert!(
+                size.height.is_finite() && size.height >= 1.0,
+                "{w} {h}: {size:?}"
+            );
+        }
+        assert_eq!(
+            sanitize_size(f32::INFINITY, f32::NAN),
+            PageSize {
+                width: 1.0,
+                height: 1.0,
+            }
+        );
     }
 
     fn opens_with_password() {
