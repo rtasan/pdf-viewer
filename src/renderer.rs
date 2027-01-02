@@ -108,8 +108,12 @@ pub enum Event {
         tab: TabId,
         goal: Goal,
         spotlight: Spotlight,
+        reference: Option<ReferenceRequest>,
     },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceRequest(pub u64);
 
 /// ページを描くこと以外で、PDFから読んでほしいもの。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,7 +142,7 @@ enum Command {
     /// パスワードを渡して、もう一度開く。
     Unlock(DocId, String),
     Close(DocId),
-    Ask(DocId, TabId, Ask),
+    Ask(DocId, TabId, Ask, Option<ReferenceRequest>),
 }
 
 /// 描画スレッドへの頼みごと。
@@ -232,7 +236,15 @@ impl Renderer {
 
     /// 操作への返事を待たせないように、ページを描くより先に読む。
     pub fn ask(&self, doc: DocId, tab: TabId, ask: Ask) {
-        self.tell(|inbox| inbox.commands.push_back(Command::Ask(doc, tab, ask)));
+        self.tell(|inbox| inbox.commands.push_back(Command::Ask(doc, tab, ask, None)));
+    }
+
+    pub fn ask_reference(&self, doc: DocId, tab: TabId, ask: Ask, request: ReferenceRequest) {
+        self.tell(|inbox| {
+            inbox
+                .commands
+                .push_back(Command::Ask(doc, tab, ask, Some(request)))
+        });
     }
 
     /// 一覧を丸ごと置き換える。通り過ぎたページの依頼は、これで消える。
@@ -263,7 +275,7 @@ impl Renderer {
             inbox.reads.retain(|read| read.1 != tab);
             inbox.links.retain(|read| read.1 != tab);
             inbox.commands.retain(
-                |command| !matches!(command, Command::Ask(_, id, Ask::Links(_)) if *id == tab),
+                |command| !matches!(command, Command::Ask(_, id, Ask::Links(_), _) if *id == tab),
             );
         });
     }
@@ -279,7 +291,7 @@ impl Renderer {
     pub fn asked(&self) -> Vec<(TabId, Ask)> {
         let commands = std::mem::take(&mut self.inbox.0.lock().unwrap().commands);
         let ask = |command| match command {
-            Command::Ask(_, tab, ask) => Some((tab, ask)),
+            Command::Ask(_, tab, ask, _) => Some((tab, ask)),
             _ => None,
         };
         commands.into_iter().filter_map(ask).collect()
@@ -297,7 +309,7 @@ impl Renderer {
             .commands
             .iter()
             .filter_map(|command| match *command {
-                Command::Ask(doc, tab, Ask::Links(page)) => Some((doc, tab, page)),
+                Command::Ask(doc, tab, Ask::Links(page), _) => Some((doc, tab, page)),
                 _ => None,
             })
             .chain(inbox.links.iter().copied())
@@ -433,8 +445,8 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                 entries.remove(&doc);
                 None
             }
-            Some(Work::Command(Command::Ask(doc, tab, ask))) => {
-                open(doc).and_then(|document| answer(document, doc, tab, ask))
+            Some(Work::Command(Command::Ask(doc, tab, ask, reference))) => {
+                open(doc).and_then(|document| answer(document, doc, tab, ask, reference))
             }
             // 読み直してページが減ると、なくなったページの依頼が残っていることがある。
             Some(Work::Draw(job)) => open(job.doc)
@@ -464,7 +476,13 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
     }
 }
 
-fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event> {
+fn answer(
+    document: &Document,
+    doc: DocId,
+    tab: TabId,
+    ask: Ask,
+    reference: Option<ReferenceRequest>,
+) -> Option<Event> {
     match ask {
         Ask::Links(page) => {
             let links = document.links(page);
@@ -487,6 +505,7 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
                 tab,
                 goal,
                 spotlight,
+                reference,
             })
         }
         Ask::Reach(to) => {
@@ -538,6 +557,7 @@ fn answer(document: &Document, doc: DocId, tab: TabId, ask: Ask) -> Option<Event
                 tab,
                 goal: Goal::To(to),
                 spotlight,
+                reference,
             })
         }
     }
@@ -649,7 +669,7 @@ mod tests {
         renderer.ask(1, 2, Ask::Text(4));
         let mut inbox = renderer.inbox.0.lock().unwrap();
         let mut take = || format!("{:?}", inbox.take());
-        assert_eq!(take(), "Some(Command(Ask(1, 2, Text(4))))");
+        assert_eq!(take(), "Some(Command(Ask(1, 2, Text(4), None)))");
         assert!(take().starts_with("Some(Draw("));
         assert_eq!(take(), "Some(Read(1, 3, 7))");
         assert_eq!(take(), "Some(Read(1, 2, 8))");

@@ -20,7 +20,7 @@ use crate::{
     panes::{GroupId, Panes, Side, TabId, drop_side, half},
     pdfium::{PageSize, Trouble},
     peek::Goal,
-    renderer::{Ask, DocId, Event, Job, Renderer},
+    renderer::{Ask, DocId, Event, Job, ReferenceRequest, Renderer},
     sidebar::{self, Chosen, Open, SWITCH_HEIGHT, Sidebar, TOGGLE_WIDTH, show_toggle},
     target::{Area, Spotlight},
     tie::{self, End},
@@ -152,6 +152,8 @@ pub struct Workspace {
     closed: Vec<Closed>,
     /// 次の参照もここに出し、`Esc`で参照表示を終える。
     reference: Option<Reference>,
+    /// 参照用タブに送った最後の飛び先の依頼。
+    reference_request: Option<ReferenceRequest>,
     tie: Option<Tie>,
     /// 前のフレームで文字を入力していたか。`Esc`を押したフレームでは、もう欄から外れている。
     typing: bool,
@@ -172,6 +174,7 @@ impl Workspace {
             dragging: None,
             closed: Vec::new(),
             reference: None,
+            reference_request: None,
             tie: None,
             typing: false,
             reveal: None,
@@ -422,6 +425,7 @@ impl Workspace {
         self.panes.close(tab);
         if self.reference_tab() == Some(tab) {
             self.reference = None;
+            self.reference_request = None;
             self.tie = None;
         }
         let Some(viewer) = self.viewers.remove(&tab) else {
@@ -455,41 +459,56 @@ impl Workspace {
             return;
         };
         let doc = self.viewers[&from].doc;
-        let reference =
-            if let Some(current) = self.reference.filter(|r| self.viewers[&r.tab()].doc == doc) {
-                self.panes.activate(current.tab());
-                current
+        let old = self.reference.and_then(|reference| {
+            let group = self.panes.group_of(reference.tab())?;
+            // 参照を開く元の区画には出さない。
+            (group != source).then_some((reference, group))
+        });
+        let reference = if let Some((current, _)) =
+            old.filter(|(current, _)| self.viewers[&current.tab()].doc == doc)
+        {
+            self.panes.activate(current.tab());
+            current
+        } else {
+            let next = if let Some(tab) = old.and_then(|(_, group)| self.tab_of(doc, group)) {
+                self.panes.activate(tab);
+                Reference::Existing(tab, self.viewers[&tab].place)
             } else {
-                let old = self
-                    .reference_tab()
-                    .and_then(|tab| Some((tab, self.panes.group_of(tab)?)));
-                let next = if let Some(tab) = old.and_then(|(_, group)| self.tab_of(doc, group)) {
-                    self.panes.activate(tab);
-                    Reference::Existing(tab, self.viewers[&tab].place)
+                let new = self.duplicate(from);
+                self.viewers
+                    .get_mut(&new)
+                    .expect("今作った")
+                    .begin_reference();
+                if let Some((current, group)) = old {
+                    self.panes.activate(current.tab());
+                    self.panes.open(new, group);
                 } else {
-                    let new = self.duplicate(from);
-                    let viewer = self.viewers.get_mut(&new).expect("今作った");
-                    viewer.begin_reference();
-                    // 別のPDFの参照を出していたら、同じ場所で入れ替える。
-                    if let Some((tab, group)) = old {
-                        self.panes.activate(tab);
-                        self.panes.open(new, group);
-                    } else {
-                        self.panes.move_tab_beside(new, source, Side::Right);
-                    }
-                    Reference::Temporary(new)
-                };
-                self.end_reference();
-                next
+                    self.panes.move_tab_beside(new, source, Side::Right);
+                }
+                Reference::Temporary(new)
             };
+            if self.reference_tab() == Some(from) {
+                // これまでの参照タブが本文になったので、閉じずに残す。
+                self.keep();
+            } else {
+                self.end_reference();
+            }
+            next
+        };
         let tab = reference.tab();
         if let Some(viewer) = self.viewers.get_mut(&tab) {
-            viewer.trail = None;
+            viewer.end_reference();
         }
         self.reference = Some(reference);
         self.reveal = Some(tab);
         self.panes.focus(source);
-        self.renderer.ask(doc, tab, to);
+        self.request_reference_jump(doc, tab, to);
+    }
+
+    fn request_reference_jump(&mut self, doc: DocId, tab: TabId, to: Ask) {
+        let request = ReferenceRequest(self.panes.new_id());
+        self.reference_request = Some(request);
+        self.renderer.ask_reference(doc, tab, to, request);
     }
 
     fn end_reference(&mut self) {
@@ -505,8 +524,9 @@ impl Workspace {
         if let Some(reference) = self.reference.take()
             && let Some(viewer) = self.viewers.get_mut(&reference.tab())
         {
-            viewer.trail = None;
+            viewer.end_reference();
         }
+        self.reference_request = None;
         self.tie = None;
     }
 
@@ -726,6 +746,7 @@ impl Workspace {
                 }
             }
             Event::Reached { tab, to, found } => {
+                // 番号の照合に使う情報で、タブの位置は変えない。
                 if let Some(viewer) = self.viewers.get_mut(&tab) {
                     viewer.reached(to, found);
                 }
@@ -744,17 +765,22 @@ impl Workspace {
                 tab,
                 goal,
                 spotlight,
+                reference,
             } => {
-                // 参照を送ったら、線も新しい所につなぎ直す。
-                let own = |tie: &&mut Tie| {
-                    let from = |goal| matches!(goal, Goal::From(..));
-                    tie.tab == tab && (tie.goal == goal || (from(tie.goal) && from(goal)))
-                };
-                if let Some(tie) = self.tie.as_mut().filter(own) {
-                    tie.goal = goal;
-                    tie.spotlight = Some(spotlight);
-                }
-                if let Some(viewer) = self.viewers.get_mut(&tab) {
+                if let Some(request) = reference {
+                    if self.reference_request != Some(request) || self.reference_tab() != Some(tab)
+                    {
+                        return;
+                    }
+                    // 参照を送ったら、線も新しい所につなぎ直す。
+                    if let Some(tie) = &mut self.tie {
+                        tie.goal = goal;
+                        tie.spotlight = Some(spotlight);
+                    }
+                    if let Some(viewer) = self.viewers.get_mut(&tab) {
+                        viewer.found_reference(spotlight);
+                    }
+                } else if let Some(viewer) = self.viewers.get_mut(&tab) {
                     viewer.found(spotlight);
                 }
             }
@@ -1038,6 +1064,8 @@ impl Workspace {
         let mut budget = UPLOAD_PIXELS_PER_FRAME;
         let mut wanted = Vec::new();
         let mut aside = None;
+        let mut trail_jump = None;
+        let reference = self.reference_tab();
         // 今使っている区画を先にして、同じ急ぎ具合ならそちらを優先する。
         let mut places: Vec<_> = places.iter().collect();
         places.sort_by_key(|place| place.group != focused);
@@ -1056,6 +1084,11 @@ impl Workspace {
                     self.history.set_overview_width(viewer.overview_width);
                     for ask in viewer.asks.drain(..) {
                         self.renderer.ask(viewer.doc, viewer.tab, ask);
+                    }
+                    if let Some(goal) = viewer.trail_jump.take()
+                        && reference == Some(viewer.tab)
+                    {
+                        trail_jump = Some((viewer.doc, viewer.tab, goal));
                     }
                     if let Some(password) = viewer.password.take() {
                         self.renderer.unlock(viewer.doc, password);
@@ -1112,8 +1145,7 @@ impl Workspace {
             if let Some(viewer) = reference.and_then(|tab| self.viewers.get_mut(&tab)) {
                 viewer.trail = Trail::new(link.name, link.goals, link.at);
             }
-            // 参照用区画の中のリンクなら、つなぐ元が見えなくなるので出さない。
-            self.tie = reference.filter(|tab| *tab != from).map(|tab| Tie {
+            self.tie = reference.map(|tab| Tie {
                 from,
                 link: (link.page, link.area),
                 tab,
@@ -1121,6 +1153,8 @@ impl Workspace {
                 spotlight: None,
             });
             ui.ctx().request_repaint();
+        } else if let Some((doc, tab, goal)) = trail_jump {
+            self.request_reference_jump(doc, tab, Ask::Spotlight(goal));
         }
     }
 
@@ -2451,6 +2485,7 @@ mod tests {
                 tab,
                 goal: Goal::To(to),
                 spotlight,
+                reference: screen.workspace.reference_request,
             };
             screen.workspace.handle(&screen.ctx, found);
         }
@@ -2685,6 +2720,123 @@ mod tests {
         assert_eq!(screen.workspace.panes.group(group).tabs, [existing]);
     }
 
+    fn 参照用区画に通常タブを開く(screen: &mut Screen) -> (TabId, TabId, GroupId) {
+        let a = screen.id("a.pdf");
+        let b = screen.id("b.pdf");
+        screen.workspace.refer(b, Ask::Heading(0));
+        let temporary = screen.workspace.reference_tab().unwrap();
+        let group = screen.workspace.panes.group_of(temporary).unwrap();
+        screen.workspace.panes.focus(group);
+        screen.workspace.open(Path::new("a.pdf"));
+        let existing = screen.workspace.active().unwrap();
+        screen.load();
+        (a, existing, group)
+    }
+
+    #[test]
+    fn 参照用区画の通常タブからも参照は横に出す() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        let (_, from, group) = 参照用区画に通常タブを開く(&mut screen);
+        let to = Destination {
+            page: 5,
+            x: None,
+            y: None,
+        };
+        screen.workspace.refer(from, Ask::Spotlight(Goal::To(to)));
+        let destination = screen.workspace.reference_tab().unwrap();
+        assert_ne!(screen.workspace.panes.group_of(destination), Some(group));
+        assert_eq!(screen.workspace.panes.group_of(from), Some(group));
+        assert_eq!(screen.workspace.active(), Some(from));
+
+        let group = screen.workspace.panes.group_of(destination).unwrap();
+        screen
+            .workspace
+            .refer(destination, Ask::Spotlight(Goal::To(to)));
+        let next = screen.workspace.reference_tab().unwrap();
+        assert_ne!(screen.workspace.panes.group_of(next), Some(group));
+        assert_eq!(screen.workspace.panes.group_of(destination), Some(group));
+        assert_eq!(screen.workspace.active(), Some(destination));
+    }
+
+    #[test]
+    fn 参照を終えた通常タブは古い応答や適用前のジャンプで動かない() {
+        let mut pages = Vec::new();
+        for switch in [false, true] {
+            for late in [true, false] {
+                let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+                let b = screen.id("b.pdf");
+                let (a, tab, _) = 参照用区画に通常タブを開く(&mut screen);
+                let to = Destination {
+                    page: 5,
+                    x: None,
+                    y: None,
+                };
+                screen.workspace.refer(a, Ask::Spotlight(Goal::To(to)));
+                assert_eq!(screen.workspace.reference_tab(), Some(tab));
+                let before = screen.workspace.viewers[&tab].place.unwrap().top.page;
+                assert_eq!(before, 0);
+                let request = screen.workspace.reference_request;
+                assert!(request.is_some());
+                let answer = |screen: &mut Screen, reference| {
+                    let area = origin(to.page);
+                    screen.workspace.handle(
+                        &screen.ctx,
+                        Event::Found {
+                            tab,
+                            goal: Goal::To(to),
+                            spotlight: Spotlight {
+                                page: to.page,
+                                area,
+                                title: None,
+                                band: false,
+                                gap: area.top,
+                                lane: None,
+                                margin: None,
+                            },
+                            reference,
+                        },
+                    );
+                };
+                if !late {
+                    answer(&mut screen, request);
+                }
+                if switch {
+                    screen.workspace.refer(b, Ask::Heading(0));
+                    screen.workspace.activate(tab);
+                } else {
+                    escape(&mut screen);
+                }
+                if late {
+                    answer(&mut screen, request);
+                }
+                screen.frame(Vec::new(), Modifiers::NONE);
+                screen.frame(Vec::new(), Modifiers::NONE);
+                pages.push(screen.workspace.viewers[&tab].place.unwrap().top.page);
+                if !switch && late {
+                    answer(&mut screen, None);
+                    screen.frame(Vec::new(), Modifiers::NONE);
+                    screen.frame(Vec::new(), Modifiers::NONE);
+                    assert_eq!(screen.workspace.viewers[&tab].place.unwrap().top.page, 5);
+                }
+                if switch && late {
+                    // 同じタブに同じ参照を出し直しても、前の応答では動かない。
+                    screen.workspace.refer(a, Ask::Spotlight(Goal::To(to)));
+                    assert_eq!(screen.workspace.reference_tab(), Some(tab));
+                    let current = screen.workspace.reference_request;
+                    assert_ne!(current, request);
+                    answer(&mut screen, request);
+                    screen.frame(Vec::new(), Modifiers::NONE);
+                    assert_eq!(screen.workspace.viewers[&tab].place.unwrap().top.page, 0);
+                    answer(&mut screen, current);
+                    screen.frame(Vec::new(), Modifiers::NONE);
+                    screen.frame(Vec::new(), Modifiers::NONE);
+                    assert_eq!(screen.workspace.viewers[&tab].place.unwrap().top.page, 5);
+                }
+            }
+        }
+        assert_eq!(pages, [0, 0, 0, 0]);
+    }
+
     #[test]
     fn ピンの印で普通の区画に変わる() {
         let mut screen = Screen::new(&["a.pdf"]);
@@ -2888,6 +3040,7 @@ mod tests {
                 lane: None,
                 margin: None,
             },
+            reference: screen.workspace.reference_request,
         };
         screen.workspace.handle(&screen.ctx, found);
         screen.frame(Vec::new(), Modifiers::NONE);

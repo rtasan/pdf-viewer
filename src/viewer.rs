@@ -320,6 +320,8 @@ pub struct Viewer {
     pub aside: Option<Aside>,
     /// 参照用区画で順に見ている、1つの番号の参照。
     pub trail: Option<Trail>,
+    /// 参照を送る操作で次に出したい場所。
+    pub trail_jump: Option<Goal>,
     /// 最後に描いたときの、1ページ目の左上（物理ピクセル）。
     corner: Pos2,
     /// リンクに触れたら、参照先を小窓に出すか。
@@ -336,8 +338,8 @@ pub struct Viewer {
     peek: Option<Peek>,
     /// 小窓を出してから、まだ動かしていないか。その間は、出した画像だけで足りる。
     untouched: bool,
-    /// 次のフレームで飛ぶ先。
-    jump: Option<Spotlight>,
+    /// 次のフレームで飛ぶ先と、横に出す参照かどうか。
+    jump: Option<(Spotlight, bool)>,
     light: Option<Light>,
     /// 飛ぶ前に見ていた場所と、戻る前に見ていた場所。新しいものほど後ろ。
     back: Vec<Spot>,
@@ -402,6 +404,7 @@ impl Viewer {
             url: None,
             aside: None,
             trail: None,
+            trail_jump: None,
             corner: Pos2::ZERO,
             peeks: false,
             frames: false,
@@ -476,6 +479,7 @@ impl Viewer {
             url: None,
             aside: None,
             trail: None,
+            trail_jump: None,
             corner: Pos2::ZERO,
             peeks: false,
             frames: false,
@@ -690,7 +694,23 @@ impl Viewer {
 
     /// 飛び先の範囲が分かった。次のフレームで飛ぶ。
     pub fn found(&mut self, spotlight: Spotlight) {
-        self.jump = Some(spotlight);
+        self.jump = Some((spotlight, false));
+    }
+
+    pub fn found_reference(&mut self, spotlight: Spotlight) {
+        self.jump = Some((spotlight, true));
+    }
+
+    pub fn cancel_reference_jump(&mut self) {
+        if matches!(self.jump, Some((_, true))) {
+            self.jump = None;
+        }
+    }
+
+    pub fn end_reference(&mut self) {
+        self.trail = None;
+        self.trail_jump = None;
+        self.cancel_reference_jump();
     }
 
     /// `Alt+←`と`Alt+→`、マウスの戻る・進むボタンで、飛ぶ前と後の場所を行き来する。
@@ -726,7 +746,7 @@ impl Viewer {
 
     /// 飛び先が見える位置を決めて、元の場所を覚える。
     fn jump(&mut self, scale: f32) {
-        let Some(spotlight) = self.jump.take() else {
+        let Some((spotlight, _)) = self.jump.take() else {
             return;
         };
         // 頼んだ後に読み直して、ページが減っていることがある。
@@ -965,7 +985,8 @@ impl Viewer {
     /// 参照用区画で、`step`だけ先の参照を見せる。
     pub fn step_trail(&mut self, ctx: &egui::Context, step: i32) {
         if let Some(goal) = self.trail.as_mut().and_then(|trail| trail.go(step)) {
-            self.asks.push(Ask::Spotlight(goal));
+            self.cancel_reference_jump();
+            self.trail_jump = Some(goal);
             ctx.request_repaint();
         }
     }
