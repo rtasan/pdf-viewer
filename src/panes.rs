@@ -683,9 +683,20 @@ fn beside(node: &Node, group: GroupId) -> Option<(GroupId, Side)> {
         (_, false) => (index - 1, Side::Right),
         (_, true) => (index - 1, Side::Down),
     };
-    match split.children[other] {
-        Node::Group(id) => Some((id, side)),
-        Node::Split(_) => None,
+    edge_group(&split.children[other], side).map(|id| (id, side))
+}
+
+/// `side`の端に触れる区画を選ぶ。その端に沿って並ぶ場合は、上か左を選ぶ。
+fn edge_group(node: &Node, side: Side) -> Option<GroupId> {
+    match node {
+        Node::Group(id) => Some(*id),
+        Node::Split(split) => {
+            let child = match (split.stacked, side) {
+                (false, Side::Right) | (true, Side::Down) => split.children.last(),
+                _ => split.children.first(),
+            }?;
+            edge_group(child, side)
+        }
     }
 }
 
@@ -954,6 +965,72 @@ mod tests {
         panes.close(10);
         // 最後の区画は、空でも残る。
         assert!(panes.group(panes.focused()).tabs.is_empty());
+    }
+
+    #[test]
+    fn 区画を開き直すと分割された隣の近い側に戻る() {
+        let mut panes = panes();
+        panes.open(13, 0);
+        // 右の11に面する左上の区画は、さらに左右に分かれている。
+        panes.move_tab_beside(11, 0, Side::Right);
+        panes.move_tab_beside(13, 0, Side::Down);
+        panes.move_tab_beside(10, 0, Side::Right);
+
+        let group = panes.group_of(11).unwrap();
+        let beside = panes.beside(group);
+        panes.close(11);
+        panes.focus(panes.group_of(13).unwrap());
+        let revived = panes.revive(group, beside);
+        panes.open(11, revived);
+
+        assert_eq!(revived, group);
+        assert_eq!(
+            places(&panes),
+            [
+                (12, [0.0, 0.0, 33.0, 50.0]),
+                (10, [33.0, 0.0, 67.0, 50.0]),
+                (11, [67.0, 0.0, 100.0, 50.0]),
+                (13, [0.0, 50.0, 100.0, 100.0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn 区画を開き直すと隣が一つなら元の場所に戻る() {
+        let mut panes = panes();
+        panes.move_tab_beside(10, 0, Side::Up);
+        let before = places(&panes);
+
+        let group = panes.group_of(10).unwrap();
+        let beside = panes.beside(group);
+        panes.close(10);
+        let revived = panes.revive(group, beside);
+        panes.open(10, revived);
+
+        assert_eq!(revived, group);
+        assert_eq!(places(&panes), before);
+    }
+
+    #[test]
+    fn 区画を開き直すと覚えた隣がなければ今使っている区画に入る() {
+        let mut panes = panes();
+        panes.open(13, 0);
+        panes.move_tab_beside(11, 0, Side::Right);
+        let neighbor = panes.group_of(11).unwrap();
+        panes.move_tab_beside(10, neighbor, Side::Right);
+        let group = panes.group_of(10).unwrap();
+        panes.move_tab_beside(13, group, Side::Right);
+
+        let beside = panes.beside(group);
+        assert_eq!(beside, Some((neighbor, Side::Right)));
+        panes.close(10);
+        panes.close(11);
+        panes.focus(0);
+        let revived = panes.revive(group, beside);
+        panes.open(10, revived);
+
+        assert_eq!(panes.group_of(10), Some(0));
+        assert_eq!(panes.groups.len(), 2);
     }
 
     #[test]
