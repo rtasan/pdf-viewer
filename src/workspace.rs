@@ -1124,6 +1124,21 @@ impl Workspace {
                 }
             }
         }
+        // 中ボタンのスクロールを終える押下を、別の区画でも本文に渡さない。
+        // eguiは前のフレームの領域で押下の行き先を決めるため、表示を終えた状態を使う。
+        if let Some(scrolling) = self
+            .viewers
+            .values()
+            .find(|viewer| viewer.is_autoscrolling())
+        {
+            for place in &places {
+                let active = self.panes.group(place.group).active();
+                if active.is_some_and(|tab| tab != scrolling.tab) {
+                    let id = Id::unique(("autoscroll_stop", place.group));
+                    ui.interact(place.body, id, Sense::click_and_drag());
+                }
+            }
+        }
         self.show_tie(ui, &places);
         self.share_pictures();
 
@@ -2054,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn 中ボタンのスクロールは押した区画だけで動きescで終わる() {
+    fn 中ボタンのスクロールは押した区画だけで動きescやホイールで終わる() {
         let mut screen = Screen::new(&["a.pdf"]);
         screen.key(Key::Backslash);
         screen.load();
@@ -2071,6 +2086,85 @@ mod tests {
         assert_eq!(count(&screen), 0);
         // `Esc`で終えただけで、タブは閉じない。
         assert_eq!(screen.workspace.viewers.len(), 2);
+
+        screen.click(Pos2::new(750.0, 200.0), egui::PointerButton::Middle);
+        assert_eq!(count(&screen), 1);
+        crate::wheel::leave(
+            &screen.ctx,
+            crate::slides::Rolled {
+                notches: -1.0,
+                fine: 0.0,
+            },
+        );
+        screen.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(count(&screen), 0);
+    }
+
+    #[test]
+    fn 中ボタンのスクロールを終えるクリックではリンクを開かない() {
+        let start = Pos2::new(750.0, 200.0);
+        for x in [750.0, 250.0] {
+            let mut screen = Screen::new(&["a.pdf"]);
+            screen.key(Key::Backslash);
+            screen.load();
+            let right = screen.workspace.active().unwrap();
+            let left = screen.id("a.pdf");
+            let target = if x == start.x { right } else { left };
+            screen.workspace.viewers.get_mut(&target).unwrap().linked(
+                0,
+                vec![Link {
+                    area: Area {
+                        left: 0.0,
+                        top: 0.0,
+                        right: A4.width,
+                        bottom: A4.height,
+                    },
+                    target: crate::target::Target::Place(Destination {
+                        page: 5,
+                        x: None,
+                        y: None,
+                    }),
+                    color: None,
+                }],
+            );
+            screen.click(start, egui::PointerButton::Middle);
+            assert!(screen.workspace.viewers[&right].is_autoscrolling());
+
+            let click_link = |screen: &mut Screen| {
+                let at = Pos2::new(x, start.y);
+                let primary = egui::PointerButton::Primary;
+                let ctrl = Modifiers::COMMAND;
+                screen.button(at, primary, true, ctrl);
+                screen.button(at, primary, false, ctrl);
+            };
+            click_link(&mut screen);
+            assert!(!screen.workspace.viewers[&right].is_autoscrolling());
+            assert!(screen.workspace.reference_tab().is_none(), "x={x}");
+
+            click_link(&mut screen);
+            assert!(screen.workspace.reference_tab().is_some(), "x={x}");
+        }
+    }
+
+    #[test]
+    fn 別の区画では中ボタンのスクロールを終えるクリックで文字を選び始めない() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.key(Key::Backslash);
+        screen.load();
+        let left = screen.id("a.pdf");
+        let right = screen.workspace.active().unwrap();
+        screen.click(Pos2::new(750.0, 200.0), egui::PointerButton::Middle);
+        assert!(screen.workspace.viewers[&right].is_autoscrolling());
+
+        let at = Pos2::new(250.0, 200.0);
+        let primary = egui::PointerButton::Primary;
+        screen.button(at, primary, true, Modifiers::NONE);
+        assert!(!screen.workspace.viewers[&right].is_autoscrolling());
+        assert!(!screen.workspace.viewers[&left].is_selecting());
+        screen.button(at, primary, false, Modifiers::NONE);
+
+        screen.button(at, primary, true, Modifiers::NONE);
+        assert!(screen.workspace.viewers[&left].is_selecting());
     }
 
     /// `a.pdf`と`b.pdf`を開き、`c.pdf`を履歴の一番上に残した画面。

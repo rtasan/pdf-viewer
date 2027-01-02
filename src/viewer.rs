@@ -1791,6 +1791,11 @@ impl Viewer {
         self.autoscroll.is_some()
     }
 
+    #[cfg(test)]
+    pub fn is_selecting(&self) -> bool {
+        self.selecting
+    }
+
     /// ホイールの動きを、描く前に反映した位置を返す。
     ///
     /// `ScrollArea`に任せると、中身を描いた後に反映するので、見えるのが1フレーム遅れる。
