@@ -34,17 +34,22 @@ impl Autoscroll {
         }
     }
 
+    /// 押したまま動かした後、離して終えたか。クリックなら続ける。
+    pub fn drag_ended(&mut self, pointer: Pointer) -> bool {
+        if !self.held {
+            return false;
+        }
+        self.strayed |= pointer.at.is_some_and(|at| at.distance(self.anchor) > REST);
+        self.held = pointer.held;
+        !self.held && self.strayed
+    }
+
     /// 1秒あたりに動く量を返す。終わりなら`None`。
     pub fn step(&mut self, pointer: Pointer) -> Option<Vec2> {
-        let away = pointer.at.map_or(Vec2::ZERO, |at| at - self.anchor);
-        if self.held {
-            self.strayed |= away.length() > REST;
-            self.held = pointer.held;
-            // 押したまま動かしたときは、離すと終わる。クリックなら続ける。
-            if !self.held && self.strayed {
-                return None;
-            }
+        if self.drag_ended(pointer) {
+            return None;
         }
+        let away = pointer.at.map_or(Vec2::ZERO, |at| at - self.anchor);
         Some(Vec2::new(speed(away.x), speed(away.y)))
     }
 

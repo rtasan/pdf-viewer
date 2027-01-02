@@ -149,6 +149,8 @@ pub struct Workspace {
     viewers: HashMap<TabId, Viewer>,
     /// 最後に表示した本文の領域。eguiに入力を渡す前の判定にも使う。
     bodies: Vec<Rect>,
+    /// 本文に張り出す部分も含む、境界をつかめる領域。
+    sash_grabs: Vec<Rect>,
     /// 本文に渡さなかった押下の位置。区画のフォーカスは普段どおり移す。
     stop_position: Option<Pos2>,
     /// 停止のために押下を取り除き、離す操作を待っているボタン。
@@ -178,6 +180,7 @@ impl Workspace {
             documents: HashMap::new(),
             viewers: HashMap::new(),
             bodies: Vec::new(),
+            sash_grabs: Vec::new(),
             stop_position: None,
             stop_buttons: [false; egui::NUM_POINTER_BUTTONS],
             dragging: None,
@@ -350,6 +353,7 @@ impl Workspace {
         // 目次に切り替えていることがあるので、読み直す。
         state = self.history.sidebar();
         let response = show_sash(ui, "sidebar sash", line, false);
+        self.sash_grabs.push(response.interact_rect);
         if response.dragged()
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -576,8 +580,21 @@ impl Workspace {
                     if modifiers.matches_logically(Modifiers::NONE)
             )
         });
-        let mut scrolling = !escapes && self.viewers.values().any(Viewer::is_autoscrolling);
+        let mut scrolling = if escapes {
+            None
+        } else {
+            self.viewers
+                .values_mut()
+                .find(|viewer| viewer.is_autoscrolling())
+        };
         for event in &mut input.events {
+            if scrolling
+                .as_deref_mut()
+                .is_some_and(|viewer| viewer.autoscroll_drag_ended(event))
+            {
+                scrolling = None;
+                crate::wheel::take(ctx);
+            }
             let egui::Event::PointerButton {
                 pos,
                 button,
@@ -595,18 +612,17 @@ impl Workspace {
                 continue;
             }
             *waiting = false;
-            if !std::mem::take(&mut scrolling) {
+            let Some(viewer) = scrolling.take() else {
                 continue;
-            }
+            };
             if self.bodies.iter().any(|rect| rect.contains(pos))
+                && !self.sash_grabs.iter().any(|rect| rect.contains(pos))
                 && ctx
                     .layer_id_at(pos)
                     .is_none_or(|layer| layer.order == egui::Order::Background)
             {
                 self.stop_position = Some(pos);
-                for viewer in self.viewers.values_mut() {
-                    viewer.stop_autoscroll();
-                }
+                viewer.stop_autoscroll();
                 crate::wheel::take(ctx);
                 *waiting = true;
                 *event = egui::Event::PointerMoved(pos);
@@ -623,6 +639,7 @@ impl Workspace {
         // 区画の間のすき間が、そのまま境目の線になる。
         let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
         ui.painter().rect_filled(ui.max_rect(), 0.0, line);
+        self.sash_grabs.clear();
         let whole = self.show_sidebar(ui);
         self.load_shown();
 
@@ -664,6 +681,7 @@ impl Workspace {
         for (index, sash) in sashes.iter().enumerate() {
             let across = usize::from(sash.stacked);
             let response = show_sash(ui, ("sash", index), sash.rect, sash.stacked);
+            self.sash_grabs.push(response.interact_rect);
             if response.double_clicked() {
                 self.panes.even_out(sash);
             } else if response.dragged() {
@@ -1629,6 +1647,29 @@ mod tests {
             self.button(pos, button, false, Modifiers::NONE);
         }
 
+        /// 最初のページ全体を、6ページ目へのリンクにする。
+        fn link_first_page(&mut self, tab: TabId) -> Destination {
+            let to = Destination {
+                page: 5,
+                x: None,
+                y: None,
+            };
+            self.workspace.viewers.get_mut(&tab).unwrap().linked(
+                0,
+                vec![Link {
+                    area: Area {
+                        left: 0.0,
+                        top: 0.0,
+                        right: A4.width,
+                        bottom: A4.height,
+                    },
+                    target: crate::target::Target::Place(to),
+                    color: None,
+                }],
+            );
+            to
+        }
+
         fn drag(&mut self, from: Pos2, to: Pos2, modifiers: Modifiers) {
             let primary = egui::PointerButton::Primary;
             self.frame(vec![egui::Event::PointerMoved(from)], modifiers);
@@ -2162,23 +2203,7 @@ mod tests {
             let right = screen.workspace.active().unwrap();
             let left = screen.id("a.pdf");
             let target = if x == start.x { right } else { left };
-            screen.workspace.viewers.get_mut(&target).unwrap().linked(
-                0,
-                vec![Link {
-                    area: Area {
-                        left: 0.0,
-                        top: 0.0,
-                        right: A4.width,
-                        bottom: A4.height,
-                    },
-                    target: crate::target::Target::Place(Destination {
-                        page: 5,
-                        x: None,
-                        y: None,
-                    }),
-                    color: None,
-                }],
-            );
+            screen.link_first_page(target);
             screen.click(start, egui::PointerButton::Middle);
             assert!(screen.workspace.viewers[&right].is_autoscrolling());
 
@@ -2199,6 +2224,87 @@ mod tests {
     }
 
     #[test]
+    fn 中ボタンスクロール中でも本文に張り出した分割境界をドラッグできる() {
+        let mut screen = Screen::new(&["a.pdf"]);
+        screen.key(Key::Backslash);
+        screen.load();
+        let right = screen.workspace.active().unwrap();
+        let middle = egui::PointerButton::Middle;
+        screen.click(Pos2::new(750.0, 200.0), middle);
+        assert!(screen.workspace.viewers[&right].is_autoscrolling());
+
+        let whole = Rect::from_min_size(Pos2::ZERO, SCREEN);
+        let (_, before) = screen.workspace.panes.layout(whole, SASH);
+        let boundary = before[0].rect;
+        let from = Pos2::new(boundary.max.x + 1.0, boundary.center().y);
+        screen.drag(from, from + Vec2::new(80.0, 0.0), Modifiers::NONE);
+
+        let (_, after) = screen.workspace.panes.layout(whole, SASH);
+        assert!(after[0].rect.center().x > boundary.center().x + 40.0);
+        assert!(!screen.workspace.viewers[&right].is_autoscrolling());
+    }
+
+    #[test]
+    fn 中ボタンを押したまま移動して離すと同じフレームの左クリックでリンクを開く() {
+        for batched in [false, true] {
+            let mut screen = Screen::new(&["a.pdf"]);
+            screen.key(Key::Backslash);
+            screen.load();
+            let left = screen.id("a.pdf");
+            let right = screen.workspace.active().unwrap();
+            let to = screen.link_first_page(left);
+            let start = Pos2::new(750.0, 200.0);
+            let far = Pos2::new(750.0, 400.0);
+            let middle = egui::PointerButton::Middle;
+            screen.button(start, middle, true, Modifiers::NONE);
+            assert!(screen.workspace.viewers[&right].is_autoscrolling());
+
+            let mut events = Vec::new();
+            let moved = egui::Event::PointerMoved(far);
+            if batched {
+                events.push(moved);
+            } else {
+                screen.frame(vec![moved], Modifiers::NONE);
+            }
+            let left_page = Pos2::new(250.0, 200.0);
+            events.extend([
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: middle,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(left_page),
+                egui::Event::PointerButton {
+                    pos: left_page,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: left_page,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            screen.frame(events, Modifiers::NONE);
+            assert!(!screen.workspace.viewers[&right].is_autoscrolling());
+            assert!(
+                screen
+                    .workspace
+                    .renderer
+                    .asked()
+                    .iter()
+                    .any(|(tab, ask)| *tab == left
+                        && matches!(ask, Ask::Spotlight(Goal::To(goal)) if *goal == to)),
+                "batched={batched}"
+            );
+        }
+    }
+
+    #[test]
     fn 停止クリックと次のクリックが同じフレームでもリンクを開く() {
         click_after_autoscroll(false);
     }
@@ -2214,24 +2320,7 @@ mod tests {
         screen.load();
         let left = screen.id("a.pdf");
         let right = screen.workspace.active().unwrap();
-        let to = Destination {
-            page: 5,
-            x: None,
-            y: None,
-        };
-        screen.workspace.viewers.get_mut(&left).unwrap().linked(
-            0,
-            vec![Link {
-                area: Area {
-                    left: 0.0,
-                    top: 0.0,
-                    right: A4.width,
-                    bottom: A4.height,
-                },
-                target: crate::target::Target::Place(to),
-                color: None,
-            }],
-        );
+        let to = screen.link_first_page(left);
         screen.click(Pos2::new(750.0, 200.0), egui::PointerButton::Middle);
         assert!(screen.workspace.viewers[&right].is_autoscrolling());
 

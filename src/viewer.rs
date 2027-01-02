@@ -1788,6 +1788,33 @@ impl Viewer {
         self.autoscroll = None;
     }
 
+    /// eguiがフレームの入力をまとめる前に、移動と中ボタンの解放を順に扱う。
+    pub fn autoscroll_drag_ended(&mut self, event: &egui::Event) -> bool {
+        let (pos, held) = match *event {
+            egui::Event::PointerMoved(pos) => (pos, true),
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Middle,
+                pressed: false,
+                ..
+            } => (pos, false),
+            _ => return false,
+        };
+        let pointer = autoscroll::Pointer {
+            at: Some(pos),
+            held,
+        };
+        if self
+            .autoscroll
+            .as_mut()
+            .is_some_and(|own| own.drag_ended(pointer))
+        {
+            self.stop_autoscroll();
+            return true;
+        }
+        false
+    }
+
     pub fn is_autoscrolling(&self) -> bool {
         self.autoscroll.is_some()
     }
