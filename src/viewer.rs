@@ -57,7 +57,7 @@ const DETAIL_SPARE: usize = 128;
 const SETTLE_SECONDS: f64 = 0.1;
 /// `Ctrl++`と`Ctrl+-`の1回分。
 const ZOOM_STEP: f32 = 1.2;
-/// GPUへ送る順番を待てるページ数。溜まったら、減るまで新しく描かない。
+/// GPUへの転送待ちがこの数に達したら、本文に見えているページの描画だけを頼む。
 const MAX_UPLOADS: usize = 3;
 /// 飛び先を光らせる秒数と、そのうち消えていく分。
 const LIGHT_SECONDS: f64 = 1.2;
@@ -1579,10 +1579,14 @@ impl Viewer {
         let visible = self
             .layout
             .visible(top..top + (self.pane.y * scale) as usize);
+        let previews = kept_previews(&visible);
         for (index, page) in self.pages.iter_mut().enumerate() {
             page.detail = None;
             if !visible.contains(&index) {
                 page.full = None;
+            }
+            if !previews.contains(&index) {
+                page.preview = None;
             }
         }
     }
@@ -2127,7 +2131,6 @@ impl Viewer {
 
     fn show_pages(&mut self, ui: &mut egui::Ui, focused: bool, budget: &mut usize) -> Wanted {
         self.shown = true;
-        self.upload(ui.ctx(), budget);
         if self.error == Some(Trouble::Locked) {
             self.password = self.unlock.show(ui, focused);
             return Wanted::new();
@@ -2197,6 +2200,8 @@ impl Viewer {
                 x: span(view.min.x - left / scale, view.max.x - left / scale),
                 y: span(view.min.y, view.max.y),
             };
+            let visible = self.layout.visible(view.y.start..view.y.end);
+            self.upload(ui.ctx(), budget, &visible);
             self.corner = origin;
             // 選んだ範囲が、同じフレームで見えるようにする。
             if self.is_inset() {
@@ -2205,8 +2210,8 @@ impl Viewer {
                 self.follow(ui, origin, scale);
                 self.copy(ui, focused);
             }
-            self.paint(ui, origin, scale, view);
-            view
+            self.paint(ui, origin, scale, view, visible.clone());
+            (view, visible)
         });
         let mut offset = output.state.clamped_offset();
         if let Some(asked) = asked.filter(|_| self.resized_at == now) {
@@ -2251,8 +2256,7 @@ impl Viewer {
             });
         }
 
-        let view = output.inner;
-        let visible = self.layout.visible(view.y.start..view.y.end);
+        let (view, visible) = output.inner;
         self.forget_texts(&visible);
         if !self.fast && self.search.as_ref().is_some_and(|own| !own.is_empty()) {
             visible.clone().for_each(|page| self.want_text(page));
@@ -2277,18 +2281,22 @@ impl Viewer {
         let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("pager").max_rect(rest));
         self.show_pager(&mut corner, pane, view.y, scale);
         self.show_autoscroll(ui, scale);
-        if self.uploads.len() >= MAX_UPLOADS || self.untouched {
+        if self.untouched {
             return Wanted::new();
         }
         self.wanted(&visible, view)
     }
 
     /// 上限まで画像をGPUに送る。ページ全体を送り終えてから表示を切り替える。
-    fn upload(&mut self, ctx: &egui::Context, budget: &mut usize) {
+    fn upload(&mut self, ctx: &egui::Context, budget: &mut usize, visible: &Range<usize>) {
         if *budget == 0 && !self.uploads.is_empty() {
             ctx.request_repaint();
             return;
         }
+        // 本文の位置が変わっても、今見えているページを先に送る。
+        self.uploads
+            .make_contiguous()
+            .sort_by_key(|upload| !visible.contains(&upload.job.page));
         while let Some(upload) = self.uploads.front_mut() {
             while let Some(strip) = upload.waiting.pop_front() {
                 *budget = budget.saturating_sub(strip.pixels().len());
@@ -2331,13 +2339,20 @@ impl Viewer {
         }
     }
 
-    fn paint(&mut self, ui: &egui::Ui, origin: Pos2, scale: f32, view: Region) {
+    fn paint(
+        &mut self,
+        ui: &egui::Ui,
+        origin: Pos2,
+        scale: f32,
+        view: Region,
+        visible: Range<usize>,
+    ) {
         let painter = ui.painter();
         let to_points = |rect: Rect| rect / scale;
         let light = self.light_color(ui);
         let selected = self.selected();
         let mut coverage = Coverage::default();
-        for index in self.layout.visible(view.y.start..view.y.end) {
+        for index in visible {
             let span = self.layout.page(index);
             let rect = Rect::from_min_size(
                 origin + Vec2::new(0.0, span.start as f32),
@@ -2499,6 +2514,17 @@ impl Viewer {
 
     /// 急ぐ順に、まだ描いていないページを並べる。
     fn wanted(&self, visible: &Range<usize>, view: Region) -> Wanted {
+        let busy = self.uploads.len() >= MAX_UPLOADS;
+        if busy
+            && self
+                .uploads
+                .iter()
+                .filter(|upload| visible.contains(&upload.job.page))
+                .count()
+                >= MAX_UPLOADS
+        {
+            return Wanted::new();
+        }
         let uploading = |job: &Job| self.uploads.iter().any(|upload| upload.job == *job);
         let previews = |pages: Vec<usize>| {
             pages.into_iter().filter_map(|page| {
@@ -2533,6 +2559,7 @@ impl Viewer {
             .chain(fulls(ahead(full_ahead)).map(ranked(3)))
             .chain(self.miniatures().map(ranked(3)))
             .chain(previews(ahead(PREVIEW_AHEAD)).map(ranked(4)))
+            .take_while(|(rank, _)| !busy || *rank < 3)
             .filter(|(_, job)| !uploading(job))
             .collect()
     }
@@ -2569,6 +2596,7 @@ impl Viewer {
     fn evict(&mut self, visible: &Range<usize>, view: Region) {
         let full_ahead = self.full_ahead(visible);
         let width = self.layout.width;
+        let previews = kept_previews(visible);
         for (index, page) in self.pages.iter_mut().enumerate() {
             let near = |distance: usize| {
                 index + distance >= visible.start && index < visible.end + distance
@@ -2581,7 +2609,7 @@ impl Viewer {
             if !near(full_ahead + 1) {
                 page.full = None;
             }
-            if !near(PREVIEW_AHEAD + 5) && !self.miniature.contains(&index) {
+            if !previews.contains(&index) && !self.miniature.contains(&index) {
                 page.preview = None;
             }
         }
@@ -2612,6 +2640,12 @@ impl Viewer {
         });
         self.uploads = uploads;
     }
+}
+
+/// 縮小版の列以外でも、低解像度版を残しておく範囲。
+fn kept_previews(visible: &Range<usize>) -> Range<usize> {
+    let distance = PREVIEW_AHEAD + 5;
+    visible.start.saturating_sub(distance)..visible.end + distance
 }
 
 /// ページ全体を1枚で持つときの幅。大きすぎるページは`MAX_PAGE_PIXELS`に収まるように縮める。
@@ -3073,6 +3107,10 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.frame_with_budget(events, 0);
+        }
+
+        fn frame_with_budget(&mut self, events: Vec<egui::Event>, mut budget: usize) {
             self.time += 1.0 / 60.0;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.area)),
@@ -3084,7 +3122,7 @@ mod tests {
             let mut output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ui, |ui| *wanted = viewer.show(ui, true, &mut 0));
+                    .show(ui, |ui| *wanted = viewer.show(ui, true, &mut budget));
             });
             output.textures_delta.clear();
         }
@@ -4861,6 +4899,65 @@ mod tests {
         assert!(pane.viewer.miniature.is_empty());
         assert!(pane.viewer.pages[40].preview.is_none());
         assert!(pane.viewer.uploads.is_empty());
+    }
+
+    #[test]
+    fn タブが裏に回ると遠い縮小版を捨てる() {
+        let mut pane = slide_overview();
+        for page in [0, 40] {
+            pane.viewer.pages[page].preview = Some(Picture {
+                width: PREVIEW_WIDTH,
+                region: None,
+                stale: false,
+                strips: Vec::new(),
+            });
+        }
+        pane.viewer.hide(1.0);
+        assert!(pane.viewer.miniature.is_empty());
+        assert!(pane.viewer.pages[0].preview.is_some());
+        assert!(pane.viewer.pages[40].preview.is_none());
+    }
+
+    fn slide_overview_with_uploads() -> Pane {
+        let mut pane = slide_overview();
+        for page in 40..40 + MAX_UPLOADS {
+            assert!(pane.viewer.miniature.contains(&page));
+            let job = pane.viewer.job(page, PREVIEW_WIDTH, None);
+            pane.viewer
+                .rendered(job, vec![ColorImage::filled([240, 135], Color32::BLACK)]);
+        }
+        pane
+    }
+
+    #[test]
+    fn 縮小版の転送待ちが多くても本文を頼む() {
+        let mut pane = slide_overview_with_uploads();
+        // 描画結果が届く間に、本文を別のページへ動かす。
+        let top = pane.viewer.layout.page(5).start as f32;
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, top));
+        pane.frame(Vec::new());
+        assert_eq!(pane.viewer.uploads.len(), MAX_UPLOADS);
+        assert!(
+            pane.wanted
+                .iter()
+                .any(|(rank, job)| *rank == 0 && job.page == 5)
+        );
+        assert!(pane.wanted.iter().all(|(rank, _)| *rank < 3));
+    }
+
+    #[test]
+    fn 縮小版の転送待ちより本文を先に転送する() {
+        let mut pane = slide_overview_with_uploads();
+        let page = 5;
+        let job = pane.viewer.job(page, PREVIEW_WIDTH, None);
+        pane.viewer
+            .rendered(job, vec![ColorImage::filled([240, 135], Color32::BLACK)]);
+        let top = pane.viewer.layout.page(page).start as f32;
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, top));
+        pane.frame_with_budget(Vec::new(), 1);
+        assert!(pane.viewer.pages[page].preview.is_some());
+        assert!(pane.viewer.pages[40].preview.is_none());
+        assert_eq!(pane.viewer.uploads.len(), MAX_UPLOADS);
     }
 
     #[test]
