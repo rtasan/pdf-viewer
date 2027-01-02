@@ -114,6 +114,7 @@ impl eframe::App for App {
         if self.wheel.apply(ctx, input, WHEEL_STEP) {
             ctx.request_repaint();
         }
+        self.workspace.filter_autoscroll_click(ctx, input);
     }
 }
 

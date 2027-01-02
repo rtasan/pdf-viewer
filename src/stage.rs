@@ -161,6 +161,7 @@ impl Stage {
             self.ctx.request_repaint();
         }
         let workspace = &mut self.workspace;
+        workspace.filter_autoscroll_click(&self.ctx, &mut input);
         let output = self.ctx.run_ui(input, |ui| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

@@ -147,6 +147,12 @@ pub struct Workspace {
     panes: Panes,
     documents: HashMap<DocId, Document>,
     viewers: HashMap<TabId, Viewer>,
+    /// 最後に表示した本文の領域。eguiに入力を渡す前の判定にも使う。
+    bodies: Vec<Rect>,
+    /// 本文に渡さなかった押下の位置。区画のフォーカスは普段どおり移す。
+    stop_position: Option<Pos2>,
+    /// 停止のために押下を取り除き、離す操作を待っているボタン。
+    stop_buttons: [bool; egui::NUM_POINTER_BUTTONS],
     dragging: Option<Dragged>,
     /// 後に閉じたものほど後ろ。
     closed: Vec<Closed>,
@@ -171,6 +177,9 @@ impl Workspace {
             panes: Panes::new(),
             documents: HashMap::new(),
             viewers: HashMap::new(),
+            bodies: Vec::new(),
+            stop_position: None,
+            stop_buttons: [false; egui::NUM_POINTER_BUTTONS],
             dragging: None,
             closed: Vec::new(),
             reference: None,
@@ -557,6 +566,54 @@ impl Workspace {
         viewers.filter_map(move |(tab, viewer)| shown.contains(tab).then_some(viewer))
     }
 
+    /// 中ボタンのスクロールを終えるクリックだけを、eguiが判定する前に取り除く。
+    pub fn filter_autoscroll_click(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // keysと同じ条件で、Escによる停止を優先する。
+        let escapes = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. }
+                    if modifiers.matches_logically(Modifiers::NONE)
+            )
+        });
+        let mut scrolling = !escapes && self.viewers.values().any(Viewer::is_autoscrolling);
+        for event in &mut input.events {
+            let egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } = *event
+            else {
+                continue;
+            };
+            let waiting = &mut self.stop_buttons[button as usize];
+            if !pressed {
+                if std::mem::take(waiting) {
+                    *event = egui::Event::PointerMoved(pos);
+                }
+                continue;
+            }
+            *waiting = false;
+            if !std::mem::take(&mut scrolling) {
+                continue;
+            }
+            if self.bodies.iter().any(|rect| rect.contains(pos))
+                && ctx
+                    .layer_id_at(pos)
+                    .is_none_or(|layer| layer.order == egui::Order::Background)
+            {
+                self.stop_position = Some(pos);
+                for viewer in self.viewers.values_mut() {
+                    viewer.stop_autoscroll();
+                }
+                crate::wheel::take(ctx);
+                *waiting = true;
+                *event = egui::Event::PointerMoved(pos);
+            }
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.receive(ui.ctx());
         for file in ui.input(|input| input.raw.dropped_files.clone()) {
@@ -596,6 +653,13 @@ impl Workspace {
         if show_toggle(ui, button, sidebar) {
             self.toggle_sidebar();
         }
+        self.bodies.clear();
+        self.bodies.extend(
+            places
+                .iter()
+                .filter(|place| self.panes.group(place.group).active().is_some())
+                .map(|place| place.body),
+        );
         self.show_bodies(ui, &places);
         for (index, sash) in sashes.iter().enumerate() {
             let across = usize::from(sash.stacked);
@@ -869,7 +933,9 @@ impl Workspace {
             let layer = ui.ctx().layer_id_at(pointer);
             layer.is_some_and(|layer| layer.order != egui::Order::Background)
         };
-        let pointer = pointer.filter(|pointer| !front(*pointer));
+        let pointer = pointer
+            .filter(|pointer| !front(*pointer))
+            .or(self.stop_position.take());
         if let Some(pointer) = pointer {
             let hit = groups.iter().find(|(_, rect)| rect.contains(pointer));
             if let Some((group, _)) = hit {
@@ -1121,21 +1187,6 @@ impl Workspace {
                         FontId::proportional(16.0),
                         Color32::from_gray(0xC0),
                     );
-                }
-            }
-        }
-        // 中ボタンのスクロールを終える押下を、別の区画でも本文に渡さない。
-        // eguiは前のフレームの領域で押下の行き先を決めるため、表示を終えた状態を使う。
-        if let Some(scrolling) = self
-            .viewers
-            .values()
-            .find(|viewer| viewer.is_autoscrolling())
-        {
-            for place in &places {
-                let active = self.panes.group(place.group).active();
-                if active.is_some_and(|tab| tab != scrolling.tab) {
-                    let id = Id::unique(("autoscroll_stop", place.group));
-                    ui.interact(place.body, id, Sense::click_and_drag());
                 }
             }
         }
@@ -1546,13 +1597,14 @@ mod tests {
         fn frame(&mut self, mut events: Vec<egui::Event>, modifiers: Modifiers) {
             events.insert(0, egui::Event::ModifiersChanged(modifiers));
             self.time += 0.1;
-            let input = egui::RawInput {
+            let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
                 time: Some(self.time),
                 events,
                 ..Default::default()
             };
             let workspace = &mut self.workspace;
+            workspace.filter_autoscroll_click(&self.ctx, &mut input);
             let mut output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -2147,24 +2199,98 @@ mod tests {
     }
 
     #[test]
-    fn 別の区画では中ボタンのスクロールを終えるクリックで文字を選び始めない() {
+    fn 停止クリックと次のクリックが同じフレームでもリンクを開く() {
+        click_after_autoscroll(false);
+    }
+
+    #[test]
+    fn escと同じフレームのクリックでリンクを開く() {
+        click_after_autoscroll(true);
+    }
+
+    fn click_after_autoscroll(escape: bool) {
         let mut screen = Screen::new(&["a.pdf"]);
         screen.key(Key::Backslash);
         screen.load();
         let left = screen.id("a.pdf");
         let right = screen.workspace.active().unwrap();
+        let to = Destination {
+            page: 5,
+            x: None,
+            y: None,
+        };
+        screen.workspace.viewers.get_mut(&left).unwrap().linked(
+            0,
+            vec![Link {
+                area: Area {
+                    left: 0.0,
+                    top: 0.0,
+                    right: A4.width,
+                    bottom: A4.height,
+                },
+                target: crate::target::Target::Place(to),
+                color: None,
+            }],
+        );
         screen.click(Pos2::new(750.0, 200.0), egui::PointerButton::Middle);
         assert!(screen.workspace.viewers[&right].is_autoscrolling());
 
-        let at = Pos2::new(250.0, 200.0);
-        let primary = egui::PointerButton::Primary;
-        screen.button(at, primary, true, Modifiers::NONE);
+        let pos = Pos2::new(250.0, 200.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if escape {
+            events.push(egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        } else {
+            events.extend([click(true), click(false)]);
+        }
+        events.extend([click(true), click(false)]);
+        screen.frame(events, Modifiers::NONE);
         assert!(!screen.workspace.viewers[&right].is_autoscrolling());
-        assert!(!screen.workspace.viewers[&left].is_selecting());
-        screen.button(at, primary, false, Modifiers::NONE);
+        let asked = screen.workspace.renderer.asked();
+        assert!(
+            asked.iter().any(|(tab, ask)| *tab == left
+                && matches!(ask, Ask::Spotlight(Goal::To(goal)) if *goal == to)),
+            "escape={escape}"
+        );
+    }
 
-        screen.button(at, primary, true, Modifiers::NONE);
-        assert!(screen.workspace.viewers[&left].is_selecting());
+    #[test]
+    fn 中ボタンのスクロールを終えるクリックではどの区画でも文字を選び始めない() {
+        let start = Pos2::new(750.0, 200.0);
+        for x in [750.0, 250.0] {
+            let mut screen = Screen::new(&["a.pdf"]);
+            screen.key(Key::Backslash);
+            screen.load();
+            let right = screen.workspace.active().unwrap();
+            let target = if x == start.x {
+                right
+            } else {
+                screen.id("a.pdf")
+            };
+            screen.click(start, egui::PointerButton::Middle);
+            assert!(screen.workspace.viewers[&right].is_autoscrolling());
+
+            let at = Pos2::new(x, start.y);
+            let primary = egui::PointerButton::Primary;
+            screen.button(at, primary, true, Modifiers::NONE);
+            assert!(!screen.workspace.viewers[&right].is_autoscrolling());
+            assert!(!screen.workspace.viewers[&target].is_selecting());
+            screen.button(at, primary, false, Modifiers::NONE);
+
+            screen.button(at, primary, true, Modifiers::NONE);
+            assert!(screen.workspace.viewers[&target].is_selecting());
+        }
     }
 
     /// `a.pdf`と`b.pdf`を開き、`c.pdf`を履歴の一番上に残した画面。
