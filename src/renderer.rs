@@ -257,6 +257,17 @@ impl Renderer {
         self.tell(|inbox| inbox.links.extend(pages));
     }
 
+    /// 閉じたタブの、まだ読み始めていない文章とリンクを取り消す。
+    pub fn cancel_reads(&self, tab: TabId) {
+        self.tell(|inbox| {
+            inbox.reads.retain(|read| read.1 != tab);
+            inbox.links.retain(|read| read.1 != tab);
+            inbox.commands.retain(
+                |command| !matches!(command, Command::Ask(_, id, Ask::Links(_)) if *id == tab),
+            );
+        });
+    }
+
     fn tell(&self, change: impl FnOnce(&mut Inbox)) {
         let (inbox, changed) = &*self.inbox;
         change(&mut inbox.lock().expect("描画スレッドが異常終了した"));
@@ -277,6 +288,20 @@ impl Renderer {
     #[cfg(test)]
     pub fn requested(&self) -> Vec<Job> {
         self.inbox.0.lock().unwrap().jobs.clone()
+    }
+
+    #[cfg(test)]
+    pub fn pending_link_reads(&self) -> Vec<(DocId, TabId, usize)> {
+        let inbox = self.inbox.0.lock().unwrap();
+        inbox
+            .commands
+            .iter()
+            .filter_map(|command| match *command {
+                Command::Ask(doc, tab, Ask::Links(page)) => Some((doc, tab, page)),
+                _ => None,
+            })
+            .chain(inbox.links.iter().copied())
+            .collect()
     }
 
     pub fn try_next(&self) -> Option<Event> {
