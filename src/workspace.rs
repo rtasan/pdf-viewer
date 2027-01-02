@@ -973,7 +973,11 @@ impl Workspace {
         let mut others = self.documents.iter().filter(|(other, _)| **other != doc);
         match path.parent() {
             Some(folder) if others.any(|(_, other)| name(&other.path) == own) => {
-                format!("{own} — {}", name(folder))
+                let location = folder
+                    .file_name()
+                    .unwrap_or(folder.as_os_str())
+                    .to_string_lossy();
+                format!("{own} — {location}")
             }
             _ => own,
         }
@@ -2748,6 +2752,12 @@ mod tests {
         screen.workspace.open(Path::new("x/main.pdf"));
         let expected = ["*main.pdf — x main.pdf — y other.pdf"];
         assert_eq!(screen.names(), expected);
+    }
+
+    #[test]
+    fn 同名のpdfがドライブの直下にあるときはドライブのルートを付ける() {
+        let screen = Screen::new(&[r"C:\main.pdf", r"C:\docs\main.pdf"]);
+        assert_eq!(screen.names(), [r"main.pdf — C:\ *main.pdf — docs"]);
     }
 
     /// `name`のタブの、最初のページの左上あたりに参照を置き、`Ctrl`を押しながらクリックする。

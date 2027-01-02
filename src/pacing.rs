@@ -2,7 +2,10 @@
 //!
 //! 待ってから入力を読んで描くので、いちばん新しい動きが次の合成に間に合う。
 
-use std::{sync::Mutex, time::Instant};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use eframe::{EframeWinitApplication, UserEvent};
 use winit::{
@@ -23,7 +26,14 @@ pub fn wait_for_compositor() {
     unsafe extern "system" {
         fn DwmFlush() -> i32;
     }
-    unsafe { DwmFlush() };
+    wait_after_flush(|| unsafe { DwmFlush() }, std::thread::sleep);
+}
+
+fn wait_after_flush(flush: impl FnOnce() -> i32, sleep: impl FnOnce(Duration)) {
+    // HRESULTが負なら合成を待てなかったので、約1フレーム分待つ。
+    if flush() < 0 {
+        sleep(Duration::from_millis(16));
+    }
 }
 
 /// eframeには画面を出した後に呼ばれる所がないので、外から包む。
@@ -69,5 +79,23 @@ impl ApplicationHandler<UserEvent> for Paced<'_> {
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
         self.0.memory_warning(event_loop);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 画面合成を待てなかったときだけ短く待つ() {
+        for (result, expected) in [
+            (i32::MIN, Some(Duration::from_millis(16))),
+            (0, None),
+            (1, None),
+        ] {
+            let mut waited = None;
+            wait_after_flush(|| result, |duration| waited = Some(duration));
+            assert_eq!(waited, expected, "HRESULT: {result}");
+        }
     }
 }
