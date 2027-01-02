@@ -144,6 +144,7 @@ impl Matrix {
 
 /// 使う関数だけを集めた表。`_lib`より長く使ってはいけない。
 struct Api {
+    load_document: unsafe extern "C" fn(*const u8, usize, *const c_char) -> Handle,
     load_page: unsafe extern "C" fn(Handle, c_int) -> Handle,
     close_page: unsafe extern "C" fn(Handle),
     create_bitmap: unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, c_int) -> Handle,
@@ -217,7 +218,8 @@ struct Api {
 
 pub struct Document {
     api: Rc<Api>,
-    handle: Handle,
+    handle: RefCell<Option<Handle>>,
+    password: Option<CString>,
     sizes: Vec<PageSize>,
     /// 開いたままのページ。最後に使ったものほど後ろにある。
     pages: RefCell<Vec<Rc<Page>>>,
@@ -244,13 +246,14 @@ impl Document {
                 };
             }
             let init: unsafe extern "C" fn() = symbol!(b"FPDF_InitLibrary\0");
-            let load: unsafe extern "C" fn(*const u8, usize, *const c_char) -> Handle =
+            let load_document: unsafe extern "C" fn(*const u8, usize, *const c_char) -> Handle =
                 symbol!(b"FPDF_LoadMemDocument64\0");
             let last_error: unsafe extern "C" fn() -> u32 = symbol!(b"FPDF_GetLastError\0");
             let page_count: unsafe extern "C" fn(Handle) -> c_int = symbol!(b"FPDF_GetPageCount\0");
             let page_size: unsafe extern "C" fn(Handle, c_int, *mut SizeF) -> c_int =
                 symbol!(b"FPDF_GetPageSizeByIndexF\0");
             let api = Api {
+                load_document,
                 load_page: symbol!(b"FPDF_LoadPage\0"),
                 close_page: symbol!(b"FPDF_ClosePage\0"),
                 create_bitmap: symbol!(b"FPDFBitmap_CreateEx\0"),
@@ -303,7 +306,7 @@ impl Document {
             };
 
             init();
-            let handle = load(
+            let handle = (api.load_document)(
                 data.as_ptr(),
                 data.len(),
                 password.as_ref().map_or(ptr::null(), |own| own.as_ptr()),
@@ -323,7 +326,8 @@ impl Document {
                 .collect();
             Ok(Self {
                 api: Rc::new(api),
-                handle,
+                handle: RefCell::new(Some(handle)),
+                password,
                 sizes,
                 pages: RefCell::default(),
                 _data: data,
@@ -767,9 +771,26 @@ impl Document {
         Some(page)
     }
 
+    fn doc_handle(&self) -> Option<Handle> {
+        if let Some(handle) = *self.handle.borrow() {
+            return Some(handle);
+        }
+        let password = self
+            .password
+            .as_ref()
+            .map_or(ptr::null(), |own| own.as_ptr());
+        let handle =
+            unsafe { (self.api.load_document)(self._data.as_ptr(), self._data.len(), password) };
+        (!handle.is_null()).then(|| {
+            *self.handle.borrow_mut() = Some(handle);
+            handle
+        })
+    }
+
     fn load(&self, index: usize) -> Option<Page> {
         let size = *self.sizes.get(index)?;
-        let handle = unsafe { (self.api.load_page)(self.handle, index as c_int) };
+        let doc = self.doc_handle()?;
+        let handle = unsafe { (self.api.load_page)(doc, index as c_int) };
         (!handle.is_null()).then(|| Page {
             api: Rc::clone(&self.api),
             index,
@@ -782,6 +803,16 @@ impl Document {
     /// 開いたままのページを閉じて、メモリを返す。
     pub fn rest(&self) {
         self.pages.borrow_mut().clear();
+    }
+
+    /// 開いたままのページとPDFiumの文書を閉じ、展開済みのキャッシュも返す。
+    /// PDFのバイト列は残すので、次に使うときにディスクを読まずに開き直せる。
+    pub fn sleep(&self) {
+        self.rest();
+        debug_assert!(self.pages.borrow().is_empty());
+        if let Some(handle) = self.handle.borrow_mut().take() {
+            unsafe { (self.api.close_document)(handle) };
+        }
     }
 
     /// ページの文字。読めなければ空にする。
@@ -836,9 +867,12 @@ impl Document {
 
     /// 目次の見出し。ページを読み込まずに済ませるので、位置はおおよその値になる。
     pub fn outline(&self) -> Vec<Heading> {
+        let Some(doc) = self.doc_handle() else {
+            return Vec::new();
+        };
         let heading = |(bookmark, level)| unsafe {
             let place = self.bookmark_dest(bookmark).and_then(|dest| {
-                let page = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
+                let page = usize::try_from((self.api.dest_page)(doc, dest)).ok()?;
                 let height = self.sizes.get(page)?.height;
                 let y = self.point(dest).1.map_or(0.0, |y| height - y);
                 Some((page, y.clamp(0.0, height)))
@@ -863,8 +897,11 @@ impl Document {
         /// 壊れたPDFで終わらなくなるのを防ぐ。
         const MOST: usize = 20_000;
         const DEEPEST: usize = 32;
+        let Some(doc) = self.doc_handle() else {
+            return Vec::new();
+        };
         let mut found = Vec::new();
-        let first = |parent| unsafe { (self.api.first_bookmark)(self.handle, parent) };
+        let first = |parent| unsafe { (self.api.first_bookmark)(doc, parent) };
         // 各階層で、次に見る見出し。
         let mut nexts = vec![first(ptr::null_mut())];
         while let Some(next) = nexts.last_mut() {
@@ -873,7 +910,7 @@ impl Document {
                 nexts.pop();
                 continue;
             }
-            *next = unsafe { (self.api.next_bookmark)(self.handle, bookmark) };
+            *next = unsafe { (self.api.next_bookmark)(doc, bookmark) };
             found.push((bookmark, nexts.len() - 1));
             if nexts.len() < DEEPEST {
                 nexts.push(first(bookmark));
@@ -883,11 +920,12 @@ impl Document {
     }
 
     unsafe fn bookmark_dest(&self, bookmark: Handle) -> Option<Handle> {
+        let doc = self.doc_handle()?;
         unsafe {
-            let mut dest = (self.api.bookmark_dest)(self.handle, bookmark);
+            let mut dest = (self.api.bookmark_dest)(doc, bookmark);
             let action = (self.api.bookmark_action)(bookmark);
             if dest.is_null() && !action.is_null() && (self.api.action_type)(action) == GOTO {
-                dest = (self.api.action_dest)(self.handle, action);
+                dest = (self.api.action_dest)(doc, action);
             }
             (!dest.is_null()).then_some(dest)
         }
@@ -900,9 +938,11 @@ impl Document {
 
     /// 各ページに印刷された番号。どのページも先頭から数えた番号と同じなら、空にする。
     pub fn labels(&self) -> Vec<String> {
+        let Some(doc) = self.doc_handle() else {
+            return Vec::new();
+        };
         let read = self.api.page_label;
-        let label =
-            |page| words(|buffer, length| unsafe { read(self.handle, page, buffer, length) });
+        let label = |page| words(|buffer, length| unsafe { read(doc, page, buffer, length) });
         let labels: Vec<_> = (0..self.sizes.len() as c_int).map(label).collect();
         let mut pages = labels.iter().zip(1..);
         let same = pages.all(|(label, page)| label.is_empty() || *label == page.to_string());
@@ -929,12 +969,13 @@ impl Document {
 
     unsafe fn target(&self, link: Handle) -> Option<Target> {
         const URI: u32 = 3;
+        let doc = self.doc_handle()?;
         unsafe {
-            let mut dest = (self.api.link_dest)(self.handle, link);
+            let mut dest = (self.api.link_dest)(doc, link);
             let action = (self.api.link_action)(link);
             if dest.is_null() && !action.is_null() {
                 match (self.api.action_type)(action) {
-                    GOTO => dest = (self.api.action_dest)(self.handle, action),
+                    GOTO => dest = (self.api.action_dest)(doc, action),
                     URI => return self.url(action).map(Target::Url),
                     _ => {}
                 }
@@ -947,11 +988,12 @@ impl Document {
     }
 
     unsafe fn url(&self, action: Handle) -> Option<String> {
+        let doc = self.doc_handle()?;
         unsafe {
             let read = self.api.action_url;
-            let length = read(self.handle, action, ptr::null_mut(), 0);
+            let length = read(doc, action, ptr::null_mut(), 0);
             let mut bytes = vec![0; length as usize];
-            read(self.handle, action, bytes.as_mut_ptr().cast(), length);
+            read(doc, action, bytes.as_mut_ptr().cast(), length);
             // 最後の0を除く。
             bytes.pop();
             String::from_utf8(bytes).ok()
@@ -959,8 +1001,9 @@ impl Document {
     }
 
     unsafe fn destination(&self, dest: Handle) -> Option<Destination> {
+        let doc = self.doc_handle()?;
         unsafe {
-            let page = usize::try_from((self.api.dest_page)(self.handle, dest)).ok()?;
+            let page = usize::try_from((self.api.dest_page)(doc, dest)).ok()?;
             let (x, y) = self.point(dest);
             (page < self.sizes.len()).then_some(Destination { page, x, y })
         }
@@ -1085,9 +1128,7 @@ fn words(read: impl Fn(*mut c_void, u32) -> u32) -> String {
 
 impl Drop for Document {
     fn drop(&mut self) {
-        // 文書より先に閉じる。
-        self.rest();
-        unsafe { (self.api.close_document)(self.handle) }
+        self.sleep();
     }
 }
 
@@ -1209,7 +1250,38 @@ mod tests {
             hides_clipped();
             opens_with_password();
             cuts_off_deep_forms();
+            sleeps_and_reopens_from_memory();
         }
+    }
+
+    fn sleeps_and_reopens_from_memory() {
+        let region = Region {
+            x: crate::layout::Span { start: 0, end: 80 },
+            y: crate::layout::Span { start: 0, end: 80 },
+        };
+        let document = Document::open(clipped(), None).unwrap();
+        let before_text = document.text(0).copy(0..usize::MAX);
+        let before_raster = document.render(0, 80, 80, region);
+        assert!(document.handle.borrow().is_some());
+        assert!(!document.pages.borrow().is_empty());
+
+        document.sleep();
+        assert!(document.handle.borrow().is_none());
+        assert!(document.pages.borrow().is_empty());
+        assert_eq!(document.sizes().len(), 1);
+
+        assert_eq!(document.text(0).copy(0..usize::MAX), before_text);
+        let after_raster = document.render(0, 80, 80, region);
+        assert_eq!(after_raster.rgba, before_raster.rgba);
+        assert!(document.handle.borrow().is_some());
+
+        // パスワード付きのPDFも、休止後にメモリ上のデータとパスワードで開き直せる。
+        let secret = Document::open(locked(), Some("himitsu")).unwrap();
+        secret.sleep();
+        assert!(secret.handle.borrow().is_none());
+        let rendered = secret.render(0, 80, 120, region);
+        assert_eq!(rendered.width, 80);
+        assert!(secret.handle.borrow().is_some());
     }
 
     fn cuts_off_deep_forms() {

@@ -543,6 +543,7 @@ impl Viewer {
     /// 一時的に出している小窓や操作を消す。検索の欄、見ている場所、倍率は残す。
     fn dismiss(&mut self) {
         self.uploads.clear();
+        self.finished.clear();
         self.peek = None;
         self.autoscroll = None;
         self.light = None;
@@ -1567,7 +1568,8 @@ impl Viewer {
         Some(LIGHT_COLOR.gamma_multiply(0.4 * strength))
     }
 
-    /// 裏に回ったら、戻ったときにすぐ出す分だけを残して画像を捨てる。
+    /// 裏に回ったら、戻ったときにすぐ出す低解像度版だけを残して画像を捨てる。
+    /// 低解像度版がまだない表示中のページだけは、白紙を防ぐために鮮明版を残す。
     pub fn hide(&mut self, scale: f32) {
         if !std::mem::replace(&mut self.shown, false) {
             return;
@@ -1579,14 +1581,13 @@ impl Viewer {
         let visible = self
             .layout
             .visible(top..top + (self.pane.y * scale) as usize);
-        let previews = kept_previews(&visible);
         for (index, page) in self.pages.iter_mut().enumerate() {
             page.detail = None;
             if !visible.contains(&index) {
-                page.full = None;
-            }
-            if !previews.contains(&index) {
                 page.preview = None;
+            }
+            if !visible.contains(&index) || page.preview.is_some() {
+                page.full = None;
             }
         }
     }
@@ -1826,6 +1827,34 @@ impl Viewer {
     #[cfg(test)]
     pub fn is_selecting(&self) -> bool {
         self.selecting
+    }
+
+    #[cfg(test)]
+    pub fn has_selection(&self) -> bool {
+        self.selected().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn search_query(&self) -> Option<&str> {
+        self.search.as_ref().map(Search::typed)
+    }
+
+    /// テスト用: 低解像度版と高解像度版（全体・部分）を持っているページ番号の一覧。
+    #[cfg(test)]
+    pub fn kept_pictures(&self) -> (Vec<usize>, Vec<usize>) {
+        let previews = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.preview.as_ref().map(|_| i))
+            .collect();
+        let sharp = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.full.as_ref().or(p.detail.as_ref()).map(|_| i))
+            .collect();
+        (previews, sharp)
     }
 
     /// ホイールの動きを、描く前に反映した位置を返す。
@@ -2534,6 +2563,25 @@ impl Viewer {
                 missing.then(|| self.job(page, preview_width(self.sizes[page]), None))
             })
         };
+        // 先読みの鮮明版だけがある表示中ページも、裏へ回るときに備えて後から低解像度版を用意する。
+        let back_previews = || {
+            let pages = if self.is_inset() {
+                0..0
+            } else {
+                visible.clone()
+            };
+            pages.filter_map(|page| {
+                let page_state = &self.pages[page];
+                let has_full = page_state.full.as_ref().is_some_and(|full| !full.stale);
+                let width = preview_width(self.sizes[page]);
+                let has_preview = page_state
+                    .preview
+                    .as_ref()
+                    .is_some_and(|own| own.is_fresh(width));
+                (has_full && !has_preview && !self.miniature.contains(&page))
+                    .then(|| self.job(page, width, None))
+            })
+        };
         let fulls = |pages: Vec<usize>| {
             pages.into_iter().filter_map(|page| {
                 let width = full_width(self.sizes[page], self.layout.width);
@@ -2558,6 +2606,7 @@ impl Viewer {
             .chain(fulls(sharpen.collect()).map(ranked(2)))
             .chain(fulls(ahead(full_ahead)).map(ranked(3)))
             .chain(self.miniatures().map(ranked(3)))
+            .chain(back_previews().map(ranked(4)))
             .chain(previews(ahead(PREVIEW_AHEAD)).map(ranked(4)))
             .take_while(|(rank, _)| !busy || *rank < 3)
             .filter(|(_, job)| !uploading(job))
@@ -5103,5 +5152,241 @@ mod tests {
         assert!(autoscroll.viewer.is_autoscrolling());
         autoscroll.viewer.hide(1.0);
         assert!(!autoscroll.viewer.is_autoscrolling());
+    }
+
+    #[test]
+    fn 裏に回ると見えている低解像度版だけを残し表に戻ると同じ状態で鮮明版を描き直す() {
+        let mut pane = Pane::with_pages(
+            PageSize {
+                width: 595.0,
+                height: 842.0,
+            },
+            50,
+        );
+        pane.viewer.set_zoom(1.5);
+        pane.settle();
+        let top = pane.viewer.layout.page(5).start as f32 + 120.0;
+        pane.viewer.scroll_to = Some(Vec2::new(30.0, top));
+        pane.settle();
+
+        pane.viewer.read(5, page_text(200.0, &["some words"]));
+        let word = pane
+            .viewer
+            .on_screen(
+                5,
+                Area {
+                    left: 160.0,
+                    top: 200.0,
+                    right: 170.0,
+                    bottom: 210.0,
+                },
+                1.0,
+            )
+            .unwrap()
+            .center();
+        pane.press(word, true);
+        pane.press(word, false);
+        pane.press(word, true);
+        pane.press(word, false);
+        assert!(pane.viewer.selected().is_some());
+
+        pane.viewer.open_search();
+        pane.frame(vec![egui::Event::Text("words".to_owned())]);
+        pane.settle();
+        assert_eq!(pane.viewer.search_query(), Some("words"));
+
+        let width = pane.viewer.layout.width;
+        let offset = pane.viewer.offset;
+        let place = pane.viewer.place;
+        let selected = pane.viewer.selected();
+
+        for page in [0, 4, 5, 6, 20] {
+            pane.viewer.pages[page].preview = Some(Picture {
+                width: PREVIEW_WIDTH,
+                region: None,
+                stale: false,
+                strips: Vec::new(),
+            });
+        }
+        for page in [5, 6] {
+            pane.viewer.pages[page].full = Some(Picture {
+                width,
+                region: None,
+                stale: false,
+                strips: Vec::new(),
+            });
+        }
+        pane.viewer.pages[5].detail = Some(Picture {
+            width,
+            region: Some(Region {
+                x: Span { start: 0, end: 100 },
+                y: Span { start: 0, end: 100 },
+            }),
+            stale: false,
+            strips: Vec::new(),
+        });
+        pane.viewer.finished.push((
+            5,
+            Picture {
+                width,
+                region: None,
+                stale: false,
+                strips: Vec::new(),
+            },
+        ));
+
+        let visible: Vec<_> = pane
+            .viewer
+            .layout
+            .visible(offset.y as usize..(offset.y + pane.area.y) as usize)
+            .collect();
+        assert_eq!(visible, [5]);
+
+        pane.viewer.hide(1.0);
+        let (previews, sharp) = pane.viewer.kept_pictures();
+        assert!(
+            sharp.is_empty(),
+            "裏タブに高解像度画像が残っている: {sharp:?}"
+        );
+        assert_eq!(
+            previews, visible,
+            "表示中以外の低解像度画像が残っている: {previews:?}"
+        );
+        assert!(pane.viewer.finished.is_empty());
+
+        // 表に戻した最初のフレームは、残しておいた低解像度版で白紙を防ぎつつ鮮明版を頼む。
+        pane.frame(Vec::new());
+        assert!(pane.viewer.coverage.preview > 0);
+        assert_eq!(pane.viewer.coverage.blank, 0);
+        assert_eq!(pane.viewer.layout.width, width);
+        assert!((pane.viewer.offset - offset).length() < 0.5);
+        assert_eq!(pane.viewer.place, place);
+        assert_eq!(pane.viewer.search_query(), Some("words"));
+        assert_eq!(pane.viewer.selected(), selected);
+
+        let full_job = pane
+            .wanted
+            .iter()
+            .map(|(_, job)| *job)
+            .find(|job| job.page == 5 && job.width == width && job.region.is_none())
+            .expect("表に戻したページの鮮明画像の依頼が出る");
+        pane.viewer
+            .rendered(full_job, vec![ColorImage::filled([8, 8], Color32::WHITE)]);
+        pane.frame_with_budget(Vec::new(), UPLOAD_PIXELS_PER_FRAME);
+        assert!(pane.viewer.coverage.full > 0);
+        assert_eq!(pane.viewer.coverage.preview, 0);
+        assert_eq!(pane.viewer.coverage.blank, 0);
+    }
+
+    /// 先頭ページで先読みの鮮明版だけが届いた次ページへ移した状態を作る。
+    fn scrolled_to_prefetched_page() -> (Pane, usize) {
+        let mut pane = Pane::new();
+        let initial_visible: Vec<_> = pane
+            .viewer
+            .layout
+            .visible(0..pane.area.y as usize)
+            .collect();
+        let next = *initial_visible.last().unwrap() + 1;
+        // rank 3までの依頼（表示中と先読みの鮮明版）だけを届けると、次ページはpreviewなしのfullのみになる。
+        let jobs: Vec<_> = pane
+            .wanted
+            .iter()
+            .filter(|(rank, _)| *rank <= 3)
+            .map(|(_, job)| *job)
+            .collect();
+        assert!(
+            jobs.iter()
+                .any(|job| job.page == next && job.width > PREVIEW_WIDTH)
+        );
+        for job in jobs {
+            pane.viewer
+                .rendered(job, vec![ColorImage::filled([8, 8], Color32::WHITE)]);
+        }
+        pane.frame_with_budget(Vec::new(), UPLOAD_PIXELS_PER_FRAME);
+        assert!(pane.viewer.pages[next].full.is_some());
+        assert!(pane.viewer.pages[next].preview.is_none());
+        assert!(
+            !pane
+                .wanted
+                .iter()
+                .any(|(_, job)| job.page == next && job.width == PREVIEW_WIDTH)
+        );
+
+        let top = pane.viewer.layout.page(next).start as f32;
+        pane.viewer.scroll_to = Some(Vec2::new(0.0, top));
+        pane.frame_with_budget(Vec::new(), UPLOAD_PIXELS_PER_FRAME);
+        let visible: Vec<_> = pane
+            .viewer
+            .layout
+            .visible(pane.viewer.offset.y as usize..(pane.viewer.offset.y + pane.area.y) as usize)
+            .collect();
+        assert_eq!(visible, [next]);
+        (pane, next)
+    }
+
+    #[test]
+    fn 先読みした鮮明版だけの次ページへ移っても低解像度版を補充して裏から白紙なしで戻る() {
+        let (mut pane, next) = scrolled_to_prefetched_page();
+        let preview_job = pane
+            .wanted
+            .iter()
+            .find(|(rank, job)| {
+                *rank == 4 && job.page == next && job.width == PREVIEW_WIDTH && job.region.is_none()
+            })
+            .map(|(_, job)| *job)
+            .expect("鮮明版のみの表示中ページにrank 4で低解像度版の補充依頼が出る");
+
+        pane.viewer.rendered(
+            preview_job,
+            vec![ColorImage::filled([4, 4], Color32::WHITE)],
+        );
+        pane.frame_with_budget(Vec::new(), UPLOAD_PIXELS_PER_FRAME);
+        assert!(pane.viewer.pages[next].preview.is_some());
+
+        pane.viewer.hide(1.0);
+        assert!(pane.viewer.pages[next].full.is_none());
+        assert!(pane.viewer.pages[next].preview.is_some());
+
+        pane.frame(Vec::new());
+        assert!(pane.viewer.coverage.preview > 0);
+        assert_eq!(pane.viewer.coverage.blank, 0);
+    }
+
+    #[test]
+    fn 低解像度版が届く前に裏へ回っても表示中の鮮明版を残して復帰時の白紙を防ぐ() {
+        let (mut pane, next) = scrolled_to_prefetched_page();
+        let width = pane.viewer.layout.width;
+        pane.viewer.pages[next + 1].full = Some(Picture {
+            width,
+            region: None,
+            stale: false,
+            strips: Vec::new(),
+        });
+        assert!(pane.viewer.pages[next].preview.is_none());
+
+        // 低解像度版の到着前に裏へ回ったときは、表示中ページだけ鮮明版を残し、非表示ページは捨てる。
+        pane.viewer.hide(1.0);
+        assert!(pane.viewer.pages[next].full.is_some());
+        assert!(pane.viewer.pages[next + 1].full.is_none());
+
+        // 表に戻した初回フレームも白紙にならず、その後に低解像度版が届いたら次の裏移動では鮮明版を捨てられる。
+        pane.frame(Vec::new());
+        assert!(pane.viewer.coverage.full > 0);
+        assert_eq!(pane.viewer.coverage.blank, 0);
+
+        let preview_job = pane
+            .wanted
+            .iter()
+            .find(|(rank, job)| *rank == 4 && job.page == next && job.width == PREVIEW_WIDTH)
+            .map(|(_, job)| *job)
+            .expect("表に戻った後も低解像度版の補充依頼が出る");
+        pane.viewer.rendered(
+            preview_job,
+            vec![ColorImage::filled([4, 4], Color32::WHITE)],
+        );
+        pane.frame_with_budget(Vec::new(), UPLOAD_PIXELS_PER_FRAME);
+        pane.viewer.hide(1.0);
+        assert!(pane.viewer.pages[next].full.is_none());
+        assert!(pane.viewer.pages[next].preview.is_some());
     }
 }
