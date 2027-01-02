@@ -1444,6 +1444,9 @@ impl Viewer {
     ) -> Option<(usize, Area, Vec<Goal>)> {
         let id = egui::Id::unique(("page", self.tab));
         let response = ui.interact(ui.clip_rect(), id, Sense::click_and_drag());
+        if self.autoscroll.is_some() {
+            return None;
+        }
         self.show_menu(&response);
         if self.select(ui, &response, origin, scale) {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
@@ -1747,7 +1750,7 @@ impl Viewer {
             if pressed || rolled || lost || !movable {
                 self.autoscroll = None;
             }
-        } else if middle && movable {
+        } else if middle && movable && self.scroll_to.is_none() {
             let page = ui.ctx().read_response(egui::Id::unique(("page", self.tab)));
             if page.is_some_and(|page| page.is_pointer_button_down_on()) {
                 self.autoscroll = pointer.at.map(Autoscroll::new);
@@ -1772,11 +1775,9 @@ impl Viewer {
         to - self.offset
     }
 
-    /// 中ボタンのスクロールの目印を出し、終わらせるクリックが本文に届かないように覆う。
+    /// 中ボタンのスクロールの目印を出す。
     fn show_autoscroll(&self, ui: &egui::Ui, scale: f32) {
         if let Some(own) = &self.autoscroll {
-            let id = egui::Id::unique(("autoscroll", self.tab));
-            ui.interact(ui.max_rect(), id, Sense::click_and_drag());
             own.show(ui.painter(), self.limit(scale).x >= 1.0);
             ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
         }
@@ -1787,19 +1788,51 @@ impl Viewer {
         self.autoscroll = None;
     }
 
+    /// eguiがフレームの入力をまとめる前に、移動と中ボタンの解放を順に扱う。
+    pub fn autoscroll_drag_ended(&mut self, event: &egui::Event) -> bool {
+        let (pos, held) = match *event {
+            egui::Event::PointerMoved(pos) => (pos, true),
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Middle,
+                pressed: false,
+                ..
+            } => (pos, false),
+            _ => return false,
+        };
+        let pointer = autoscroll::Pointer {
+            at: Some(pos),
+            held,
+        };
+        if self
+            .autoscroll
+            .as_mut()
+            .is_some_and(|own| own.drag_ended(pointer))
+        {
+            self.stop_autoscroll();
+            return true;
+        }
+        false
+    }
+
     pub fn is_autoscrolling(&self) -> bool {
         self.autoscroll.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_selecting(&self) -> bool {
+        self.selecting
     }
 
     /// ホイールの動きを、描く前に反映した位置を返す。
     ///
     /// `ScrollArea`に任せると、中身を描いた後に反映するので、見えるのが1フレーム遅れる。
     fn roll(&mut self, ui: &egui::Ui, now: f64, scale: f32) -> Option<Vec2> {
+        let mut delta = self.autoscroll(ui, scale);
         // 位置を指定し直している間は、次のフレームに任せる。
         if self.scroll_to.is_some() {
             return None;
         }
-        let mut delta = self.autoscroll(ui, scale);
         let touched = ui.rect_contains_pointer(ui.max_rect());
         if touched && self.turn_peek(ui, now, scale) {
             // 本文は動かさない。
@@ -4614,9 +4647,16 @@ mod tests {
                 pane.press(Pos2::new(500.0, 450.0), false);
             }
             assert!(pane.is_still());
-            // 終わらせる操作では、文字を選ばない。
-            assert!(pane.viewer.selection.is_none());
         }
+    }
+
+    #[test]
+    fn 位置を指定したフレームでも中ボタンのスクロールは終わる() {
+        let mut pane = Pane::autoscrolling();
+        pane.viewer.scroll_to_part(0.5, 1.0);
+        pane.press(Pos2::new(400.0, 400.0), true);
+        assert!(!pane.viewer.is_autoscrolling());
+        assert!(pane.viewer.place.unwrap().top.page >= 4);
     }
 
     #[test]
