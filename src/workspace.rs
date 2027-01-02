@@ -460,6 +460,16 @@ impl Workspace {
         self.renderer.ask(doc, tab, to);
     }
 
+    /// 参照用のタブを、普通のタブにする。
+    fn keep(&mut self) {
+        if let Some(tab) = self.reference.take()
+            && let Some(viewer) = self.viewers.get_mut(&tab)
+        {
+            viewer.trail = None;
+        }
+        self.tie = None;
+    }
+
     /// 表のタブと同じPDFの同じ場所を、隣の区画にも出す。
     pub fn split(&mut self, side: Side) {
         if let Some(tab) = self.active() {
@@ -548,7 +558,7 @@ impl Workspace {
                     self.show_folder();
                 }
                 Action::Drag(tab) => self.dragging = Some(Dragged::Tab(tab)),
-                Action::Keep => self.reference = None,
+                Action::Keep => self.keep(),
             }
         }
         self.drag(ui, &places);
@@ -1227,7 +1237,7 @@ impl Workspace {
         let tab = if copy { self.duplicate(tab) } else { tab };
         if self.reference == Some(tab) {
             // 自分で場所を決めたら、普通の区画として扱う。
-            self.reference = None;
+            self.keep();
         }
         match target {
             Target::Bar(group, index) => self.panes.move_tab(tab, group, index),
@@ -2754,5 +2764,51 @@ mod tests {
         assert!(screen.workspace.viewers[&reference].trail.is_none());
         escape(&mut screen);
         assert_eq!(screen.names(), ["*a.pdf"]);
+    }
+
+    #[test]
+    fn 普通の区画にすると参照の欄と線が消え検索と場所と倍率は残る() {
+        let prepare = || {
+            let mut screen = Screen::new(&["a.pdf"]);
+            let (_, reference) = trace(&mut screen);
+            answer(&mut screen, reference, 2);
+            assert!(screen.workspace.viewers[&reference].trail.is_some());
+            assert!(tied(&screen).is_some());
+            screen.click(Pos2::new(800.0, 400.0), egui::PointerButton::Primary);
+            let viewer = screen.workspace.viewers.get_mut(&reference).unwrap();
+            viewer.set_zoom(1.5);
+            viewer.open_search();
+            screen.frame(Vec::new(), Modifiers::NONE);
+            let place = screen.workspace.viewers[&reference].place.unwrap();
+            assert!(place.top.page == 2 && place.width.is_some());
+            (screen, reference, place)
+        };
+
+        // ピンの印で残したとき。
+        let (mut screen, reference, place) = prepare();
+        let id = Id::unique(("tab", reference)).with("pin");
+        let pin = screen.ctx.read_response(id).unwrap().rect.center();
+        screen.click(pin, egui::PointerButton::Primary);
+        assert_eq!(screen.workspace.reference, None);
+        assert!(tied(&screen).is_none());
+        let viewer = &screen.workspace.viewers[&reference];
+        assert!(viewer.trail.is_none());
+        assert!(viewer.is_searching());
+        assert_eq!(viewer.place, Some(place));
+
+        // タブをドラッグして動かしたとき（同じ帯と、別の区画の端）。
+        for to in [Pos2::new(900.0, 15.0), Pos2::new(250.0, 590.0)] {
+            let (mut screen, reference, place) = prepare();
+            let id = Id::unique(("tab", reference));
+            let from = screen.ctx.read_response(id).unwrap().rect.center() - Vec2::new(10.0, 0.0);
+            screen.drag(from, to, Modifiers::NONE);
+            assert_eq!(screen.workspace.reference, None);
+            assert!(tied(&screen).is_none());
+            let viewer = &screen.workspace.viewers[&reference];
+            assert!(viewer.trail.is_none(), "{to:?}");
+            assert!(viewer.is_searching());
+            assert_eq!(viewer.place.unwrap().top.page, place.top.page);
+            assert_eq!(viewer.place.unwrap().width, place.width);
+        }
     }
 }
