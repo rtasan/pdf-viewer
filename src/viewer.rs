@@ -2253,7 +2253,6 @@ impl Viewer {
 
         let view = output.inner;
         let visible = self.layout.visible(view.y.start..view.y.end);
-        self.evict(&visible, view);
         self.forget_texts(&visible);
         if !self.fast && self.search.as_ref().is_some_and(|own| !own.is_empty()) {
             visible.clone().for_each(|page| self.want_text(page));
@@ -2265,6 +2264,7 @@ impl Viewer {
             }
         }
         let hidden = self.show_overview(ui, &visible, scale);
+        self.evict(&visible, view);
         // 欄が縮小版と重ならないように、広がった分だけ左に寄せる。
         let mut rest = ui.max_rect();
         rest.max.x -= hidden;
@@ -2530,22 +2530,20 @@ impl Viewer {
             .map(ranked(0))
             .chain(details.map(ranked(1)))
             .chain(fulls(sharpen.collect()).map(ranked(2)))
-            .chain(self.miniatures(visible).map(ranked(3)))
             .chain(fulls(ahead(full_ahead)).map(ranked(3)))
+            .chain(self.miniatures().map(ranked(3)))
             .chain(previews(ahead(PREVIEW_AHEAD)).map(ranked(4)))
             .filter(|(_, job)| !uploading(job))
             .collect()
     }
 
     /// 縮小版の列に出ていて、まだ低解像度版がないページ。
-    fn miniatures(&self, visible: &Range<usize>) -> impl Iterator<Item = Job> {
-        let pages = nearby(visible, self.layout.len(), PREVIEW_AHEAD, self.backward);
-        let pages = visible.clone().chain(pages);
-        pages.filter_map(|page| {
+    fn miniatures(&self) -> impl Iterator<Item = Job> {
+        self.miniature.clone().filter_map(|page| {
             let width = preview_width(self.sizes[page]);
             let preview = self.pages[page].preview.as_ref();
             let missing = !preview.is_some_and(|own| own.is_fresh(width));
-            (missing && self.miniature.contains(&page)).then(|| self.job(page, width, None))
+            missing.then(|| self.job(page, width, None))
         })
     }
 
@@ -2583,7 +2581,7 @@ impl Viewer {
             if !near(full_ahead + 1) {
                 page.full = None;
             }
-            if !near(PREVIEW_AHEAD + 5) {
+            if !near(PREVIEW_AHEAD + 5) && !self.miniature.contains(&index) {
                 page.preview = None;
             }
         }
@@ -2602,6 +2600,9 @@ impl Viewer {
                 return false;
             }
             let distance = if job.width == preview {
+                if self.miniature.contains(&job.page) {
+                    return true;
+                }
                 PREVIEW_AHEAD
             } else {
                 0
@@ -3050,8 +3051,12 @@ mod tests {
 
         /// 同じ大きさのページが10枚あるPDF。
         fn with(size: PageSize) -> Self {
+            Self::with_pages(size, 10)
+        }
+
+        fn with_pages(size: PageSize, count: usize) -> Self {
             let mut viewer = Viewer::new(1, 2);
-            viewer.opened(Ok(vec![size; 10].into()));
+            viewer.opened(Ok(vec![size; count].into()));
             let ctx = egui::Context::default();
             ctx.options_mut(|options| options.zoom_with_keyboard = false);
             let time = 0.0;
@@ -4786,6 +4791,76 @@ mod tests {
         assert!(!pane.viewer.overview.is_wide());
         assert_eq!(count(&pane), 0);
         assert!(count(&overview()) > 1);
+    }
+
+    fn slide_overview() -> Pane {
+        let mut pane = Pane::with_pages(
+            PageSize {
+                width: 960.0,
+                height: 540.0,
+            },
+            60,
+        );
+        pane.area.y = 1_500.0;
+        pane.viewer.overviews = true;
+        pane.viewer.overview_width = 60.0;
+        pane.settle();
+        pane.point(Pos2::new(795.0, 300.0));
+        pane.settle();
+        assert!(pane.viewer.overview.is_wide());
+        assert!(pane.viewer.miniature.contains(&40));
+        assert!(pane.viewer.miniature.contains(&41));
+        assert!(!pane.viewer.miniature.contains(&59));
+        pane
+    }
+
+    #[test]
+    fn 列に見えている遠い縮小版を本文の後に頼む() {
+        let pane = slide_overview();
+        let viewer = &pane.viewer;
+        let ranks = |page, width| {
+            pane.wanted.iter().find_map(|&(rank, job)| {
+                (job.page == page && job.width == width && job.region.is_none()).then_some(rank)
+            })
+        };
+        let visible = viewer.layout.visible(0..pane.area.y as usize);
+        assert!(40 >= visible.end + PREVIEW_AHEAD + 5);
+        let miniature = ranks(40, PREVIEW_WIDTH).expect("列に見えている遠い縮小版の依頼");
+        for page in visible {
+            assert!(ranks(page, PREVIEW_WIDTH).unwrap() < miniature);
+            assert!(ranks(page, viewer.layout.width).unwrap() < miniature);
+        }
+        assert_eq!(ranks(59, PREVIEW_WIDTH), None);
+    }
+
+    #[test]
+    fn 列に見えている遠い縮小版の画像と転送を残す() {
+        let mut pane = slide_overview();
+        for page in [40, 59] {
+            pane.viewer.pages[page].preview = Some(Picture {
+                width: PREVIEW_WIDTH,
+                region: None,
+                stale: false,
+                strips: Vec::new(),
+            });
+        }
+        for page in [41, 59] {
+            let job = pane.viewer.job(page, PREVIEW_WIDTH, None);
+            pane.viewer
+                .rendered(job, vec![ColorImage::filled([240, 135], Color32::BLACK)]);
+        }
+        pane.frame(Vec::new());
+        assert!(pane.viewer.pages[40].preview.is_some());
+        assert!(pane.viewer.pages[59].preview.is_none());
+        assert_eq!(pane.viewer.uploads.len(), 1);
+        assert_eq!(pane.viewer.uploads[0].job.page, 41);
+
+        pane.point(Pos2::new(400.0, 300.0));
+        pane.settle();
+        pane.settle();
+        assert!(pane.viewer.miniature.is_empty());
+        assert!(pane.viewer.pages[40].preview.is_none());
+        assert!(pane.viewer.uploads.is_empty());
     }
 
     #[test]
