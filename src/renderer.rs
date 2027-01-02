@@ -157,6 +157,10 @@ struct Inbox {
     links: VecDeque<(DocId, TabId, usize)>,
     /// 続けてリンクを読んだページの数。
     run: usize,
+    /// 今どれかの区画で表に出ているPDF。
+    shown: Option<Vec<DocId>>,
+    /// 裏だけのPDFの展開済みキャッシュを閉じるか。
+    sleep_hidden: bool,
 }
 
 /// 次にすること。
@@ -166,26 +170,63 @@ enum Work {
     Draw(Job),
     Read(DocId, TabId, usize),
     Links(DocId, TabId, usize),
+    SleepHidden(Vec<DocId>),
 }
 
 impl Inbox {
+    fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+            && self.jobs.is_empty()
+            && self.links.is_empty()
+            && self.reads.is_empty()
+            && !self.sleep_hidden
+    }
+
+    fn note_used(&mut self, doc: DocId) {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| !shown.contains(&doc))
+        {
+            self.sleep_hidden = true;
+        }
+    }
+
     /// 操作への返事、見える画像、検索の準備の順に取り出す。リンクは、画像と交互に読む。
     fn take(&mut self) -> Option<Work> {
         if let Some(command) = self.commands.pop_front() {
+            match &command {
+                Command::Open(doc, _) | Command::Unlock(doc, _) | Command::Ask(doc, ..) => {
+                    self.note_used(*doc);
+                }
+                Command::Close(_) => {}
+            }
             return Some(Work::Command(command));
         }
         if (self.jobs.is_empty() || self.run < LINKS_PER_JOB)
             && let Some((doc, tab, page)) = self.links.pop_front()
         {
             self.run += 1;
+            self.note_used(doc);
             return Some(Work::Links(doc, tab, page));
         }
         self.run = 0;
         if !self.jobs.is_empty() {
-            return Some(Work::Draw(self.jobs.remove(0)));
+            let job = self.jobs.remove(0);
+            self.note_used(job.doc);
+            return Some(Work::Draw(job));
         }
-        let (doc, tab, page) = self.reads.pop_front()?;
-        Some(Work::Read(doc, tab, page))
+        if let Some((doc, tab, page)) = self.reads.pop_front() {
+            self.note_used(doc);
+            return Some(Work::Read(doc, tab, page));
+        }
+        if self.sleep_hidden {
+            self.sleep_hidden = false;
+            if let Some(shown) = self.shown.clone() {
+                return Some(Work::SleepHidden(shown));
+            }
+        }
+        None
     }
 }
 
@@ -252,6 +293,14 @@ impl Renderer {
     /// 描いている最中のページがもう一度入ることがあるが、無駄な描画が1回増えるだけなので許す。
     pub fn request(&self, wanted: Vec<Job>) {
         self.tell(|inbox| inbox.jobs = wanted);
+    }
+
+    /// 今どれかの区画で表に出ているPDFを知らせる。裏だけのPDFは、描画が落ち着いた後に休止する。
+    pub fn set_shown(&self, docs: Vec<DocId>) {
+        self.tell(|inbox| {
+            inbox.shown = Some(docs);
+            inbox.sleep_hidden = true;
+        });
     }
 
     /// ページの文章を、この順に読む。そのタブが前に頼んだ分は取り消す。
@@ -396,7 +445,14 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
     let mut used = Instant::now();
     loop {
         if checked.elapsed() >= watch::INTERVAL {
-            for event in reload(&mut entries) {
+            let reloaded = reload(&mut entries);
+            if !reloaded.is_empty() {
+                let mut inbox = inbox.lock().expect("画面側が異常終了した");
+                if inbox.shown.is_some() {
+                    inbox.sleep_hidden = true;
+                }
+            }
+            for event in reloaded {
                 if !send(event) {
                     return;
                 }
@@ -406,12 +462,7 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
         let work = {
             let inbox = inbox.lock().expect("画面側が異常終了した");
             let (mut inbox, _) = changed
-                .wait_timeout_while(inbox, watch::INTERVAL, |inbox| {
-                    inbox.commands.is_empty()
-                        && inbox.jobs.is_empty()
-                        && inbox.links.is_empty()
-                        && inbox.reads.is_empty()
-                })
+                .wait_timeout_while(inbox, watch::INTERVAL, |inbox| inbox.is_empty())
                 .expect("画面側が異常終了した");
             inbox.take()
         };
@@ -465,6 +516,16 @@ fn work(inbox: &Shared, send: impl Fn(Event) -> bool) {
                 page,
                 links: document.links_aside(page),
             }),
+            Some(Work::SleepHidden(shown)) => {
+                for (doc, entry) in &entries {
+                    if !shown.contains(doc)
+                        && let Some(document) = &entry.document
+                    {
+                        document.sleep();
+                    }
+                }
+                None
+            }
             None => None,
         };
         let Some(event) = event else {
@@ -695,8 +756,40 @@ mod tests {
             Work::Draw(_) => 'D',
             Work::Read(..) => 'R',
             Work::Command(_) => 'C',
+            Work::SleepHidden(_) => 'S',
         });
         assert_eq!(order.collect::<String>(), "LLLLDLLDDR");
+    }
+
+    #[test]
+    fn 裏に回った文書の休止は描画と検索準備の後に行い必要ならまた休める() {
+        let renderer = Renderer::fake();
+        renderer.set_shown(vec![1]);
+        renderer.request(vec![Job {
+            doc: 1,
+            tab: 10,
+            page: 0,
+            width: 800,
+            region: None,
+        }]);
+        renderer.read(2, 20, vec![0]);
+        let mut inbox = renderer.inbox.0.lock().unwrap();
+        assert!(matches!(inbox.take(), Some(Work::Draw(_))));
+        assert!(matches!(inbox.take(), Some(Work::Read(2, 20, 0))));
+        assert!(matches!(inbox.take(), Some(Work::SleepHidden(ref docs)) if docs == &[1]));
+        assert!(inbox.take().is_none());
+        assert!(inbox.is_empty());
+
+        // 裏の文書への問い合わせが走った後も、最後にまた休止する。
+        drop(inbox);
+        renderer.ask(2, 20, Ask::Labels);
+        let mut inbox = renderer.inbox.0.lock().unwrap();
+        assert!(matches!(
+            inbox.take(),
+            Some(Work::Command(Command::Ask(2, 20, Ask::Labels, None)))
+        ));
+        assert!(matches!(inbox.take(), Some(Work::SleepHidden(ref docs)) if docs == &[1]));
+        assert!(inbox.take().is_none());
     }
 
     #[test]

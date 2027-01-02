@@ -167,6 +167,8 @@ pub struct Workspace {
     typing: bool,
     /// 帯からはみ出していたら、見える所まで動かすタブ。
     reveal: Option<TabId>,
+    /// 最後に描画スレッドへ知らせた、表に出ているPDFの一覧。
+    shown_docs: Vec<DocId>,
     title: String,
 }
 
@@ -190,6 +192,7 @@ impl Workspace {
             tie: None,
             typing: false,
             reveal: None,
+            shown_docs: Vec::new(),
             title: String::new(),
         }
     }
@@ -1243,6 +1246,17 @@ impl Workspace {
             ui.ctx().request_repaint();
         } else if let Some((doc, tab, goal)) = trail_jump {
             self.request_reference_jump(doc, tab, Ask::Spotlight(goal));
+        }
+        let mut shown_docs: Vec<_> = self
+            .panes
+            .shown()
+            .filter_map(|tab| self.viewers.get(&tab).map(|viewer| viewer.doc))
+            .collect();
+        shown_docs.sort_unstable();
+        shown_docs.dedup();
+        if shown_docs != self.shown_docs {
+            self.shown_docs = shown_docs;
+            self.renderer.set_shown(self.shown_docs.clone());
         }
     }
 
@@ -3453,5 +3467,140 @@ mod tests {
             assert_eq!(viewer.place.unwrap().top.page, place.top.page);
             assert_eq!(viewer.place.unwrap().width, place.width);
         }
+    }
+
+    #[test]
+    fn タブを切り替えると裏のタブは画像を減らし表に戻すと状態を保って鮮明表示へ復帰する() {
+        let mut screen = Screen::new(&["a.pdf", "b.pdf"]);
+        let a = screen.id("a.pdf");
+        screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+
+        // a.pdfで倍率・スクロール位置・検索欄・文字選択を設定する。
+        {
+            let viewer = screen.workspace.viewers.get_mut(&a).unwrap();
+            viewer.set_zoom(1.4);
+            viewer.scroll_to_part(0.35, 1.0);
+        }
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.frame(Vec::new(), Modifiers::NONE);
+
+        let top_anchor = screen.workspace.viewers[&a].place.unwrap().top;
+        let page = top_anchor.page;
+        assert!(page >= 2);
+        let y = top_anchor.part * A4.height + 100.0;
+        let glyph = |(index, char)| Glyph {
+            char,
+            area: Area {
+                left: 100.0 + index as f32 * 14.0,
+                top: y,
+                right: 114.0 + index as f32 * 14.0,
+                bottom: y + 16.0,
+            },
+            generated: false,
+        };
+        let text = PageText::new("target word".chars().enumerate().map(glyph));
+        screen
+            .workspace
+            .handle(&screen.ctx, Event::Text { tab: a, page, text });
+        let word_pos = screen.workspace.viewers[&a]
+            .on_screen(
+                page,
+                Area {
+                    left: 102.0,
+                    top: y + 2.0,
+                    right: 180.0,
+                    bottom: y + 14.0,
+                },
+                1.0,
+            )
+            .unwrap()
+            .center();
+        screen.drag(
+            word_pos - Vec2::new(30.0, 0.0),
+            word_pos + Vec2::new(30.0, 0.0),
+            Modifiers::NONE,
+        );
+        assert!(screen.workspace.viewers[&a].has_selection());
+
+        screen.key(Key::F);
+        screen.frame(
+            vec![egui::Event::Text("target".to_owned())],
+            Modifiers::NONE,
+        );
+        assert_eq!(screen.workspace.viewers[&a].search_query(), Some("target"));
+
+        // 頼まれた低解像度版と高解像度版を届けて、鮮明表示になったことを確認する。
+        for job in screen.workspace.renderer.requested() {
+            if job.tab == a {
+                screen.workspace.handle(
+                    &screen.ctx,
+                    Event::Rendered {
+                        job,
+                        strips: vec![egui::ColorImage::filled([8, 8], Color32::WHITE)],
+                    },
+                );
+            }
+        }
+        screen.frame(Vec::new(), Modifiers::NONE);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let place_before = screen.workspace.viewers[&a].place;
+        assert!(screen.workspace.viewers[&a].coverage.full > 0);
+        assert_eq!(screen.workspace.viewers[&a].coverage.blank, 0);
+        let (previews_before, sharp_before) = screen.workspace.viewers[&a].kept_pictures();
+        assert!(previews_before.len() > 2);
+        assert!(!sharp_before.is_empty());
+
+        // b.pdfに切り替えてa.pdfを裏へ回す。
+        screen.click(screen.tab("b.pdf"), egui::PointerButton::Primary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let (previews_hidden, sharp_hidden) = screen.workspace.viewers[&a].kept_pictures();
+        assert!(
+            sharp_hidden.is_empty(),
+            "裏タブに高解像度画像が残っている: {sharp_hidden:?}"
+        );
+        assert!(
+            previews_hidden.len() <= 2 && previews_hidden.contains(&page),
+            "裏タブに表示範囲外の低解像度画像が残っている: {previews_hidden:?}"
+        );
+        assert_eq!(screen.workspace.viewers[&a].place, place_before);
+        assert_eq!(screen.workspace.viewers[&a].search_query(), Some("target"));
+        assert!(screen.workspace.viewers[&a].has_selection());
+
+        // a.pdfを表に戻すと、白紙にならずに鮮明画像の再描画が頼まれ、届くと鮮明表示へ復帰する。
+        screen.click(screen.tab("a.pdf"), egui::PointerButton::Primary);
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let viewer_a = &screen.workspace.viewers[&a];
+        assert!(viewer_a.coverage.preview > 0);
+        assert_eq!(viewer_a.coverage.blank, 0);
+        assert_eq!(viewer_a.place, place_before);
+        assert_eq!(viewer_a.search_query(), Some("target"));
+        assert!(viewer_a.has_selection());
+
+        let jobs: Vec<_> = screen
+            .workspace
+            .renderer
+            .requested()
+            .into_iter()
+            .filter(|job| job.tab == a && job.width > 300)
+            .collect();
+        assert!(
+            !jobs.is_empty(),
+            "表に戻したタブの鮮明画像の再描画依頼がない"
+        );
+        for job in jobs {
+            screen.workspace.handle(
+                &screen.ctx,
+                Event::Rendered {
+                    job,
+                    strips: vec![egui::ColorImage::filled([8, 8], Color32::WHITE)],
+                },
+            );
+        }
+        screen.frame(Vec::new(), Modifiers::NONE);
+        let viewer_a = &screen.workspace.viewers[&a];
+        assert!(viewer_a.coverage.full > 0);
+        assert_eq!(viewer_a.coverage.preview, 0);
+        assert_eq!(viewer_a.coverage.blank, 0);
     }
 }
